@@ -18,6 +18,9 @@ public:
     virtual void Receive(std::string_view bytes) = 0;
 };
 
-std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::ActiveTarget target, ClipboardBridge::Send send);
+// Connect returns an authenticated session socket owned by the bridge.
+using ClipboardConnect = std::function<int(const DesktopTarget&)>;
+std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::ActiveTarget target, ClipboardBridge::Send send,
+    ClipboardConnect connect = {});
 
 } // namespace p2premote::linux_host

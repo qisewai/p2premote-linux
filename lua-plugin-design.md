@@ -169,7 +169,7 @@ local id = p2p.ui.add_menu({
 在主控插件清单中声明 `"roles": ["viewer"]` 和 `"permissions": ["overlay"]` 即可使用浮层 API。可选的 `overlay` 对象接受 `anchor`、`priority`、`default_visible`。锚点为 `top-left`、`top-center`、`top-right`、`bottom-left`、`bottom-center`、`bottom-right`。优先级数值越小，越先靠画面边缘排放。
 
 ```lua
-p2p.overlay.set_text("连接状态") -- 本插件的 default slot
+p2p.overlay.set("default", {text = "连接状态"})
 p2p.overlay.set("clock", {text = "00:01:24.5", anchor = "top-right",
     priority = 10, font_size = 12, opacity = 190, monospace = true,
     text_color = "#ffffff", bg_color = "#27292d", visible = true})

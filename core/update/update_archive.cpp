@@ -914,8 +914,8 @@ std::optional<UpdateManifest> ParseUpdateManifest(std::string_view json, std::st
         !read_int(root, "size", m.size, true) ||
         !read_str(root, "notes", m.notes, false) ||
         !read_str(root, "date", m.date, false) ||
-        !read_str(root, "target", m.target, false) ||
-        !read_str(root, "manifest_signature", m.manifest_signature, false)) {
+        !read_str(root, "target", m.target, true) ||
+        !read_str(root, "manifest_signature", m.manifest_signature, true)) {
         if (error) *error = "incomplete or malformed update manifest";
         return std::nullopt;
     }

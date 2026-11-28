@@ -2,7 +2,7 @@
 #include "video_surface.h"
 #include "plugin_host.h"
 #include "plugin_platform.h"
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -64,7 +64,6 @@ struct p2p_stream {
     int last_video_state{P2P_IDLE};
     int quality{P2P_1080P}, bitrate{P2P_AUTOMATIC};
     QString status;
-    std::wstring legacy_status, notice;
     QByteArray status_utf8, notice_utf8, ice_protocol_utf8;
     int reported_state{P2P_IDLE};
     bool reported_input{};
@@ -174,17 +173,6 @@ int32_t closeStream(p2p_stream* stream, const QString& reason) {
 
 } // namespace
 
-p2p_stream* p2p_stream_create(const p2p_account* account, int32_t host, const wchar_t* device,
-    void* video, const p2p_connection_options_v1* options) {
-    return createCloud(account, host, fromWide(device), static_cast<QWidget*>(video),
-        options ? options->stun_url : nullptr, options && options->stun_only, options && options->diagnostics);
-}
-
-p2p_stream* p2p_stream_create_lan(int32_t host, void* video, const p2p_lan_options_v1* options) {
-    return createLan(host, static_cast<QWidget*>(video), fromWide(options ? options->host_address : nullptr),
-        fromWide(options ? options->access_code : nullptr), options ? options->port : 0);
-}
-
 p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host, const char* device,
     const p2p_render_target_v2* target, const p2p_connection_options_v2* options) {
     QWidget* video{};
@@ -232,10 +220,6 @@ int32_t p2p_stream_start(p2p_stream* stream, void*, uint32_t) {
     return P2P_OK;
 }
 
-int32_t p2p_stream_stop(p2p_stream* stream, const wchar_t* reason) {
-    return closeStream(stream, fromWide(reason));
-}
-
 int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason) {
     if (reason && !QByteArrayView(reason).isValidUtf8()) return fail(QStringLiteral("输入必须使用有效的 UTF-8"));
     return closeStream(stream, QString::fromUtf8(reason));
@@ -275,41 +259,23 @@ int32_t p2p_stream_state(const p2p_stream* stream) {
 
 int32_t p2p_stream_input_ready(const p2p_stream* stream) { return stream && stream->session.canControl(); }
 
-namespace {
-
-template<class Snapshot, class Char>
-int32_t readSnapshot(p2p_stream* stream, Snapshot* out, const Char* status, const Char* codec, const Char* notice,
-    const char* ice_protocol) {
+int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* out) {
+    if (!stream || !out) return fail(QStringLiteral("缺少核心接口参数"));
+    stream->status_utf8 = stream->status.toUtf8();
+    stream->notice_utf8 = stream->session.notice().toUtf8();
+    stream->ice_protocol_utf8 = stream->session.iceProtocol();
     const auto& session = stream->session;
     const auto& m = session.metrics();
     const auto decoded = session.decodedFrames();
     const auto* plugins = session.plugins();
-    *out = {status, codec, notice, ice_protocol,
+    *out = {stream->status_utf8.constData(), "H264 (MiniRTC)", stream->notice_utf8.constData(),
+        stream->ice_protocol_utf8.constData(),
         0, 0, decoded, decoded, m.presented, m.width, m.height, m.upload_bps.value_or(0),
         m.download_bps.value_or(0), session.confirmedBitrate(), p2p_stream_state(stream), session.icePath(),
         session.canControl(), session.canControl(), plugins && plugins->HasMenu(), session.srtpActive(), 0, 0,
         m.seconds, m.rtt_ms.value_or(-1), m.loss.value_or(-1), -1, session.drawToPresentMs(), -1,
         m.frame_wait_ms.value_or(-1)};
     return P2P_OK;
-}
-
-} // namespace
-
-int32_t p2p_stream_snapshot(p2p_stream* stream, p2p_stream_snapshot_v1* out) {
-    if (!stream || !out) return P2P_ERROR;
-    stream->legacy_status = stream->status.toStdWString();
-    stream->notice = stream->session.notice().toStdWString();
-    return readSnapshot(stream, out, stream->legacy_status.c_str(), L"H264 (MiniRTC)", stream->notice.c_str(),
-        stream->session.iceProtocol().constData());
-}
-
-int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* out) {
-    if (!stream || !out) return fail(QStringLiteral("缺少核心接口参数"));
-    stream->status_utf8 = stream->status.toUtf8();
-    stream->notice_utf8 = stream->session.notice().toUtf8();
-    stream->ice_protocol_utf8 = stream->session.iceProtocol();
-    return readSnapshot(stream, out, stream->status_utf8.constData(), "H264 (MiniRTC)", stream->notice_utf8.constData(),
-        stream->ice_protocol_utf8.constData());
 }
 
 int32_t p2p_stream_poll_events(p2p_stream* stream, p2p_stream_events_v2* events) {

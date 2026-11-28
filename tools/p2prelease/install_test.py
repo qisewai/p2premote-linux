@@ -324,6 +324,16 @@ printf '%s|%s|%s|%s|%s\\n' "$MANIFEST_VERSION" "$MANIFEST_URL" "$MANIFEST_SIZE" 
                 blocked, res.stdout
             )
 
+        manifest = http_dir / "update-linux-x64.json"
+        signed = manifest.read_bytes()
+        manifest.write_bytes(signed.replace(b'"version": "0.3.0"', b'"version": "9.9.9"'))
+        attempt = subprocess.run(["bash", str(stage_030 / "install.sh"), "--manifest-url",
+                                  f"http://127.0.0.1:{port}/update-linux-x64.json", "--pubkey", str(pub_key)],
+                                 capture_output=True, text=True)
+        assert attempt.returncode != 0 and "签名校验失败" in attempt.stderr, attempt.stderr
+        assert_installed_version("0.2.0")
+        manifest.write_bytes(signed)
+
         # 7. Online mode (curl | sudo bash simulation via stdin): tampered archive must fail signature check.
         orig_bytes = archive_030.read_bytes()
         tampered = bytearray(orig_bytes)

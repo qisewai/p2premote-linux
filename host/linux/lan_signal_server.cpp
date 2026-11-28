@@ -375,10 +375,9 @@ std::string RelayMiniRtcJson(std::string_view payload, bool from_host) {
 }
 
 LanSignalServer::LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
-    Callbacks callbacks, std::uint16_t discovery_port, bool allow_control)
+    Callbacks callbacks, std::uint16_t discovery_port)
     : callbacks_(std::move(callbacks)), display_name_(std::move(display_name)),
-      port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port),
-      allow_control_(allow_control) {}
+      port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port) {}
 
 LanSignalServer::~LanSignalServer() {
     Stop();
@@ -632,14 +631,15 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             }
 
             const auto host_mac = HmacSha256Hex(key, LanProofMessage(candidate.nonce, viewer_nonce, LanProofRole::host));
-            const auto mode = allow_control_ ? "control" : "view";
+            const bool control = callbacks_.allow_control && callbacks_.allow_control();
+            const auto mode = control ? "control" : "view";
             const std::string accept = std::string{"{\"type\":\"accepted\",\"payload\":\""} + mode + "\",\"hmac\":\"" + host_mac + "\"}";
             if (SendFramedJson(candidate.socket.Get(), accept, 0)) {
                 failures.erase(candidate.ip);
                 client_fd = std::move(candidate.socket);
                 media_connected_.store(false, std::memory_order_release);
                 media_deadline = NowMs() + kMediaConnectTimeoutMs;
-                if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip);
+                if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control);
             }
             return true;
         });

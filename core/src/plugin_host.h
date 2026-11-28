@@ -39,7 +39,6 @@ public:
     void SetConnected(bool connected) noexcept;
     void Receive(std::string_view frame) noexcept;
     void UpdateMetrics(PluginMetrics metrics);
-    std::wstring OverlayText() const;
     void UpdateLockState(bool caps, bool num);
     bool CapturesLockKeys() const noexcept;
     bool HasMenu() const;

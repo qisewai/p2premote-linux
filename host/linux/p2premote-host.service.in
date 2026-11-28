@@ -5,7 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=notify
-EnvironmentFile=-/etc/p2premote/host.env
 ExecStartPre=-/sbin/modprobe uinput
 ExecStart="@P2PREMOTE_LINUX_HOST_EXECUTABLE@" --system-service
 Restart=on-failure

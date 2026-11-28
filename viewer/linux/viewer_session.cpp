@@ -118,8 +118,7 @@ ViewerSession::ViewerSession() : api_(P2PRemoteMiniRtcApi(p2premote::native_mini
             stop(QStringLiteral("云端信令服务身份校验失败"));
             return;
         }
-        if (!sendFrame({{"type", diagnostics_ ? "join_diagnostics" : "join_internet"}, {"payload", cloud_device_},
-                {"minirtc", true}})) {
+        if (!sendFrame({{"type", diagnostics_ ? "join_diagnostics" : "join_internet"}, {"payload", cloud_device_}})) {
             recover(QStringLiteral("无法请求远程会话"));
             return;
         }

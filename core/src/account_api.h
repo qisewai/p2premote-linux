@@ -24,7 +24,6 @@ struct AccountLogin {
     std::wstring device_id;
     std::wstring installation_id;
     ConnectionOptions connection;
-    bool compatible_http{};
 };
 
 struct AccountDeviceList {
@@ -33,7 +32,7 @@ struct AccountDeviceList {
 };
 
 AccountLogin SignIn(std::stop_token stop, const std::wstring& server, const std::wstring& user,
-    const std::wstring& password, bool create_account, bool compatible_http, bool relay_only,
+    const std::wstring& password, bool create_account, bool relay_only,
     std::wstring_view installation_id = {}, std::wstring_view service_device_id = {});
 AccountDeviceList AccountDevices(std::stop_token stop, const AccountLogin& login);
 AccountDevice AddCurrentDevice(std::stop_token stop, const AccountLogin& login);

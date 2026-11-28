@@ -1,6 +1,6 @@
 #pragma once
 
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 #include <QString>
 #include <QTimer>
@@ -18,7 +18,6 @@ struct LaunchOptions {
     std::string stun;
     bool stun_only{};
     bool relay_only{};
-    bool compatible_http{};
 };
 
 struct LanConnectOptions {

@@ -37,7 +37,6 @@ struct HostConfig {
     std::wstring password;
     std::wstring installation_id;
     std::wstring device_id;
-    bool compatible_http{};
     bool relay_only{};
 
     bool lan_enabled{};
@@ -92,7 +91,6 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
         cfg.installation_id = obj.GetNamedString(L"installation_id", L"").c_str();
         cfg.device_id = obj.GetNamedString(L"device_id", L"").c_str();
         cfg.monitor_index = static_cast<int>(obj.GetNamedNumber(L"monitor_index", 0));
-        cfg.compatible_http = obj.GetNamedBoolean(L"compatible_http", false);
         cfg.relay_only = obj.GetNamedBoolean(L"relay_only", false);
         cfg.lan_enabled = obj.GetNamedBoolean(L"lan_enabled", false);
         const double raw_port = obj.GetNamedNumber(L"lan_port", static_cast<double>(P2P_LAN_DEFAULT_PORT));
@@ -220,11 +218,11 @@ void PumpHostStream(p2p_stream* stream, HANDLE stop_event, OnStatus&& on_status)
     ULONGLONG next_cursor = GetTickCount64() + 33;
 
     auto publish = [&]() -> bool {
-        p2p_stream_snapshot_v1 snap{};
-        if (p2p_stream_snapshot(stream, &snap) != P2P_OK) return false;
+        p2p_stream_snapshot_v2 snap{};
+        if (p2p_stream_snapshot_v2_read(stream, &snap) != P2P_OK) return false;
         input_ready = snap.input_ready != 0;
         const bool desktop = snap.desktop_control != 0;
-        const std::wstring st = snap.status ? std::wstring(snap.status) : L"";
+        const std::wstring st = snap.status ? std::wstring(winrt::to_hstring(snap.status)) : L"";
         if (snap.state != last_state || desktop != last_desktop || st != last_status) {
             last_state = snap.state;
             last_desktop = desktop;
@@ -256,7 +254,7 @@ void PumpHostStream(p2p_stream* stream, HANDLE stop_event, OnStatus&& on_status)
 
         const DWORD waited = MsgWaitForMultipleObjectsEx(count, wait_handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (waited == WAIT_OBJECT_0) {
-            p2p_stream_stop(stream, L"系统服务已停止");
+            p2p_stream_stop_v2(stream, "系统服务已停止");
             break;
         }
         if (waited == WAIT_FAILED) break;
@@ -285,23 +283,29 @@ void PumpHostStream(p2p_stream* stream, HANDLE stop_event, OnStatus&& on_status)
     }
 }
 
+std::wstring CoreError(const wchar_t* fallback) {
+    const auto* error = p2p_last_error_utf8();
+    return error && *error ? std::wstring(winrt::to_hstring(error)) : fallback;
+}
+
 void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE stop_event) {
     SetLanWorkerStatus(shared, P2P_WAITING, L"[系统服务] 正在启动局域网直连监听 (SYSTEM)…",
         false, cfg.lan_port, cfg.monitor_index);
     while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
-        const p2p_lan_options_v1 lan_settings{
-            nullptr, cfg.lan_port, cfg.lan_access_code.c_str(), 1, L"", L""};
+        const auto code = winrt::to_string(cfg.lan_access_code);
+        const p2p_lan_options_v2 lan_settings{
+            nullptr, cfg.lan_port, code.c_str(), 1, nullptr, nullptr};
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
-            p2p_stream_create_lan(1, nullptr, &lan_settings), p2p_stream_destroy);
+            p2p_stream_create_lan_v2(1, nullptr, &lan_settings), p2p_stream_destroy);
         if (!stream) {
-            const std::wstring err = p2p_last_error() ? p2p_last_error() : L"无法创建局域网接收会话";
+            const std::wstring err = CoreError(L"无法创建局域网接收会话");
             SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + err, false, cfg.lan_port);
             WaitForSingleObject(stop_event, 3000);
             continue;
         }
         HMONITOR monitor = SelectMonitor(cfg.monitor_index);
         if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
-            const std::wstring err = p2p_last_error() ? p2p_last_error() : L"无法启动局域网接收";
+            const std::wstring err = CoreError(L"无法启动局域网接收");
             SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + err, false, cfg.lan_port);
             WaitForSingleObject(stop_event, 3000);
             continue;
@@ -322,10 +326,10 @@ bool WaitAccountComplete(p2p_account* account, HANDLE stop_event, std::wstring& 
     for (;;) {
         const DWORD w = WaitForMultipleObjects(2, handles, FALSE, 200);
         if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) return false;
-        const auto rc = p2p_account_complete(account);
+        const auto rc = p2p_account_poll_events(account);
         if (rc == P2P_PENDING) continue;
         if (rc == P2P_OK) return true;
-        error = p2p_last_error() ? p2p_last_error() : L"账号登录失败";
+        error = CoreError(L"账号登录失败");
         return false;
     }
 }
@@ -344,10 +348,10 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
             continue;
         }
 
-        if (p2p_account_service_login(account.get(), cfg.server.c_str(), cfg.user.c_str(), cfg.password.c_str(),
-                cfg.installation_id.c_str(), cfg.device_id.c_str(), cfg.compatible_http ? 1 : 0,
+        if (p2p_account_service_login_v2(account.get(), cfg.server.c_str(), cfg.user.c_str(), cfg.password.c_str(),
+                cfg.installation_id.c_str(), cfg.device_id.c_str(),
                 cfg.relay_only ? 1 : 0) != P2P_OK) {
-            SetWorkerStatus(shared, P2P_STOPPED, p2p_last_error() ? p2p_last_error() : L"账号登录请求失败");
+            SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"账号登录请求失败"));
             sleep_interruptible(5000);
             continue;
         }
@@ -361,21 +365,22 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
             continue;
         }
 
-        const std::wstring dev_id = p2p_account_device_id(account.get()) ? p2p_account_device_id(account.get()) : L"";
+        const char* id = p2p_account_device_id_v2(account.get());
+        const std::wstring dev_id(winrt::to_hstring(id ? id : ""));
         SetWorkerStatus(shared, P2P_WAITING, L"系统服务已就绪 · 等待远程连接 (SYSTEM)", false, dev_id, cfg.user, cfg.monitor_index);
 
         while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
-            const p2p_connection_options_v1 settings{L"", L"", "", 0, 1, 0};
+            const p2p_connection_options_v2 settings{nullptr, nullptr, "", 0, 1, 0};
             std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
-                p2p_stream_create(account.get(), 1, nullptr, nullptr, &settings), p2p_stream_destroy);
+                p2p_stream_create_v2(account.get(), 1, nullptr, nullptr, &settings), p2p_stream_destroy);
             if (!stream) {
-                SetWorkerStatus(shared, P2P_STOPPED, p2p_last_error() ? p2p_last_error() : L"无法创建主机接收会话");
+                SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"无法创建主机接收会话"));
                 sleep_interruptible(3000);
                 break;
             }
             HMONITOR monitor = SelectMonitor(cfg.monitor_index);
             if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
-                SetWorkerStatus(shared, P2P_STOPPED, p2p_last_error() ? p2p_last_error() : L"无法启动主机接收");
+                SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"无法启动主机接收"));
                 sleep_interruptible(3000);
                 break;
             }
@@ -389,8 +394,8 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
             std::wstring refresh_error;
             if (p2p_account_refresh(account.get()) != P2P_OK
                 || !WaitAccountComplete(account.get(), stop_event, refresh_error)) break;
-            const auto* current = p2p_account_device_id(account.get());
-            if (!current || cfg.device_id != current) {
+            const auto* current = p2p_account_device_id_v2(account.get());
+            if (!current || cfg.device_id != std::wstring_view(winrt::to_hstring(current))) {
                 SetWorkerStatus(shared, P2P_STOPPED, L"服务绑定的设备已移除，请在客户端重新配置", false, L"");
                 WaitForSingleObject(stop_event, INFINITE);
                 break;
@@ -947,7 +952,7 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             if (field == L"lan") merge({L"lan_enabled", L"lan_port", L"lan_access_code"});
             else if (field == L"monitor") merge({L"monitor_index"});
             else if (field == L"cloud") merge({L"server", L"user", L"password", L"installation_id",
-                L"device_id", L"compatible_http", L"relay_only"});
+                L"device_id", L"relay_only"});
             else return 2;
             obj = std::move(stored);
         } else if (mode == L"--disable-cloud") {

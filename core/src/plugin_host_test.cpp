@@ -533,7 +533,9 @@ int TestFileClipboard(const std::filesystem::path& root) {
     }, fixture.root, {}, fixture.root);
     source.SetConnected(true);
     Deliver(source, {plugin, "hello", "1"});
-    Check(source_log.Wait({plugin, "ready", "1"}), "Source file clipboard did not negotiate");
+    Deliver(source, {plugin, "hello", "2"});
+    Check(source_log.Wait({plugin, "ready", "2"}), "Source file clipboard did not negotiate");
+    Check(source_log.Count({plugin, "ready", "1"}) == 0, "Obsolete file clipboard handshake was accepted");
     Check(clipboard.PutVirtualFile(), "Could not copy an external virtual file");
     Check(source_log.Wait({plugin, "problem", "external_files"}), "External files were silently ignored");
     Check(clipboard.PutFiles({folder, empty}), "Could not copy paths to the clipboard");
@@ -560,7 +562,7 @@ int TestFileClipboard(const std::filesystem::path& root) {
         }
     } connection(link_mutex, link, receiver);
     receiver.SetConnected(true);
-    Check(source_log.Wait({plugin, "ready", "1"}, 2), "Destination file clipboard did not negotiate");
+    Check(source_log.Wait({plugin, "ready", "2"}, 2), "Destination file clipboard did not negotiate");
 
     Deliver(receiver, {plugin, "problem", "external_files"});
     Deliver(receiver, {plugin, "problem", "external_files"});
@@ -1048,7 +1050,7 @@ void TestConnectionStatus(const std::filesystem::path& root) {
     fixture.CopyPlugin(root / "session-stopwatch");
     fixture.Plugin("overlay-test", R"lua(
         assert(p2p.channel == nil and p2p.config ~= nil)
-        assert(p2p.overlay.set_text("legacy"))
+        assert(p2p.overlay.set("default", {text="first"}))
         assert(p2p.overlay.set("debug", {text="value", anchor="top-center", priority=7,
             font_size=15, opacity=150, monospace=true, text_color="#000000"}))
         assert(p2p.overlay.set("third", {text="third"}))
@@ -1059,7 +1061,7 @@ void TestConnectionStatus(const std::filesystem::path& root) {
     )lua", "viewer", "main.lua", true, R"("overlay", "config")");
     fixture.Plugin("channel-overlay", R"lua(
         p2p.channel.on_message(function(kind, text)
-            if kind == "status" then p2p.overlay.set_text(text) end
+            if kind == "status" then p2p.overlay.set("default", {text=text}) end
         end)
     )lua", "viewer", "main.lua", true, R"("overlay", "channel")");
     const auto store = std::make_shared<PluginOverlays>();
@@ -1075,7 +1077,9 @@ void TestConnectionStatus(const std::filesystem::path& root) {
     do {
         store->Read(snapshot);
         if (snapshot.items.size() == 7) {
-            const auto text = overlay.OverlayText();
+            const auto status = std::ranges::find(snapshot.items, L"connection-status:default", &PluginOverlayItem::id);
+            Check(status != snapshot.items.end() && status->visible, "Connection status overlay missing");
+            const auto& text = status->text;
             Check(text.find(L"1920×1080") != std::wstring::npos && text.find(L"60 fps") != std::wstring::npos
                 && text.find(L"RTT 12.5 ms") != std::wstring::npos, "Local overlay metrics are incorrect");
             const auto find = [&](std::wstring_view id) {

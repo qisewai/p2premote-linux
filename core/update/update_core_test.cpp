@@ -178,6 +178,9 @@ void TestArchiveVerifyAndSwap() {
     m.size = size;
     m.signature = SignDigestBase64(priv, sha);
 
+    m.target = "windows-x64";
+    CHECK(!ParseUpdateManifest(SerializeUpdateManifest(m)));
+    SignUpdateManifest(m, priv);
     const std::string json = SerializeUpdateManifest(m);
     const auto parsed = ParseUpdateManifest(json, &err);
     CHECK(parsed.has_value());

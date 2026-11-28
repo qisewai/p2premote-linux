@@ -47,14 +47,13 @@ int main(int argc, char* argv[]) {
     after_update.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(after_update);
 #if defined(Q_OS_WIN)
-    const QCommandLineOption compatibility(QStringLiteral("compat-account"), QStringLiteral("使用兼容账号请求"));
     const QCommandLineOption ice(QStringLiteral("ice-trace"), QStringLiteral("记录 ICE 诊断"), QStringLiteral("目录"));
     const QCommandLineOption latency(QStringLiteral("latency-trace"), QStringLiteral("记录延迟诊断"), QStringLiteral("目录"));
     const QCommandLineOption lan_host(QStringLiteral("lan-host"), QStringLiteral("启动局域网无人值守被控模式"));
     const QCommandLineOption lan_port(QStringLiteral("lan-port"), QStringLiteral("局域网监听端口"), QStringLiteral("端口"));
     QCommandLineOption elevated_restart(QStringLiteral("elevated-restart"));
     elevated_restart.setFlags(QCommandLineOption::HiddenFromHelp);
-    parser.addOptions({compatibility, ice, latency, lan_host, lan_port, elevated_restart});
+    parser.addOptions({ice, latency, lan_host, lan_port, elevated_restart});
 #endif
     parser.process(app);
 
@@ -105,7 +104,6 @@ int main(int argc, char* argv[]) {
 #if defined(Q_OS_WIN)
     options.ice_trace = parser.value(ice).toStdWString();
     options.latency_trace = parser.value(latency).toStdWString();
-    options.compatible_http = parser.isSet(compatibility);
 #endif
     AccountWindow window(std::move(options));
     window.setObjectName(QStringLiteral("accountWindow"));

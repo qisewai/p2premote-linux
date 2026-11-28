@@ -51,14 +51,14 @@ install_runtime() {
 
     local targets=("$runtime" "$launcher" /usr/local/share/p2premote
         /usr/local/share/applications/p2premote.desktop /etc/xdg/autostart/p2premote-clipboard.desktop)
-    local stages=() active_units=() replaced=() index target stage unit
+    local stages=() host_was_active=0 replaced=() index target stage
     local committed=0
     rollback_install() {
         local result=$?
         trap - EXIT
         if (( ! committed )); then
             set +e
-            if (( ${#active_units[@]} )); then systemctl stop "${active_units[@]}"; fi
+            if (( host_was_active )); then systemctl stop p2premote-host.service; fi
             for ((index=${#stages[@]}-1; index>=0; --index)); do
                 stage=${stages[index]}
                 target=${targets[index]}
@@ -72,7 +72,7 @@ install_runtime() {
                     fi
                 fi
             done
-            if (( ${#active_units[@]} )); then systemctl start "${active_units[@]}"; fi
+            if (( host_was_active )); then systemctl start p2premote-host.service; fi
         fi
         for stage in "${stages[@]}"; do
             if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
@@ -89,12 +89,10 @@ install_runtime() {
         cp -a --no-preserve=ownership -- "$root$target" "$stage/new"
         chmod -R a+rX,go-w -- "$stage/new"
     done
-    for unit in p2premote-host.service p2premote-cloud-host.service; do
-        if systemctl is-active --quiet "$unit"; then
-            active_units+=("$unit")
-            systemctl stop "$unit"
-        fi
-    done
+    if systemctl is-active --quiet p2premote-host.service; then
+        host_was_active=1
+        systemctl stop p2premote-host.service
+    fi
     for index in "${!targets[@]}"; do
         stage=${stages[index]}
         target=${targets[index]}
@@ -102,7 +100,7 @@ install_runtime() {
         mv -T -- "$stage/new" "$target"
         replaced[index]=1
     done
-    if (( ${#active_units[@]} )); then systemctl start "${active_units[@]}"; fi
+    if (( host_was_active )); then systemctl start p2premote-host.service; fi
     committed=1
     for stage in "${stages[@]}"; do rm -rf -- "$stage"; done
     trap - EXIT HUP INT TERM

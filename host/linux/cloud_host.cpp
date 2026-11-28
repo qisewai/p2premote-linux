@@ -272,7 +272,7 @@ private:
     }
 
     bool send(const QString& type, const QString& payload) {
-        const auto json = QJsonDocument(QJsonObject{{"type", type}, {"payload", payload}, {"minirtc", true}})
+        const auto json = QJsonDocument(QJsonObject{{"type", type}, {"payload", payload}})
             .toJson(QJsonDocument::Compact);
         return socket_.state() == QAbstractSocket::ConnectedState && json.size() <= max_packet_bytes &&
             socket_.bytesToWrite() <= max_packet_bytes && socket_.sendTextMessage(QString::fromUtf8(json)) == json.size();
@@ -314,14 +314,15 @@ private:
             return;
         }
         if (type == "request" && state_ == State::waiting) {
-            if (!ensureMedia() || !media_->StartCloudPeer(TravelMode(ice_, config_.relay_only))) {
+            const bool control = ensureMedia() && media_->SupportsControl();
+            if (!media_ || !media_->StartCloudPeer(TravelMode(ice_, config_.relay_only), control)) {
                 endRoom();
                 return;
             }
             state_ = State::session;
             Publish("negotiating");
             deadline_.start(25000);
-            if (!send("accept", media_->SupportsControl() ? "control" : "view")) reconnect(false);
+            if (!send("accept", control ? "control" : "view")) reconnect(false);
             return;
         }
         if (type != "minirtc" || state_ != State::session) {

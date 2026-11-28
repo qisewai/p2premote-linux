@@ -1,9 +1,10 @@
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 #include <QCoreApplication>
 #include <QEventLoop>
 #include <QHostAddress>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -30,13 +31,14 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> account(p2p_account_create(), p2p_account_destroy);
     bool passed = check(account && p2p_default_server_utf8()[0], "Could not initialize the C ABI");
-    passed &= check(p2p_account_login_v2(account.get(), "https://localhost", "\xC0\xAF", "test", 0, 0, 0) == P2P_ERROR &&
+    passed &= check(p2p_account_login_utf8(account.get(), "https://localhost", "\xC0\xAF", "test", 0, 0) == P2P_ERROR &&
         *p2p_last_error_utf8() && p2p_account_poll_events(account.get()) == P2P_PENDING,
         "Invalid UTF-8 credentials entered the request queue");
 
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost)) return 1;
-    bool received_unicode{};
+    bool received_unicode{}, removed{};
+    const QByteArray device_id(24, 'd');
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
         QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, request = QByteArray{}]() mutable {
@@ -44,19 +46,29 @@ int main(int argc, char** argv) {
             const auto end = request.indexOf("\r\n\r\n");
             if (end < 0) return;
             const auto fields = QJsonDocument::fromJson(request.mid(end + 4)).object();
-            if (fields.isEmpty()) return;
-            received_unicode = request.startsWith("POST /api/v2/login ") &&
-                fields.value("username").toString() == QStringLiteral("测试用户") &&
-                fields.value("password").toString() == QStringLiteral("测试😀");
-            const auto body = QByteArray("{\"accessToken\":\"") + QByteArray(43, 'a') +
-                "\",\"currentDeviceId\":\"\",\"iceServers\":[{\"urls\":\"stun:127.0.0.1:3478\"}]}";
+            QByteArray body;
+            if (request.startsWith("GET /api/v2/devices ")) {
+                body = QJsonDocument(QJsonObject{{"currentDeviceId", QString::fromLatin1(device_id)},
+                    {"devices", QJsonArray{QJsonObject{{"id", QString::fromLatin1(device_id)},
+                        {"name", QStringLiteral("工作站😀")}, {"platform", "Linux"}, {"state", "online"}}}}}).toJson();
+            } else if (request.startsWith("DELETE /api/v2/devices/" + device_id + " ")) {
+                removed = true;
+                body = "{}";
+            } else {
+                if (fields.isEmpty()) return;
+                received_unicode = request.startsWith("POST /api/v2/login ") &&
+                    fields.value("username").toString() == QStringLiteral("测试用户") &&
+                    fields.value("password").toString() == QStringLiteral("测试😀");
+                body = QByteArray("{\"accessToken\":\"") + QByteArray(43, 'a') +
+                    "\",\"currentDeviceId\":\"\",\"iceServers\":[{\"urls\":\"stun:127.0.0.1:3478\"}]}";
+            }
             socket->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
                 QByteArray::number(body.size()) + "\r\n\r\n" + body);
             socket->disconnectFromHost();
         });
     });
     const auto url = QByteArray("http://127.0.0.1:") + QByteArray::number(server.serverPort());
-    if (!check(p2p_account_login_v2(account.get(), url.constData(), "测试用户", "测试😀", 0, 0, 0) == P2P_OK,
+    if (!check(p2p_account_login_utf8(account.get(), url.constData(), "测试用户", "测试😀", 0, 0) == P2P_OK,
             "Could not submit a loopback login")) return 1;
     QEventLoop loop;
     QTimer timer;
@@ -66,11 +78,30 @@ int main(int argc, char** argv) {
         if (result != P2P_PENDING) loop.quit();
     });
     timer.start(10);
-    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
-    loop.exec();
+    auto complete = [&] {
+        result = P2P_PENDING;
+        QTimer deadline;
+        deadline.setSingleShot(true);
+        QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+        deadline.start(3000);
+        loop.exec();
+        return result;
+    };
+    complete();
     passed &= check(result == P2P_OK && received_unicode && p2p_account_signed_in(account.get()) &&
         p2p_account_poll_events(account.get()) == P2P_PENDING, "Loopback credentials or account events did not round-trip");
 
+    p2p_device_v2 device{};
+    passed &= check(p2p_account_refresh(account.get()) == P2P_OK && complete() == P2P_OK &&
+        p2p_account_device_count(account.get()) == 1 && p2p_account_device_v2(account.get(), 0, &device) == P2P_OK &&
+        QByteArray(device.id) == device_id && QString::fromUtf8(device.name) == QStringLiteral("工作站😀") &&
+        QByteArray(device.platform) == "Linux" && QByteArray(device.state) == "online" &&
+        QByteArray(p2p_account_device_id_v2(account.get())) == device_id &&
+        QByteArray(p2p_account_installation_id_v2(account.get())).size() == 43, "UTF-8 device list failed");
+    passed &= check(p2p_account_remove_device_v2(account.get(), device_id.constData()) == P2P_OK &&
+        complete() == P2P_OK && removed && !p2p_account_device_id_v2(account.get()) &&
+        !p2p_account_device_count(account.get()) && p2p_account_device_v2(account.get(), 0, &device) == P2P_ERROR,
+        "UTF-8 device removal failed");
     const p2p_lan_options_v2 lan{"127.0.0.1", P2P_LAN_DEFAULT_PORT, "test-code", 0, nullptr, nullptr};
     const p2p_render_target_v2 unsupported{P2P_RENDER_TARGET_WIN32_WINDOW, 1, nullptr, nullptr};
     passed &= check(!p2p_stream_create_lan_v2(0, &unsupported, &lan), "Accepted a renderer from a different platform");

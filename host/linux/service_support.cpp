@@ -39,12 +39,10 @@ constexpr char systemd_directory[] = "/etc/systemd/system";
 constexpr char enabled_marker[] = "host.enabled";
 constexpr char changing_marker[] = "host.inactive";
 constexpr char unattended_marker[] = "host.unattended";
-constexpr char env_name[] = "host.env";
 constexpr char config_name[] = "host.conf";
 constexpr char service_name[] = "p2premote-host.service";
 constexpr std::size_t max_config_size = 40;
 constexpr char cloud_config_name[] = "cloud-host.conf";
-constexpr char cloud_service_name[] = "p2premote-cloud-host.service";
 constexpr std::size_t max_cloud_config_size = 4096;
 constexpr auto max_install_payload_size = max_cloud_config_size;
 
@@ -79,7 +77,6 @@ bool ReadBounded(int fd, std::string& data, std::size_t limit) {
     return false;
 }
 
-// A missing configuration keeps compatibility with installations using host.env.
 bool ReadConfig(int directory, const char* name, std::size_t limit, std::optional<std::string>& value) {
     const Fd file(openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
     if (file.get() < 0) return errno == ENOENT;
@@ -170,6 +167,7 @@ std::string SelfExecutablePath() {
 } // namespace
 
 bool LoadServiceConfig(HostConfig& config) {
+    config.access_code.clear();
     const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.get() < 0) return errno == ENOENT;
     std::optional<std::string> data;
@@ -185,7 +183,7 @@ bool LoadCloudServiceConfig(std::optional<std::string>& config) {
 
 namespace {
 
-int ManageChannel(const char* name, std::size_t limit, bool enable, bool remove_env,
+int ManageChannel(const char* name, std::size_t limit, bool enable,
     const std::function<bool(std::string_view)>& validate) {
     if (geteuid() != 0) {
         std::cerr << "Administrator authorization is required.\n";
@@ -202,13 +200,7 @@ int ManageChannel(const char* name, std::size_t limit, bool enable, bool remove_
     if (lock.get() < 0) return 1;
     const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (!TrustedDirectory(directory.get()) || faccessat(directory.get(), changing_marker, F_OK, 0) == 0) return 1;
-    if (faccessat(directory.get(), enabled_marker, F_OK, 0) != 0) {
-        // Persist the old opt-in before changing its last enabled channel.
-        if (!Systemctl(service_name, "is-enabled") && !Systemctl(cloud_service_name, "is-enabled") &&
-            !Systemctl(service_name, "is-active") && !Systemctl(cloud_service_name, "is-active")) return 1;
-        if (fchmod(directory.get(), 0755) ||
-            !WriteFileAtomic(directory.get(), config_directory, enabled_marker, "1\n", 0644)) return 1;
-    }
+    if (faccessat(directory.get(), enabled_marker, F_OK, 0) != 0) return 1;
 
     std::optional<std::string> previous;
     if (!ReadConfig(directory.get(), name, limit, previous)) {
@@ -219,7 +211,7 @@ int ManageChannel(const char* name, std::size_t limit, bool enable, bool remove_
     const bool was_running = Systemctl(service_name, "is-active");
 
     if (!enable) {
-        if (!RemoveFile(directory.get(), name) || (remove_env && !RemoveFile(directory.get(), env_name))) {
+        if (!RemoveFile(directory.get(), name)) {
             std::cerr << "Could not remove the saved service configuration.\n";
             return 1;
         }
@@ -290,12 +282,12 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
 } // namespace
 
 int ManageHostService(bool enable) {
-    return ManageChannel(config_name, max_config_size, enable, true,
+    return ManageChannel(config_name, max_config_size, enable,
         [](std::string_view data) { HostConfig config; return ParseConfig(data, config); });
 }
 
 int ManageCloudHostService(bool enable, const std::function<bool(std::string_view)>& validate) {
-    return ManageChannel(cloud_config_name, max_cloud_config_size, enable, false, validate);
+    return ManageChannel(cloud_config_name, max_cloud_config_size, enable, validate);
 }
 
 int InstallHostServices(const std::function<bool(std::string_view)>& validate_cloud) {
@@ -327,10 +319,9 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
     }
     if (fstatat(config.get(), enabled_marker, &st, AT_SYMLINK_NOFOLLOW) == 0) return 0;
     if (errno != ENOENT) return 1;
-    // An active legacy installation already owns its channel settings.
-    if (Systemctl(service_name, "is-enabled") || Systemctl(cloud_service_name, "is-enabled") ||
-        Systemctl(service_name, "is-active") || Systemctl(cloud_service_name, "is-active")) {
-        return WriteFileAtomic(config.get(), config_directory, enabled_marker, "1\n", 0644) ? 0 : 1;
+    if (Systemctl(service_name, "is-enabled") || Systemctl(service_name, "is-active")) {
+        std::cerr << "Uninstall the unmanaged host service before enabling reception.\n";
+        return 1;
     }
     std::optional<std::string> previous_cloud;
     if (!ReadConfig(config.get(), cloud_config_name, max_cloud_config_size, previous_cloud)) return 1;
@@ -350,11 +341,6 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
                 (st.st_mode & 0022) || !ReadBounded(file.get(), contents, 8192) ||
                 !WriteFileAtomic(units.get(), systemd_directory, service_name, contents, 0644)) return false;
             unit_created = true;
-        }
-        // Clean up any legacy separate cloud unit if present.
-        if (fstatat(units.get(), cloud_service_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-            Systemctl(cloud_service_name, "disable", "--now");
-            RemoveFile(units.get(), cloud_service_name);
         }
         if (!Systemctl(nullptr, "daemon-reload") || !RemoveFile(config.get(), unattended_marker)) return false;
         if (!payload.empty()) {
@@ -390,11 +376,7 @@ int SetUnattended(bool enabled) {
     const Fd lock(LockServiceChanges());
     const Fd config(open(config_directory, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (lock.get() < 0 || !TrustedDirectory(config.get()) || faccessat(config.get(), changing_marker, F_OK, 0) == 0) return 1;
-    if (faccessat(config.get(), enabled_marker, F_OK, 0) != 0) {
-        if (!Systemctl(service_name, "is-enabled") && !Systemctl(cloud_service_name, "is-enabled") &&
-            !Systemctl(service_name, "is-active") && !Systemctl(cloud_service_name, "is-active")) return 1;
-        if (fchmod(config.get(), 0755) || !WriteFileAtomic(config.get(), config_directory, enabled_marker, "1\n", 0644)) return 1;
-    }
+    if (faccessat(config.get(), enabled_marker, F_OK, 0) != 0) return 1;
     const bool ok = enabled ? WriteFileAtomic(config.get(), config_directory, unattended_marker, "1\n", 0644)
                             : RemoveFile(config.get(), unattended_marker);
     return ok ? 0 : 1;
@@ -410,25 +392,21 @@ int UninstallHostServices() {
     if (config.get() < 0 && errno != ENOENT) return 1;
     if (config.get() >= 0 && (!TrustedDirectory(config.get()) ||
         !WriteFileAtomic(config.get(), config_directory, changing_marker, "1\n", 0644))) return 1;
-    bool stopped = true;
-    for (auto unit : {service_name, cloud_service_name}) {
-        struct stat st{};
-        const bool present = fstatat(units.get(), unit, &st, AT_SYMLINK_NOFOLLOW) == 0;
-        if (!present && errno != ENOENT) return 1;
-        if ((present || Systemctl(unit, "is-active") || Systemctl(unit, "is-enabled")) &&
-            !Systemctl(unit, "disable", "--now")) stopped = false;
-        const int state = SystemctlExit(unit, "is-active");
-        if (state != 3 && state != 4) stopped = false;
-    }
-    if (!stopped) {
-        std::cerr << "Could not stop and disable both host services. Configuration was retained.\n";
+    struct stat st{};
+    const bool present = fstatat(units.get(), service_name, &st, AT_SYMLINK_NOFOLLOW) == 0;
+    if (!present && errno != ENOENT) return 1;
+    if ((present || Systemctl(service_name, "is-active") || Systemctl(service_name, "is-enabled")) &&
+        !Systemctl(service_name, "disable", "--now")) return 1;
+    const int state = SystemctlExit(service_name, "is-active");
+    if (state != 3 && state != 4) {
+        std::cerr << "Could not stop the host service. Configuration was retained.\n";
         return 1;
     }
-    for (auto unit : {service_name, cloud_service_name}) if (!RemoveFile(units.get(), unit)) return 1;
+    if (!RemoveFile(units.get(), service_name)) return 1;
     if (!Systemctl(nullptr, "daemon-reload")) return 1;
 
     if (config.get() < 0) return 0;
-    for (auto name : {unattended_marker, config_name, cloud_config_name, env_name, enabled_marker, changing_marker}) {
+    for (auto name : {unattended_marker, config_name, cloud_config_name, enabled_marker, changing_marker}) {
         if (!RemoveFile(config.get(), name)) return 1;
     }
     // Preserve any unrelated administrator-owned files.
@@ -437,10 +415,6 @@ int UninstallHostServices() {
 
 bool IsUnattendedModeEnabled() noexcept {
     return access("/etc/p2premote/host.unattended", F_OK) == 0;
-}
-
-static bool IsUnattendedEnabled() noexcept {
-    return IsUnattendedModeEnabled();
 }
 
 int ApplyLinuxSystemUpdate(std::string_view archive_path, std::string_view manifest_path) {
@@ -697,7 +671,7 @@ static bool IsClientAlive() noexcept {
 
 bool HostReceptionAllowed() noexcept {
     if (access("/etc/p2premote/host.inactive", F_OK) == 0 || errno != ENOENT) return false;
-    return IsUnattendedEnabled() || IsClientAlive();
+    return access("/etc/p2premote/host.enabled", F_OK) == 0 && (IsUnattendedModeEnabled() || IsClientAlive());
 }
 
 void NotifyHostState(std::string_view state, std::uint16_t port, bool ready) noexcept {

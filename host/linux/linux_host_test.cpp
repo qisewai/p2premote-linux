@@ -19,6 +19,26 @@
 #include <thread>
 #include <vector>
 
+// Stand in for the media transport at its C ABI. The host still runs its
+// production callbacks, capture thread, input gates and status publisher.
+struct Peer { Params callbacks; };
+static Peer mock_peer{};
+extern "C" int AddAudioStream(PeerPtr*, const char*) { return 0; }
+extern "C" const p2premote::native_minirtc::Api* P2PRemoteMiniRtcApi(unsigned version) {
+    using namespace p2premote::native_minirtc;
+    static const Api api = [] {
+        Api value{};
+        value.create = [](const Params* params) { mock_peer.callbacks = *params; return &mock_peer; };
+        value.destroy = [](PeerPtr** peer) { *peer = nullptr; };
+        value.add_video = [](PeerPtr*, const char*) { return 0; };
+        value.add_data = [](PeerPtr*, const char*, bool) { return 0; };
+        value.init = [](PeerPtr*, SendSignal, void*) { return 0; };
+        value.send_video = [](PeerPtr*, const MiniRtcVideoFrame*, const char*) { return 0; };
+        return value;
+    }();
+    return version == abi_version ? &api : nullptr;
+}
+
 namespace {
 
 void Check(bool condition, std::source_location source = std::source_location::current()) {
@@ -144,6 +164,7 @@ void CheckFrameFormatsAndActivity() {
     std::jthread stopper([&] { stopping.request_stop(); });
     Check(!slot.Wait(1s, stopping.get_token()));
     slot.Clear();
+    Check(slot.Wait(1ms) && !slot.Wait(1ms));
     Check(!slot.Acquire());
     std::jthread source([&] { slot.Push(frame); });
     Check(slot.Wait(1s));
@@ -161,7 +182,7 @@ public:
     std::string Describe() const override { return "mock input"; }
 
     bool available{};
-    int wakes{}, packets{}, commands{}, releases{};
+    std::atomic_int wakes{}, packets{}, commands{}, releases{};
 };
 
 class MockDesktopSession final : public p2premote::linux_host::DesktopSession {
@@ -183,14 +204,15 @@ public:
     StateType State() const override { return state; }
     p2premote::linux_host::DesktopTarget Target() const override { return target; }
     p2premote::linux_host::DesktopCapabilities Capabilities() const override {
-        return {true, input.available, false, !target.session_id.empty()};
+        return {true, permit_input, false, !target.session_id.empty()};
     }
     p2premote::linux_host::InputSink* Input() noexcept override { return &input; }
     std::string Describe() const override { return "mock desktop"; }
 
-    StateType state{};
+    std::atomic<StateType> state{};
     p2premote::linux_host::DesktopTarget target;
     p2premote::linux_host::LatestFrameSlot frames;
+    std::atomic_bool permit_input{true};
     MockInputSink input;
 };
 
@@ -200,7 +222,8 @@ void CheckDesktopAccess() {
     MockDesktopSession desktop;
     DesktopAccess access;
     Check(desktop.Start() && desktop.State() == DesktopSessionState::waiting_permission);
-    access.Attach(desktop.Input());
+    access.Attach(desktop);
+    access.SetPeerControl(true);
     Check(desktop.Capabilities().capture_video && !access.CanInject());
     Check(!access.Matches(desktop.State(), desktop.Target()) && !access.UserTarget());
     desktop.target = {DisplayServer::x11, 1000, "3", 2, "/run/user/1000", 1, true};
@@ -209,13 +232,17 @@ void CheckDesktopAccess() {
     access.Apply(InputPacket{InputKind::button_down, 1, 0, 0, 1, 100}, 100);
     Check(desktop.input.packets == 0 && desktop.input.wakes == 0);
     desktop.input.available = true;
+    desktop.permit_input = false;
+    access.Apply(InputPacket{InputKind::button_down, 1, 0, 0, 1, 101}, 101);
+    Check(!access.CanInject() && desktop.input.packets == 0);
+    desktop.permit_input = true;
     access.Apply(InputPacket{InputKind::button_down, 1, 0, 0, 1, 101}, 101);
     access.Apply(InputCommand{InputCommandKind::shortcut, {0x1b}, 102}, 102);
     Check(desktop.input.packets == 1 && desktop.input.commands == 1);
 
     MockDesktopSession::Frame old_frame{};
     old_frame.desktop_epoch = desktop.target.epoch;
-    const auto releases = desktop.input.releases;
+    const auto releases = desktop.input.releases.load();
     desktop.target.epoch++;
     Check(!desktop.IsFrameCurrent(old_frame) && access.Recheck(desktop.State(), desktop.Target(), 103));
     Check(desktop.input.releases == releases + 1 && !access.UserTarget());
@@ -234,12 +261,72 @@ void CheckDesktopAccess() {
 void CheckMockHostSession() {
     using namespace p2premote::linux_host;
     auto backend = std::make_unique<MockDesktopSession>();
-    const auto* desktop = backend.get();
-    LinuxHostSession::CloudCallbacks unused{
-        [](std::string, std::uint64_t) {}, [](std::uint64_t) {}, [](std::string_view) {}};
-    LinuxHostSession host(HostConfig{}, std::move(backend), unused);
-    Check(host.Valid() && !host.SupportsControl() && !host.PeerActive());
-    Check(desktop->State() == DesktopSessionState::waiting_permission);
+    using namespace std::chrono_literals;
+    auto* desktop = backend.get();
+    desktop->target = {DisplayServer::x11, 1000, "login", 2, "/run/user/1000", 1, true};
+    desktop->input.available = true;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::string> states;
+    LinuxHostSession::CloudCallbacks callbacks{
+        [](std::string, std::uint64_t) {}, [](std::uint64_t) {}, [&](std::string_view state) {
+            std::lock_guard lock(mutex);
+            states.emplace_back(state);
+            changed.notify_one();
+        }};
+    auto expect = [&](const char* state) {
+        std::unique_lock lock(mutex);
+        Check(changed.wait_for(lock, 2s, [&] { return !states.empty(); }));
+        Check(states.front() == state);
+        states.erase(states.begin());
+    };
+    char directory[] = "/tmp/p2premote-host-test-XXXXXX";
+    Check(mkdtemp(directory));
+    HostConfig config;
+    config.log_dir = directory;
+    LinuxHostSession host(config, std::move(backend), callbacks);
+    Check(host.Valid() && host.SupportsControl() && !host.PeerActive());
+    Check(host.StartCloudPeer(TurnDisabled, true));
+    const auto& peer = mock_peer.callbacks;
+    peer.on_connection_status(Connected, nullptr, 0, peer.user_data);
+    expect("display");
+    expect("permission");
+    std::array<std::uint8_t, 64 * 64 * 4> pixels{};
+    desktop->state = DesktopSessionState::ready;
+    desktop->frames.Push({64, 64, VideoPixelFormat::bgra32, pixels.data(), 256, nullptr, 0, 1, 0, {}, 1});
+    expect("display");
+    expect("streaming");
+    const auto down = p2premote::EncodeInput({p2premote::InputKind::button_down, 1, 0, 0, 1, 100});
+    const auto click = [&] {
+        peer.on_receive_data_buffer(reinterpret_cast<const char*>(down.data()), down.size(), "viewer", 6,
+            "control-v3", 10, peer.user_data);
+    };
+    click();
+    Check(desktop->input.packets == 1);
+    auto releases = desktop->input.releases.load();
+    desktop->permit_input = false;
+    expect("viewing");
+    click();
+    Check(desktop->input.releases > releases && desktop->input.packets == 1);
+    releases = desktop->input.releases.load();
+    desktop->state = DesktopSessionState::revoked;
+    desktop->frames.Clear();
+    expect("revoked");
+    Check(desktop->input.releases > releases);
+    host.StopCloudPeer();
+    // A viewer admitted in view-only mode cannot gain control when local permissions return.
+    desktop->state = DesktopSessionState::ready;
+    desktop->permit_input = true;
+    desktop->frames.Push({64, 64, VideoPixelFormat::bgra32, pixels.data(), 256, nullptr, 0, 2, 0, {}, 1});
+    Check(host.StartCloudPeer(TurnDisabled, false));
+    peer.on_connection_status(Connected, nullptr, 0, peer.user_data);
+    expect("display");
+    expect("viewing");
+    click();
+    Check(desktop->input.packets == 1);
+    host.StopCloudPeer();
+    unlink((config.log_dir + "/console.lock").c_str());
+    rmdir(directory);
 }
 
 } // namespace

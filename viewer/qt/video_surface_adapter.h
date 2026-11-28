@@ -1,6 +1,6 @@
 #pragma once
 
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 #include <p2premote/overlay.h>
 
 #include <functional>

@@ -2433,12 +2433,6 @@ private:
         }
     }
 
-    static int SetOverlayText(lua_State* state) {
-        const auto text = CheckString(state, 1);
-        lua_pushboolean(state, Self(state).PublishOverlay("default", text, {}));
-        return 1;
-    }
-
     static int SetOverlay(lua_State* state) {
         const auto slot = CheckString(state, 1);
         luaL_checktype(state, 2, LUA_TTABLE);
@@ -3039,7 +3033,7 @@ private:
             {nullptr, nullptr}
         };
         static const luaL_Reg overlay[] = {
-            {"set_text", SetOverlayText}, {"set", SetOverlay}, {"clear", ClearOverlay}, {nullptr, nullptr}
+            {"set", SetOverlay}, {"clear", ClearOverlay}, {nullptr, nullptr}
         };
         static const luaL_Reg input[] = {{"send_keys", SendKeys}, {"send_text", SendText}, {"get_state", InputState},
             {"on_state_change", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.lock_state); return 0; }},
@@ -3441,12 +3435,6 @@ void PluginHost::UpdateMetrics(PluginMetrics metrics) {
     impl_->workspace.metrics = std::move(metrics);
 }
 
-std::wstring PluginHost::OverlayText() const {
-    PluginOverlaySnapshot snapshot;
-    impl_->overlays->Read(snapshot);
-    const auto item = std::ranges::find(snapshot.items, L"connection-status:default", &PluginOverlayItem::id);
-    return item != snapshot.items.end() && item->visible ? item->text : std::wstring{};
-}
 void PluginHost::UpdateLockState(bool caps, bool num) {
     bool notify{};
     {

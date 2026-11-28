@@ -440,7 +440,7 @@ public:
             });
         }
         if (!driver_->handle()) {
-            status_text_ = QString::fromWCharArray(p2p_last_error());
+            status_text_ = QString::fromUtf8(p2p_last_error_utf8());
             raw_status_text_ = status_text_;
             state_ = P2P_STOPPED;
             updateStageOverlay();
@@ -555,7 +555,7 @@ public:
 
     void stop() {
         if (driver_ && driver_->handle()) {
-            driver_->update(p2p_stream_stop(driver_->handle(), nullptr));
+            driver_->update(p2p_stream_stop_v2(driver_->handle(), nullptr));
         }
     }
 
@@ -1396,7 +1396,7 @@ void RemoteWindow::populateActionsMenu(QMenu& menu, RemoteSessionTab* session) {
         const auto file = QFileDialog::getSaveFileName(this, QStringLiteral("导出连接诊断"),
             QStringLiteral("viewer-stream.csv"), QStringLiteral("CSV 文件 (*.csv)"));
         if (!file.isEmpty() && p2p_stream_export_csv(session->handle(), file.toStdWString().c_str()) != P2P_OK) {
-            QMessageBox::warning(this, QStringLiteral("无法导出 CSV"), QString::fromWCharArray(p2p_last_error()));
+            QMessageBox::warning(this, QStringLiteral("无法导出 CSV"), QString::fromUtf8(p2p_last_error_utf8()));
         }
     });
 

@@ -119,9 +119,9 @@ jobs:
           }
           cmake --preset windows-x64-qt "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/update-windows-x64.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test
+          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test input_protocol_test core_api_test stream_events_test direct_signal_test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --preset windows-x64-qt-release -R '^update_' --output-on-failure
+          ctest --preset windows-x64-qt-release -R '^(update_.*|input_protocol_test|core_api_test|stream_events_test|direct_signal_test)$' --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
           cmake --install out/build/windows-x64-qt --config Release --prefix $stage
@@ -157,7 +157,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build nasm autoconf automake libtool pkg-config patchelf \
             libavcodec-dev libavutil-dev libyuv-dev libssl-dev liblua5.4-dev libsecret-1-dev \
-            libpulse-dev libfuse3-dev libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+            libpulse-dev libfuse3-dev fuse3 libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
             libxcb-render-util0 libxcb-shape0 libxcb-sync1 libxcb-xkb1 libxkbcommon-x11-0 \
             libxau-dev libsystemd-dev libgl1-mesa-dev zlib1g-dev libbz2-dev
@@ -208,7 +208,7 @@ jobs:
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR;$deps/ghostty" \
             "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/update-linux-x64.json"
           cmake --build --preset linux-x64 --parallel 4
-          ctest --preset linux-x64 -R '^update_' --output-on-failure
+          ctest --preset linux-x64 --output-on-failure
           DESTDIR="$RUNNER_TEMP/linux-stage" cmake --install out/build/linux-x64
           python3 tools/p2prelease/Bundle-LinuxRuntime.py "$RUNNER_TEMP/linux-stage/usr/local/libexec/p2premote"
           tar -cf "$RUNNER_TEMP/linux-x64.tar" -C "$RUNNER_TEMP/linux-stage" .

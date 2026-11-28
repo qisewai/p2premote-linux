@@ -82,8 +82,9 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     const bool marker = QFileInfo::exists(QStringLiteral("/etc/p2premote/host.enabled"));
     info.needs_cleanup = QFileInfo::exists(QStringLiteral("/etc/p2premote/host.inactive"));
     const bool active = unit->state == QStringLiteral("active");
-    info.installed = marker || info.needs_cleanup || unit->enabled || active;
-    info.unattended = QFileInfo::exists(QStringLiteral("/etc/p2premote/host.unattended"));
+    info.needs_cleanup |= !marker && (unit->enabled || active);
+    info.installed = marker || info.needs_cleanup;
+    info.unattended = marker && QFileInfo::exists(QStringLiteral("/etc/p2premote/host.unattended"));
     info.enabled = unit->enabled;
     info.cloud_installed = unit->installed;
     info.running = active;

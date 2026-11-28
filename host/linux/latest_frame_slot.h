@@ -31,7 +31,9 @@ public:
 
     bool Wait(std::chrono::microseconds timeout, std::stop_token stop = {}) {
         std::unique_lock lock(mutex_);
-        return activity_.wait_for(lock, stop, timeout, [this] { return changed_; });
+        if (!activity_.wait_for(lock, stop, timeout, [this] { return changed_; })) return false;
+        changed_ = false;
+        return true;
     }
 
     std::optional<VideoFrameView> Acquire() {

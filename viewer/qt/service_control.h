@@ -43,7 +43,6 @@ struct HostServiceConfig {
     std::wstring password;
     QString installation_id;
     QString device_id;
-    bool compatible_http{};
     bool relay_only{};
     bool lan_enabled{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};

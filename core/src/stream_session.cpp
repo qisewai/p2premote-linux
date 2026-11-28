@@ -1145,11 +1145,6 @@ std::wstring_view StreamSession::PluginNotice() const noexcept {
     return {};
 }
 
-std::wstring StreamSession::OverlayText() const {
-    const auto* active = impl_->active.get();
-    return active && active->overlay_plugin ? active->overlay_plugin->OverlayText() : std::wstring{};
-}
-
 void StreamSession::ReadOverlays(PluginOverlaySnapshot& snapshot) const {
     const auto* active = impl_->active.get();
     if (active && active->overlays && impl_->state == StreamState::streaming) {

@@ -137,7 +137,7 @@ void checkOutgoing(PluginHost& host, Peer& peer, const QTemporaryDir& temp, QCli
     check(QDir().mkpath(folder + QStringLiteral("/Empty")), "Could not create fixture directory");
     const auto name = QStringLiteral("样本.txt");
     const auto path = QDir(folder).filePath(name);
-    const QByteArray content(40000, 'a');
+    const QByteArray content(65000, 'a');
     QFile file(path);
     check(file.open(QIODevice::WriteOnly) && file.write(content) == content.size(), "Could not write fixture file");
     file.close();
@@ -157,7 +157,7 @@ void checkOutgoing(PluginHost& host, Peer& peer, const QTemporaryDir& temp, QCli
     Peer::receive(host, "read", request.toStdString());
     const auto first = peer.take("data");
     const auto second = peer.take("data");
-    check(first.size() == 32768 + 8 && second.size() == 40000 - 32768 + 8, "Legacy peer chunk size did not work");
+    check(first.size() == 56 * 1024 + 8 && second.size() == content.size() - 56 * 1024 + 8, "Unexpected file clipboard chunk boundaries");
     check(first.substr(8) + second.substr(8) == content.toStdString(), "Outgoing bytes changed");
 }
 
@@ -294,7 +294,7 @@ int main(int argc, char** argv) {
         PluginHost host(false, [&](auto frame) { return peer.send(frame); }, root);
         host.SetConnected(true);
         check(peer.take("hello") == "2", "File clipboard plugin did not load");
-        Peer::receive(host, "ready", "1");
+        Peer::receive(host, "ready", "2");
         checkOutgoing(host, peer, temp, *QApplication::clipboard());
         checkIncomingVirtualFuse(host, peer, *QApplication::clipboard());
     } catch (const std::exception& error) {

@@ -11,14 +11,15 @@
 #include <winrt/Windows.Foundation.Collections.h>
 
 #include <p2premote/plugin_protocol.h>
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 using namespace p2premote;
 using namespace p2premote::abi;
 
 struct p2p_stream {
-    p2p_stream(bool host, ConnectionOptions connection, HWND parent)
+    p2p_stream(bool host, ConnectionOptions connection, HWND parent, const p2p_render_target_v2* target)
         : host(host), diagnostics(connection.diagnostics && !host), poll_cursor(host || !connection.video_cursor),
+          fullscreen(target ? target->request_fullscreen : nullptr), fullscreen_context(target ? target->context : nullptr),
           session(host, std::move(connection)), input(session) {
         if (host || diagnostics) return;
         if (!parent || GetWindowThreadProcessId(parent, nullptr) != GetCurrentThreadId()) {
@@ -129,7 +130,6 @@ struct p2p_stream {
         } else if ((message == WM_KEYDOWN || message == WM_KEYUP) && wparam == VK_F11) {
             if (message == WM_KEYDOWN && !(lparam & (1L << 30))) {
                 if (self.fullscreen) self.fullscreen(self.fullscreen_context);
-                else if (self.legacy_fullscreen) PostMessageW(GetParent(window), P2P_VIDEO_FULLSCREEN_MESSAGE, 0, 0);
             }
             return 0;
         } else {
@@ -143,7 +143,7 @@ struct p2p_stream {
             } catch (...) {
                 ReportException();
                 Guard([&] {
-                    self.session.Stop(p2p_last_error());
+                    self.session.Stop(FromUtf8(p2p_last_error_utf8()));
                     self.SyncState();
                 });
                 return 0;
@@ -156,10 +156,9 @@ struct p2p_stream {
     bool host;
     bool diagnostics;
     bool poll_cursor;
-    bool legacy_fullscreen{true};
     void (*fullscreen)(void*){};
     void* fullscreen_context{};
-    std::string status_utf8, codec_utf8, notice_utf8, ice_protocol_utf8;
+    std::string status_utf8, codec_utf8, notice_utf8;
     StreamSession session;
     ViewerInput input;
     HWND surface{};
@@ -168,7 +167,6 @@ struct p2p_stream {
     bool move_timer_armed{};
     std::int64_t move_timer_deadline{};
     bool pumping_video{};
-    std::wstring status, notice, overlay;
     PluginOverlaySnapshot overlays;
     StreamStatistics stats;
     std::vector<PluginMenuItem> menu;
@@ -177,12 +175,25 @@ struct p2p_stream {
     AgentSummary current_agent_summary;
 };
 
-p2p_stream* p2p_stream_create(const p2p_account* account, int32_t host,
-    const wchar_t* remote_device, void* video_parent, const p2p_connection_options_v1* options) {
+namespace {
+
+HWND VideoParent(const p2p_render_target_v2* target) {
+    if (!target || (target->kind == P2P_RENDER_TARGET_NONE && !target->native_target)) return nullptr;
+    if (target->kind != P2P_RENDER_TARGET_WIN32_WINDOW || !target->native_target) {
+        throw std::invalid_argument("此平台不支持指定的视频渲染目标");
+    }
+    return reinterpret_cast<HWND>(target->native_target);
+}
+
+} // namespace
+
+p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host,
+    const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options) {
     p2p_stream* stream{};
     Guard([&] {
+        const auto video_parent = VideoParent(target);
         auto connection = GetConnection(account);
-        if (host && !p2p_account_device_id(account)) {
+        if (host && !p2p_account_device_id_v2(account)) {
             throw std::invalid_argument("请先将本机添加到账号设备");
         }
         connection.diagnostics = options && options->diagnostics;
@@ -190,28 +201,30 @@ p2p_stream* p2p_stream_create(const p2p_account* account, int32_t host,
             throw std::invalid_argument("请选择目标设备并创建视频窗口");
         }
         connection.auto_control = host && (!options || options->auto_control);
-        if (!host) connection.remote_device = remote_device;
+        if (!host) connection.remote_device = FromUtf8(remote_device);
         if (options) {
             if (options->ice_trace_directory && *options->ice_trace_directory) {
-                connection.ice_trace_dir = std::filesystem::absolute(options->ice_trace_directory);
+                connection.ice_trace_dir = std::filesystem::absolute(FromUtf8(options->ice_trace_directory));
                 std::filesystem::create_directories(connection.ice_trace_dir);
             }
             if (options->latency_trace_directory && *options->latency_trace_directory) {
-                connection.latency_trace_dir = std::filesystem::absolute(options->latency_trace_directory);
+                connection.latency_trace_dir = std::filesystem::absolute(FromUtf8(options->latency_trace_directory));
                 std::filesystem::create_directories(connection.latency_trace_dir);
             }
             ApplyIceOverrides(connection, options->stun_url ? options->stun_url : "", options->stun_only != 0);
         }
-        stream = new p2p_stream(host != 0, std::move(connection), static_cast<HWND>(video_parent));
+        stream = new p2p_stream(host != 0, std::move(connection), video_parent, target);
     });
     return stream;
 }
 
-p2p_stream* p2p_stream_create_lan(int32_t host, void* video_parent, const p2p_lan_options_v1* options) {
+p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target, const p2p_lan_options_v2* options) {
     p2p_stream* stream{};
     Guard([&] {
+        const auto video_parent = VideoParent(target);
         const auto& opt = Required(options);
-        if (!opt.access_code || std::wcslen(opt.access_code) < 6 || std::wcslen(opt.access_code) > 32) {
+        const auto code = FromUtf8(opt.access_code);
+        if (code.size() < 6 || code.size() > 32) {
             throw std::invalid_argument("局域网被控码长度需为 6 至 32 位");
         }
         if (!host && (!opt.host_address || !*opt.host_address || !video_parent)) {
@@ -219,86 +232,21 @@ p2p_stream* p2p_stream_create_lan(int32_t host, void* video_parent, const p2p_la
         }
         ConnectionOptions connection;
         connection.lan_direct = true;
-        connection.lan_host = opt.host_address ? opt.host_address : L"";
+        connection.lan_host = FromUtf8(opt.host_address);
         connection.lan_port = opt.port ? opt.port : kLanDefaultPort;
-        connection.lan_access_code = opt.access_code;
+        connection.lan_access_code = code;
         connection.auto_control = host && (opt.auto_control != 0);
         if (opt.ice_trace_directory && *opt.ice_trace_directory) {
-            connection.ice_trace_dir = std::filesystem::absolute(opt.ice_trace_directory);
+            connection.ice_trace_dir = std::filesystem::absolute(FromUtf8(opt.ice_trace_directory));
             std::filesystem::create_directories(connection.ice_trace_dir);
         }
         if (opt.latency_trace_directory && *opt.latency_trace_directory) {
-            connection.latency_trace_dir = std::filesystem::absolute(opt.latency_trace_directory);
+            connection.latency_trace_dir = std::filesystem::absolute(FromUtf8(opt.latency_trace_directory));
             std::filesystem::create_directories(connection.latency_trace_dir);
         }
-        stream = new p2p_stream(host != 0, std::move(connection), static_cast<HWND>(video_parent));
+        stream = new p2p_stream(host != 0, std::move(connection), video_parent, target);
     });
     return stream;
-}
-
-namespace {
-
-void* VideoParent(const p2p_render_target_v2* target) {
-    if (!target || (target->kind == P2P_RENDER_TARGET_NONE && !target->native_target)) return nullptr;
-    if (target->kind != P2P_RENDER_TARGET_WIN32_WINDOW || !target->native_target) {
-        throw std::invalid_argument("此平台不支持指定的视频渲染目标");
-    }
-    return reinterpret_cast<void*>(target->native_target);
-}
-
-p2p_stream* WithRenderer(p2p_stream* stream, const p2p_render_target_v2* target) {
-    if (stream) {
-        stream->legacy_fullscreen = false;
-        if (target) {
-            stream->fullscreen = target->request_fullscreen;
-            stream->fullscreen_context = target->context;
-        }
-    }
-    return stream;
-}
-
-} // namespace
-
-p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host, const char* device,
-    const p2p_render_target_v2* target, const p2p_connection_options_v2* options) {
-    try {
-        const auto parent = VideoParent(target);
-        const auto remote = FromUtf8(device);
-        if (!options) return WithRenderer(p2p_stream_create(account, host, remote.c_str(), parent, nullptr), target);
-        const auto ice_trace = FromUtf8(options->ice_trace_directory);
-        const auto latency_trace = FromUtf8(options->latency_trace_directory);
-        const p2p_connection_options_v1 legacy{ice_trace.c_str(), latency_trace.c_str(), options->stun_url,
-            options->stun_only, options->auto_control, options->diagnostics};
-        return WithRenderer(p2p_stream_create(account, host, remote.c_str(), parent, &legacy), target);
-    } catch (...) {
-        ReportException();
-        return nullptr;
-    }
-}
-
-p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
-    const p2p_lan_options_v2* options) {
-    try {
-        const auto parent = VideoParent(target);
-        const auto& opt = Required(options);
-        const auto address = FromUtf8(opt.host_address), code = FromUtf8(opt.access_code);
-        const auto ice_trace = FromUtf8(opt.ice_trace_directory), latency_trace = FromUtf8(opt.latency_trace_directory);
-        const p2p_lan_options_v1 legacy{address.c_str(), opt.port, code.c_str(), opt.auto_control,
-            ice_trace.c_str(), latency_trace.c_str()};
-        return WithRenderer(p2p_stream_create_lan(host, parent, &legacy), target);
-    } catch (...) {
-        ReportException();
-        return nullptr;
-    }
-}
-
-int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason) {
-    try {
-        const auto converted = FromUtf8(reason);
-        return p2p_stream_stop(stream, reason ? converted.c_str() : nullptr);
-    } catch (...) {
-        return ReportException();
-    }
 }
 
 struct p2p_lan_scanner {
@@ -356,10 +304,10 @@ int32_t p2p_stream_start(p2p_stream* stream, void* monitor, uint32_t fps) {
     });
 }
 
-int32_t p2p_stream_stop(p2p_stream* stream, const wchar_t* reason) {
+int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason) {
     return Guard([&] {
         auto& state = Required(stream);
-        state.session.Stop(reason ? reason : L"已断开");
+        state.session.Stop(reason ? FromUtf8(reason) : L"已断开");
         state.SyncState();
     });
 }
@@ -520,15 +468,16 @@ int32_t p2p_stream_poll_events(p2p_stream* stream, p2p_stream_events_v2* events)
     return P2P_OK;
 }
 
-int32_t p2p_stream_snapshot(p2p_stream* stream, p2p_stream_snapshot_v1* snapshot) {
+int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* snapshot) {
     return Guard([&] {
         auto& state = Required(stream);
-        state.status = state.session.Status();
-        state.notice = state.session.PluginNotice();
+        state.status_utf8 = winrt::to_string(state.session.Status());
+        state.notice_utf8 = winrt::to_string(state.session.PluginNotice());
         auto& stats = state.stats;
         stats = state.session.Statistics();
+        state.codec_utf8 = winrt::to_string(stats.video_codec);
         Required(snapshot) = {
-            state.status.c_str(), stats.video_codec.c_str(), state.notice.c_str(), stats.ice_protocol.c_str(),
+            state.status_utf8.c_str(), state.codec_utf8.c_str(), state.notice_utf8.c_str(), stats.ice_protocol.c_str(),
             stats.captured, stats.submitted, stats.received, stats.decoded, stats.presented,
             stats.width, stats.height, stats.upload_bps.value_or(0), stats.download_bps.value_or(0),
             static_cast<uint32_t>(stats.video_bitrate_limit_bps.value_or(0)),
@@ -539,34 +488,6 @@ int32_t p2p_stream_snapshot(p2p_stream* stream, p2p_stream_snapshot_v1* snapshot
             stats.packet_send_queue_ms.value_or(-1), stats.decoded_frame_wait_ms.value_or(-1)
         };
     });
-}
-
-int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* snapshot) {
-    if (!snapshot) return Guard([&] { Required(snapshot); });
-    p2p_stream_snapshot_v1 v{};
-    if (const auto result = p2p_stream_snapshot(stream, &v); result != P2P_OK) return result;
-    return Guard([&] {
-        stream->status_utf8 = winrt::to_string(std::wstring_view(v.status));
-        stream->codec_utf8 = winrt::to_string(std::wstring_view(v.codec));
-        stream->notice_utf8 = winrt::to_string(std::wstring_view(v.plugin_notice));
-        stream->ice_protocol_utf8 = v.ice_protocol;
-        *snapshot = {stream->status_utf8.c_str(), stream->codec_utf8.c_str(), stream->notice_utf8.c_str(),
-            stream->ice_protocol_utf8.c_str(), v.captured, v.submitted, v.received, v.decoded, v.presented,
-            v.width, v.height, v.upload_bps, v.download_bps, v.bitrate_limit_bps, v.state, v.ice_path,
-            v.desktop_control, v.input_ready, v.has_plugin_menu, v.srtp, v.gpu_native, v.gpu_conversion, v.seconds,
-            v.rtt_ms, v.loss_fraction, v.capture_to_submit_ms, v.draw_to_present_ms, v.send_queue_ms,
-            v.decoded_frame_wait_ms};
-    });
-}
-
-const wchar_t* p2p_stream_overlay_text(p2p_stream* stream) {
-    const wchar_t* text = L"";
-    Guard([&] {
-        auto& state = Required(stream);
-        state.overlay = state.session.OverlayText();
-        text = state.overlay.c_str();
-    });
-    return text;
 }
 
 size_t p2p_stream_read_overlays(p2p_stream* stream) {

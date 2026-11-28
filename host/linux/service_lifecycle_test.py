@@ -132,11 +132,13 @@ def exercise(host):
     run("--uninstall-host-service")
     assert not config.exists() and not list(units.iterdir())
 
-    # Persist the consent of a legacy LAN installation before disabling its last channel.
+    # A systemd unit without explicit consent cannot authorize reception.
     config.mkdir(mode=0o700)
     Path("/run/p2premote-host.service.enabled").touch()
-    run("--disable-service")
-    assert (config / "host.enabled").exists() and not (config / "host.unattended").exists()
+    run("--disable-service", success=False)
+    run("--enable-unattended", success=False)
+    run("--install-host-service", success=False)
+    assert not (config / "host.enabled").exists() and not (config / "host.unattended").exists()
 
 
 if __name__ == "__main__":

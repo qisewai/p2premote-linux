@@ -7,7 +7,7 @@ DEFAULT_PUBLIC_KEY='yNb18EQ5GCXSGd+UcCTS5WBJePiJs29IVn68u5UOrYU='
 TEMP_WORK=""
 RB_TARGETS=()
 RB_STAGES=()
-RB_ACTIVE_UNITS=()
+RB_HOST_WAS_ACTIVE=0
 RB_REPLACED=()
 RB_REFRESH_UNIT=0
 RB_COMMITTED=0
@@ -21,12 +21,12 @@ cleanup_temp_work() {
 
 rollback_install() {
     local result=$?
-    local index stage target unit
+    local index stage target
     trap - EXIT HUP INT TERM
     if (( ! RB_COMMITTED )); then
         set +e
-        if (( ${#RB_ACTIVE_UNITS[@]} )) && command -v systemctl >/dev/null 2>&1; then
-            systemctl stop "${RB_ACTIVE_UNITS[@]}" </dev/null
+        if (( RB_HOST_WAS_ACTIVE )) && command -v systemctl >/dev/null 2>&1; then
+            systemctl stop p2premote-host.service </dev/null
         fi
         for ((index=${#RB_STAGES[@]}-1; index>=0; --index)); do
             stage=${RB_STAGES[index]}
@@ -44,12 +44,8 @@ rollback_install() {
         if (( RB_REFRESH_UNIT )) && command -v systemctl >/dev/null 2>&1; then
             systemctl daemon-reload </dev/null
         fi
-        if (( ${#RB_ACTIVE_UNITS[@]} )) && command -v systemctl >/dev/null 2>&1; then
-            for unit in "${RB_ACTIVE_UNITS[@]}"; do
-                if should_restart_unit "$unit"; then
-                    systemctl start "$unit" </dev/null
-                fi
-            done
+        if (( RB_HOST_WAS_ACTIVE )) && command -v systemctl >/dev/null 2>&1; then
+            systemctl start p2premote-host.service </dev/null
         fi
     fi
     for stage in "${RB_STAGES[@]}"; do
@@ -57,7 +53,7 @@ rollback_install() {
     done
     RB_TARGETS=()
     RB_STAGES=()
-    RB_ACTIVE_UNITS=()
+    RB_HOST_WAS_ACTIVE=0
     RB_REPLACED=()
     RB_REFRESH_UNIT=0
     cleanup_temp_work
@@ -168,7 +164,7 @@ for key in ("version", "url", "size", "signature", "target"):
     while IFS= read -r line; do
         lines+=("$line")
     done <<< "$parsed"
-    if (( ${#lines[@]} < 4 )); then
+    if (( ${#lines[@]} != 5 )); then
         echo "更新清单格式无效或字段缺失。" >&2
         return 1
     fi
@@ -179,8 +175,8 @@ for key in ("version", "url", "size", "signature", "target"):
     MANIFEST_TARGET=${lines[4]:-}
 }
 
-verify_archive_signature() {
-    local archive=$1
+verify_signature() {
+    local file=$1
     local pub_b64=$2
     local sig_b64=$3
     local work_dir=$4
@@ -207,20 +203,39 @@ verify_archive_signature() {
     fi
 
     if ! printf '%s' "$sig_b64" | base64 -d > "$work_dir/sig.bin" 2>/dev/null; then
-        echo "无法解码安装包签名。" >&2
+        echo "无法解码 Ed25519 签名。" >&2
         return 1
     fi
     if [[ $(stat -c %s -- "$work_dir/sig.bin") -ne 64 ]]; then
-        echo "安装包签名长度无效。" >&2
+        echo "Ed25519 签名长度无效。" >&2
         return 1
     fi
 
-    openssl dgst -sha256 -binary "$archive" > "$work_dir/digest.bin" </dev/null
+    openssl dgst -sha256 -binary "$file" > "$work_dir/digest.bin" </dev/null
     if ! openssl pkeyutl -verify -pubin -inkey "$work_dir/pub.pem" -rawin \
             -in "$work_dir/digest.bin" -sigfile "$work_dir/sig.bin" >/dev/null 2>&1 </dev/null; then
-        echo "安装包 Ed25519 签名校验失败，已中止安装。" >&2
+        echo "Ed25519 签名校验失败，已中止安装。" >&2
         return 1
     fi
+}
+
+verify_release_manifest() {
+    local file=$1 key=$2 work=$3
+    local footer=() signature_pattern='^  "manifest_signature": "([A-Za-z0-9+/]+==)"$'
+    mapfile -t footer < <(tail -n 3 -- "$file")
+    if [[ ${footer[0]:-} != '  "target": "linux-x64",' || ${footer[2]:-} != '}' ||
+          ! ${footer[1]:-} =~ $signature_pattern ]]; then
+        echo "需要 p2prelease 生成的 linux-x64 签名发布清单。" >&2
+        return 1
+    fi
+    local signature=${BASH_REMATCH[1]}
+    # ManifestDigest signs the serialized manifest without its final signature field.
+    {
+        printf 'P2PRemote update manifest v1\n'
+        head -n -3 -- "$file"
+        printf '  "target": "linux-x64"\n}\n'
+    } > "$work/manifest.payload"
+    verify_signature "$work/manifest.payload" "$key" "$signature" "$work"
 }
 
 validate_dir_symlinks() {
@@ -260,6 +275,7 @@ validate_payload() {
         "$payload_root/usr/local/share/p2premote"
     )
     local required_files=(
+        "$payload_root/VERSION"
         "$payload_root/usr/local/libexec/p2premote/p2premote_linux_host"
         "$payload_root/usr/local/libexec/p2premote/gui/p2premote"
         "$payload_root/usr/local/libexec/p2premote/p2premote_clipboard"
@@ -333,14 +349,6 @@ acquire_lock() {
     flock --exclusive 9
 }
 
-should_restart_unit() {
-    local unit=$1
-    if [[ $unit == p2premote-host.service ]]; then
-        return 0
-    fi
-    [[ -f "/etc/systemd/system/$unit" || -f "/lib/systemd/system/$unit" || -f "/usr/lib/systemd/system/$unit" ]]
-}
-
 install_from_root() {
     local payload_root=$1
     local version_label=${2:-}
@@ -350,9 +358,13 @@ install_from_root() {
     fi
 
     validate_payload "$payload_root"
-    if [[ -z $version_label && -f "$payload_root/VERSION" ]]; then
-        version_label=$(tr -d '\r\n' < "$payload_root/VERSION")
+    local pkg_version
+    pkg_version=$(tr -d '\r\n' < "$payload_root/VERSION")
+    if [[ ! $pkg_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || ( -n $version_label && $version_label != "$pkg_version" ) ]]; then
+        echo "安装包内 VERSION 与发布版本不匹配。" >&2
+        return 1
     fi
+    version_label=$pkg_version
 
     local directory
     for directory in /usr/local /usr/local/libexec /usr/local/bin /usr/local/share \
@@ -391,10 +403,10 @@ install_from_root() {
     fi
 
     RB_STAGES=()
-    RB_ACTIVE_UNITS=()
+    RB_HOST_WAS_ACTIVE=0
     RB_REPLACED=()
     RB_COMMITTED=0
-    local index target source stage unit
+    local index target source stage
     trap rollback_install EXIT
     trap 'exit 1' HUP INT TERM
 
@@ -412,12 +424,10 @@ install_from_root() {
     done
 
     if command -v systemctl >/dev/null 2>&1; then
-        for unit in p2premote-host.service p2premote-cloud-host.service; do
-            if systemctl is-active --quiet "$unit" </dev/null 2>/dev/null; then
-                RB_ACTIVE_UNITS+=("$unit")
-                systemctl stop "$unit" </dev/null
-            fi
-        done
+        if systemctl is-active --quiet p2premote-host.service </dev/null 2>/dev/null; then
+            RB_HOST_WAS_ACTIVE=1
+            systemctl stop p2premote-host.service </dev/null
+        fi
     fi
 
     for index in "${!RB_TARGETS[@]}"; do
@@ -433,13 +443,9 @@ install_from_root() {
     if (( RB_REFRESH_UNIT )) && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload </dev/null
     fi
-    if (( ${#RB_ACTIVE_UNITS[@]} )) && command -v systemctl >/dev/null 2>&1; then
-        for unit in "${RB_ACTIVE_UNITS[@]}"; do
-            if should_restart_unit "$unit"; then
-                systemctl start "$unit" </dev/null
-                systemctl is-active --quiet "$unit" </dev/null
-            fi
-        done
+    if (( RB_HOST_WAS_ACTIVE )) && command -v systemctl >/dev/null 2>&1; then
+        systemctl start p2premote-host.service </dev/null
+        systemctl is-active --quiet p2premote-host.service </dev/null
     fi
 
     RB_COMMITTED=1
@@ -448,7 +454,7 @@ install_from_root() {
     done
     RB_TARGETS=()
     RB_STAGES=()
-    RB_ACTIVE_UNITS=()
+    RB_HOST_WAS_ACTIVE=0
     RB_REPLACED=()
     RB_REFRESH_UNIT=0
     trap cleanup_temp_work EXIT
@@ -508,6 +514,7 @@ install_online() {
     echo "正在获取发布清单: $fetch_manifest_url"
     download_file "$fetch_manifest_url" "$manifest_file"
 
+    verify_release_manifest "$manifest_file" "$pubkey_b64" "$TEMP_WORK"
     parse_manifest "$manifest_file"
 
     if [[ ! $MANIFEST_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -518,7 +525,7 @@ install_online() {
         echo "清单版本 ($MANIFEST_VERSION) 与请求版本 ($req_version) 不一致。" >&2
         return 1
     fi
-    if [[ -n $MANIFEST_TARGET && $MANIFEST_TARGET != linux-x64 ]]; then
+    if [[ $MANIFEST_TARGET != linux-x64 ]]; then
         echo "清单目标平台不匹配: $MANIFEST_TARGET" >&2
         return 1
     fi
@@ -553,33 +560,21 @@ install_online() {
         return 1
     fi
 
-    verify_archive_signature "$archive_file" "$pubkey_b64" "$MANIFEST_SIGNATURE" "$TEMP_WORK"
+    verify_signature "$archive_file" "$pubkey_b64" "$MANIFEST_SIGNATURE" "$TEMP_WORK"
 
     local unpacked="$TEMP_WORK/unpacked"
     extract_archive_to_temp "$archive_file" "$unpacked"
-    if [[ -f "$unpacked/VERSION" ]]; then
-        local pkg_version
-        pkg_version=$(tr -d '\r\n' < "$unpacked/VERSION")
-        if [[ $pkg_version != "$MANIFEST_VERSION" ]]; then
-            echo "压缩包内 VERSION ($pkg_version) 与清单版本 ($MANIFEST_VERSION) 不一致。" >&2
-            return 1
-        fi
-    fi
-
     install_from_root "$unpacked" "$MANIFEST_VERSION"
 }
 
 uninstall_system() {
     local has_host_state=0
     if [[ -e /etc/systemd/system/p2premote-host.service || -L /etc/systemd/system/p2premote-host.service || \
-          -e /etc/systemd/system/p2premote-cloud-host.service || -L /etc/systemd/system/p2premote-cloud-host.service || \
           -d /etc/p2premote ]]; then
         has_host_state=1
     elif command -v systemctl >/dev/null 2>&1; then
         if systemctl is-active --quiet p2premote-host.service </dev/null 2>/dev/null || \
-           systemctl is-enabled --quiet p2premote-host.service </dev/null 2>/dev/null || \
-           systemctl is-active --quiet p2premote-cloud-host.service </dev/null 2>/dev/null || \
-           systemctl is-enabled --quiet p2premote-cloud-host.service </dev/null 2>/dev/null; then
+           systemctl is-enabled --quiet p2premote-host.service </dev/null 2>/dev/null; then
             has_host_state=1
         fi
     fi
@@ -591,29 +586,24 @@ uninstall_system() {
 
     acquire_lock
 
-    local unit
     if command -v systemctl >/dev/null 2>&1; then
-        for unit in p2premote-host.service p2premote-cloud-host.service; do
-            if systemctl is-active --quiet "$unit" </dev/null 2>/dev/null || \
-               systemctl is-enabled --quiet "$unit" </dev/null 2>/dev/null; then
-                systemctl disable --now "$unit" </dev/null || {
-                    echo "无法停止并禁用 $unit，已中止卸载。" >&2
-                    exec 9<&-
-                    return 1
-                }
-            fi
-        done
+        if systemctl is-active --quiet p2premote-host.service </dev/null 2>/dev/null || \
+           systemctl is-enabled --quiet p2premote-host.service </dev/null 2>/dev/null; then
+            systemctl disable --now p2premote-host.service </dev/null || {
+                echo "无法停止并禁用 p2premote-host.service，已中止卸载。" >&2
+                exec 9<&-
+                return 1
+            }
+        fi
     fi
 
     rm -f -- \
         /etc/systemd/system/p2premote-host.service \
-        /etc/systemd/system/p2premote-cloud-host.service \
         /etc/p2premote/host.unattended \
         /etc/p2premote/host.conf \
         /etc/p2premote/cloud-host.conf \
-        /etc/p2premote/host.env \
         /etc/p2premote/host.enabled \
-        /etc/p2premote/host.changing
+        /etc/p2premote/host.inactive
     if [[ -d /etc/p2premote ]]; then
         rmdir -- /etc/p2premote 2>/dev/null || true
     fi

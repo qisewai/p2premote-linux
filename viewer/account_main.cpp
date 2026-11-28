@@ -74,8 +74,8 @@ struct IceOverrides {
 
 class AccountWindow {
 public:
-    AccountWindow(HINSTANCE instance, bool compatible_http, IceOverrides ice)
-        : instance_(instance), compatible_http_(compatible_http), ice_(std::move(ice)) {}
+    AccountWindow(HINSTANCE instance, IceOverrides ice)
+        : instance_(instance), ice_(std::move(ice)) {}
 
     ~AccountWindow() {
         Cancel(request_);
@@ -93,7 +93,7 @@ public:
         cls.lpszClassName = account_class;
         winrt::check_bool(RegisterClassW(&cls));
         const auto dpi = GetDpiForSystem();
-        std::wstring title = compatible_http_ ? L"P2P Remote · 兼容登录" : L"P2P Remote · 我的设备";
+        std::wstring title = L"P2P Remote · 我的设备";
         if (!ice_.trace_directory.empty()) title += L" · ICE 诊断";
         if (ice_.stun_only) title += L" · 仅直连";
         winrt::check_pointer(CreateWindowExW(0, account_class, title.c_str(),
@@ -332,10 +332,10 @@ private:
         }
         SetWindowTextW(password_, L"");
         SetStatus(create ? L"正在注册账号…" : L"正在登录…");
-        Request([server, user, password = std::move(password), create, compatible_http = compatible_http_,
+        Request([server, user, password = std::move(password), create,
                  relay_only = ice_.relay_only](std::stop_token stop) {
             Result r;
-            r.login = p2premote::SignIn(stop, server, user, password, create, compatible_http, relay_only);
+            r.login = p2premote::SignIn(stop, server, user, password, create, relay_only);
             return r;
         });
     }
@@ -524,7 +524,6 @@ private:
     }
 
     HINSTANCE instance_;
-    bool compatible_http_;
     IceOverrides ice_;
     HWND window_{}, server_label_{}, user_label_{}, password_label_{};
     HWND server_{}, user_{}, password_{}, login_button_{}, register_button_{}, notice_{};
@@ -547,13 +546,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         int count{};
         const std::unique_ptr<wchar_t*, decltype(&LocalFree)> args(CommandLineToArgvW(GetCommandLineW(), &count), LocalFree);
         winrt::check_pointer(args.get());
-        bool compatible_http{};
         IceOverrides ice;
         for (int i = 1; i < count; ++i) {
             const std::wstring_view option(args.get()[i]);
-            if (option == L"--compat-account") {
-                compatible_http = true;
-            } else if (option == L"--stun-only") {
+            if (option == L"--stun-only") {
                 ice.stun_only = true;
             } else if (option == L"--relay-only") {
                 ice.relay_only = true;
@@ -577,7 +573,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         if (ice.stun_only && ice.relay_only) {
             throw std::invalid_argument("--stun-only 和 --relay-only 不能同时使用");
         }
-        return AccountWindow(instance, compatible_http, std::move(ice)).Run(show);
+        return AccountWindow(instance, std::move(ice)).Run(show);
     } catch (const winrt::hresult_error& error) {
         MessageBoxW(nullptr, error.message().c_str(), L"P2P Remote", MB_ICONERROR);
     } catch (const std::exception& error) {

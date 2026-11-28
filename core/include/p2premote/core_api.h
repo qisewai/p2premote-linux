@@ -16,11 +16,9 @@
 extern "C" {
 #endif
 
-#define P2P_CORE_ABI_VERSION 8u
+#define P2P_CORE_ABI_VERSION 9u
 #define P2P_LAN_DEFAULT_PORT 27887u
 #define P2P_LAN_DISCOVERY_PORT 27888u
-/* The viewer posts this message to video_parent for a local F11 fullscreen toggle. */
-#define P2P_VIDEO_FULLSCREEN_MESSAGE 0x8042u
 
 typedef struct p2p_account p2p_account;
 typedef struct p2p_stream p2p_stream;
@@ -43,36 +41,6 @@ enum p2p_quality { P2P_720P = 1, P2P_1080P, P2P_1440P };
 enum p2p_bitrate { P2P_ECONOMY = 1, P2P_AUTOMATIC, P2P_DETAIL };
 enum p2p_wait_kind { P2P_WAIT_SESSION, P2P_WAIT_CAPTURE, P2P_WAIT_PRESENT, P2P_WAIT_INPUT };
 
-typedef struct p2p_device {
-    const wchar_t* id;
-    const wchar_t* name;
-    const wchar_t* platform;
-    const wchar_t* state;
-} p2p_device;
-
-typedef struct p2p_connection_options_v1 {
-    const wchar_t* ice_trace_directory;
-    const wchar_t* latency_trace_directory;
-    const char* stun_url;
-    int32_t stun_only;
-    int32_t auto_control;
-    /* Viewer opens a diagnostics-only session. Interactive host accepts such requests. */
-    int32_t diagnostics;
-} p2p_connection_options_v1;
-
-typedef struct p2p_lan_options_v1 {
-    /* Viewer: target IP/host. Host: optional bind address (NULL or "" binds 0.0.0.0). */
-    const wchar_t* host_address;
-    /* 0 selects P2P_LAN_DEFAULT_PORT. */
-    uint16_t port;
-    /* Fixed unattended access code (6-32 characters). */
-    const wchar_t* access_code;
-    /* Host: auto-approve full desktop control when non-zero. */
-    int32_t auto_control;
-    const wchar_t* ice_trace_directory;
-    const wchar_t* latency_trace_directory;
-} p2p_lan_options_v1;
-
 typedef struct p2p_lan_peer_v1 {
     const wchar_t* id;
     const wchar_t* name;
@@ -80,19 +48,6 @@ typedef struct p2p_lan_peer_v1 {
     uint16_t port;
     int32_t busy;
 } p2p_lan_peer_v1;
-
-typedef struct p2p_stream_snapshot_v1 {
-    const wchar_t* status;
-    const wchar_t* codec;
-    const wchar_t* plugin_notice;
-    const char* ice_protocol;
-    uint64_t captured, submitted, received, decoded, presented;
-    uint32_t width, height, upload_bps, download_bps, bitrate_limit_bps;
-    int32_t state, ice_path, desktop_control, input_ready, has_plugin_menu, srtp, gpu_native, gpu_conversion;
-    /* Missing measurements are negative. */
-    double seconds, rtt_ms, loss_fraction, capture_to_submit_ms, draw_to_present_ms;
-    double send_queue_ms, decoded_frame_wait_ms;
-} p2p_stream_snapshot_v1;
 
 typedef struct p2p_menu_item {
     const wchar_t* label;
@@ -125,48 +80,28 @@ typedef struct p2p_audio_options_v1 {
 } p2p_audio_options_v1;
 
 /*
- * Windows x64, default C calling convention. Strings are UTF-16 unless marked char (UTF-8).
+ * Use the default C calling convention. char strings use UTF-8.
  * Use each handle from its creating thread and release it with its DLL destroy function.
  * Input pointers need only remain valid for the call. Returned pointers are borrowed.
  */
 P2P_CORE_API uint32_t p2p_core_abi_version(void);
-P2P_CORE_API const wchar_t* p2p_last_error(void); /* This thread's most recent error. */
-P2P_CORE_API const wchar_t* p2p_default_server(void);
 
 P2P_CORE_API p2p_account* p2p_account_create(void);
 P2P_CORE_API void p2p_account_destroy(p2p_account* account);
 /* The account event is a manual-reset HANDLE, valid until account destruction. */
 P2P_CORE_API void* p2p_account_event(const p2p_account* account);
-P2P_CORE_API int32_t p2p_account_login(p2p_account* account, const wchar_t* server,
-    const wchar_t* user, const wchar_t* password, int32_t create, int32_t compatible_http, int32_t relay_only);
 /* A Windows receive service binds to an already registered installation. */
-P2P_CORE_API int32_t p2p_account_service_login(p2p_account* account, const wchar_t* server,
+P2P_CORE_API int32_t p2p_account_service_login_v2(p2p_account* account, const wchar_t* server,
     const wchar_t* user, const wchar_t* password, const wchar_t* installation_id, const wchar_t* device_id,
-    int32_t compatible_http, int32_t relay_only);
+    int32_t relay_only);
 P2P_CORE_API int32_t p2p_account_refresh(p2p_account* account);
 P2P_CORE_API int32_t p2p_account_add_local_device(p2p_account* account);
-P2P_CORE_API int32_t p2p_account_remove_device(p2p_account* account, const wchar_t* device_id);
 P2P_CORE_API int32_t p2p_account_logout(p2p_account* account);
 P2P_CORE_API void p2p_account_cancel(p2p_account* account);
-P2P_CORE_API int32_t p2p_account_complete(p2p_account* account);
 /* Login and device registration are independent. An unregistered installation has no device ID. */
 P2P_CORE_API int32_t p2p_account_signed_in(const p2p_account* account);
-/* Account and device string views expire on the next completed request or logout. */
-P2P_CORE_API const wchar_t* p2p_account_device_id(const p2p_account* account);
-P2P_CORE_API const wchar_t* p2p_account_installation_id(const p2p_account* account);
 P2P_CORE_API size_t p2p_account_device_count(const p2p_account* account);
-P2P_CORE_API int32_t p2p_account_device(const p2p_account* account, size_t index, p2p_device* device);
 
-/*
- * Pass a native parent HWND for a viewer, or NULL and a host HMONITOR to start a host.
- * The DLL owns the viewer child HWND. Destroy the stream before the parent HWND.
- * A stream owns its connection data independently of the account, and requires an STA
- * thread that dispatches native messages. Omitting options enables host auto-control.
- */
-P2P_CORE_API p2p_stream* p2p_stream_create(const p2p_account* account, int32_t host,
-    const wchar_t* remote_device, void* video_parent, const p2p_connection_options_v1* options);
-P2P_CORE_API p2p_stream* p2p_stream_create_lan(int32_t host, void* video_parent,
-    const p2p_lan_options_v1* options);
 P2P_CORE_API p2p_lan_scanner* p2p_lan_scanner_create(void);
 P2P_CORE_API void p2p_lan_scanner_destroy(p2p_lan_scanner* scanner);
 P2P_CORE_API int32_t p2p_lan_scanner_probe(p2p_lan_scanner* scanner);
@@ -176,7 +111,6 @@ P2P_CORE_API int32_t p2p_lan_scanner_peer(const p2p_lan_scanner* scanner, size_t
 P2P_CORE_API const wchar_t* p2p_lan_local_addresses(void);
 P2P_CORE_API void p2p_stream_destroy(p2p_stream* stream);
 P2P_CORE_API int32_t p2p_stream_start(p2p_stream* stream, void* monitor, uint32_t fps);
-P2P_CORE_API int32_t p2p_stream_stop(p2p_stream* stream, const wchar_t* reason);
 P2P_CORE_API int32_t p2p_stream_approve(p2p_stream* stream, int32_t desktop);
 P2P_CORE_API int32_t p2p_stream_quality(p2p_stream* stream, uint32_t quality);
 P2P_CORE_API int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate);
@@ -195,10 +129,6 @@ P2P_CORE_API int32_t p2p_stream_input_ready(const p2p_stream* stream);
  */
 P2P_CORE_API void* p2p_stream_wait_handle(const p2p_stream* stream, uint32_t kind);
 P2P_CORE_API int32_t p2p_stream_dispatch(p2p_stream* stream, uint32_t kind);
-/* Snapshot text views expire at the next snapshot call or destruction. */
-P2P_CORE_API int32_t p2p_stream_snapshot(p2p_stream* stream, p2p_stream_snapshot_v1* snapshot);
-/* Text is owned by the stream until the next overlay text call or destruction. */
-P2P_CORE_API const wchar_t* p2p_stream_overlay_text(p2p_stream* stream);
 enum p2p_overlay_anchor {
     P2P_OVERLAY_TOP_LEFT, P2P_OVERLAY_TOP_CENTER, P2P_OVERLAY_TOP_RIGHT,
     P2P_OVERLAY_BOTTOM_LEFT, P2P_OVERLAY_BOTTOM_CENTER, P2P_OVERLAY_BOTTOM_RIGHT
@@ -248,6 +178,90 @@ P2P_CORE_API int32_t p2p_stream_poll_ui_command(p2p_stream* stream, p2p_ui_comma
 P2P_CORE_API int32_t p2p_stream_send_ui_event(p2p_stream* stream, uint32_t dialog_id,
     const char* control, const char* event, const char* payload_json);
 P2P_CORE_API int32_t p2p_stream_export_csv(p2p_stream* stream, const wchar_t* file);
+
+enum {
+    P2P_RENDER_TARGET_NONE = 0,
+    P2P_RENDER_TARGET_WIN32_WINDOW = 1,
+    P2P_RENDER_TARGET_QT_VIDEO_SURFACE = 2
+};
+
+/* The target and callback context belong to the caller and must outlive the stream.
+ * If supplied, the callback runs on the stream's owner thread and may queue a UI action. */
+typedef struct p2p_render_target_v2 {
+    uint32_t kind;
+    uintptr_t native_target;
+    void (*request_fullscreen)(void* context);
+    void* context;
+} p2p_render_target_v2;
+
+typedef struct p2p_connection_options_v2 {
+    const char* ice_trace_directory;
+    const char* latency_trace_directory;
+    const char* stun_url;
+    int32_t stun_only, auto_control, diagnostics;
+} p2p_connection_options_v2;
+
+typedef struct p2p_lan_options_v2 {
+    const char* host_address;
+    uint16_t port;
+    const char* access_code;
+    int32_t auto_control;
+    const char* ice_trace_directory;
+    const char* latency_trace_directory;
+} p2p_lan_options_v2;
+
+typedef struct p2p_device_v2 {
+    const char *id, *name, *platform, *state;
+} p2p_device_v2;
+
+typedef struct p2p_stream_snapshot_v2 {
+    const char* status;
+    const char* codec;
+    const char* plugin_notice;
+    const char* ice_protocol;
+    uint64_t captured, submitted, received, decoded, presented;
+    uint32_t width, height, upload_bps, download_bps, bitrate_limit_bps;
+    int32_t state, ice_path, desktop_control, input_ready, has_plugin_menu, srtp, gpu_native, gpu_conversion;
+    double seconds, rtt_ms, loss_fraction, capture_to_submit_ms, draw_to_present_ms;
+    double send_queue_ms, decoded_frame_wait_ms;
+} p2p_stream_snapshot_v2;
+
+enum {
+    P2P_STREAM_EVENT_SESSION = 1u << 0,
+    P2P_STREAM_EVENT_CAPTURE = 1u << 1,
+    P2P_STREAM_EVENT_PRESENT = 1u << 2,
+    P2P_STREAM_EVENT_INPUT = 1u << 3
+};
+
+typedef struct p2p_stream_events_v2 {
+    uint32_t ready;
+    int32_t state, input_ready;
+} p2p_stream_events_v2;
+
+/* These calls use UTF-8 strings and run on the handle owner thread.
+ * Snapshot strings remain valid until the next v2 snapshot on the same stream. */
+P2P_CORE_API const char* p2p_last_error_utf8(void);
+P2P_CORE_API const char* p2p_default_server_utf8(void);
+P2P_CORE_API int32_t p2p_account_login_utf8(p2p_account* account, const char* server, const char* user,
+    const char* password, int32_t create, int32_t relay_only);
+/* Borrowed UTF-8 results. Each ID is valid until the same getter is called
+ * again on this account or the account changes. Device fields are valid until
+ * the next device_v2 read on this account or an account change. */
+P2P_CORE_API const char* p2p_account_device_id_v2(const p2p_account* account);
+P2P_CORE_API const char* p2p_account_installation_id_v2(const p2p_account* account);
+P2P_CORE_API int32_t p2p_account_device_v2(const p2p_account* account, size_t index, p2p_device_v2* device);
+P2P_CORE_API int32_t p2p_account_remove_device_v2(p2p_account* account, const char* device_id);
+/* P2P_PENDING means there was no completed account operation to consume. */
+P2P_CORE_API int32_t p2p_account_poll_events(p2p_account* account);
+P2P_CORE_API p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host,
+    const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options);
+P2P_CORE_API p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
+    const p2p_lan_options_v2* options);
+P2P_CORE_API int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason);
+P2P_CORE_API int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* snapshot);
+/* Nonblocking. On Windows this pumps ready native events. On Linux the caller
+ * also runs its event loop for socket and renderer callbacks. */
+P2P_CORE_API int32_t p2p_stream_poll_events(p2p_stream* stream, p2p_stream_events_v2* events);
 
 #ifdef __cplusplus
 }

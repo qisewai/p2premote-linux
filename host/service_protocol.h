@@ -55,20 +55,14 @@ inline bool SystemOwnedObject(HANDLE handle) {
     return trusted;
 }
 
-inline std::optional<std::string> ReadServiceStatus(DWORD timeout_ms, bool* trusted = nullptr) {
+inline std::optional<std::string> ReadServiceStatus(DWORD timeout_ms) {
     const auto deadline = GetTickCount64() + timeout_ms;
     if (!WaitNamedPipeW(kPipeName, timeout_ms)) return std::nullopt;
-    if (trusted) *trusted = false;
-    HANDLE opened = CreateFileW(kPipeName, kPipeClientAccess | (trusted ? READ_CONTROL : 0), 0, nullptr, OPEN_EXISTING,
+    const HANDLE opened = CreateFileW(kPipeName, kPipeClientAccess | READ_CONTROL, 0, nullptr, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    if (opened == INVALID_HANDLE_VALUE && trusted && GetLastError() == ERROR_ACCESS_DENIED) {
-        trusted = nullptr; // Older services only grant data access.
-        opened = CreateFileW(kPipeName, kPipeClientAccess, 0, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-    }
     if (opened == INVALID_HANDLE_VALUE) return std::nullopt;
-    if (trusted) *trusted = SystemOwnedObject(opened);
     const winrt::handle pipe{opened};
+    if (!SystemOwnedObject(pipe.get())) return std::nullopt;
     const winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     if (!event) return std::nullopt;
 

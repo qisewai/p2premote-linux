@@ -509,15 +509,17 @@ private:
             started.set_value(QStringLiteral("服务已撤销前台接收权限。"));
             return;
         }
-        const p2p_connection_options_v1 settings{
-            options.ice_trace.c_str(), options.latency_trace.c_str(), options.stun.c_str(), options.stun_only, 1, 1};
-        stream.reset(p2p_stream_create(account, 1, nullptr, nullptr, &settings));
+        const auto ice = QString::fromStdWString(options.ice_trace).toUtf8();
+        const auto latency = QString::fromStdWString(options.latency_trace).toUtf8();
+        const p2p_connection_options_v2 settings{
+            ice.constData(), latency.constData(), options.stun.c_str(), options.stun_only, 1, 1};
+        stream.reset(p2p_stream_create_v2(account, 1, nullptr, nullptr, &settings));
         if (!stream) {
-            started.set_value(winText(p2p_last_error()));
+            started.set_value(QString::fromUtf8(p2p_last_error_utf8()));
             return;
         }
         if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
-            started.set_value(winText(p2p_last_error()));
+            started.set_value(QString::fromUtf8(p2p_last_error_utf8()));
             return;
         }
         started.set_value(QString{});
@@ -529,16 +531,16 @@ private:
         std::uint32_t input_blocked_for{};
         QString last_status;
         auto publish = [&](bool force) {
-            p2p_stream_snapshot_v1 snapshot{};
-            if (p2p_stream_snapshot(stream.get(), &snapshot) != P2P_OK) {
-                const auto error = winText(p2p_last_error());
-                const auto reason = error.toStdWString();
-                p2p_stream_stop(stream.get(), reason.c_str());
+            p2p_stream_snapshot_v2 snapshot{};
+            if (p2p_stream_snapshot_v2_read(stream.get(), &snapshot) != P2P_OK) {
+                const auto error = QString::fromUtf8(p2p_last_error_utf8());
+                const auto reason = error.toUtf8();
+                p2p_stream_stop_v2(stream.get(), reason.constData());
                 if (on_update_) on_update_(P2P_STOPPED, error, false);
                 return false;
             }
             input_ready = snapshot.input_ready != 0;
-            const auto status = winText(snapshot.status);
+            const auto status = QString::fromUtf8(snapshot.status);
             const bool desktop = snapshot.desktop_control != 0;
             if (force || snapshot.state != last_state || desktop != last_desktop || status != last_status) {
                 last_state = snapshot.state;
@@ -550,9 +552,9 @@ private:
         };
 
         auto fail = [&]() {
-            const auto error = winText(p2p_last_error());
-            const auto reason = error.toStdWString();
-            p2p_stream_stop(stream.get(), reason.c_str());
+            const auto error = QString::fromUtf8(p2p_last_error_utf8());
+            const auto reason = error.toUtf8();
+            p2p_stream_stop_v2(stream.get(), reason.constData());
             publish(true);
         };
 
@@ -776,7 +778,7 @@ AccountWindow::AccountWindow(LaunchOptions options)
     outer->addWidget(shell);
 
     if (!account_) {
-        setStatus(winText(p2p_last_error()));
+        setStatus(QString::fromUtf8(p2p_last_error_utf8()));
         return;
     }
 
@@ -927,7 +929,7 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     connect(cloud_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
         if (!item || !(item->flags() & Qt::ItemIsSelectable)) return;
         const auto id = item->data(Qt::UserRole).toString();
-        const auto local = winText(p2p_account_device_id(account_.get()));
+        const auto local = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
         const bool is_self = !id.isEmpty() &&
             (id == local || (service_info_.running && service_info_.cloud_enabled && id == service_info_.device_id));
         viewing_local_ = false;
@@ -1258,7 +1260,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     add_device_ = new QPushButton(QStringLiteral("添加到云端"), cloud_host_section_);
     add_device_->setFocusPolicy(Qt::NoFocus);
     connect(add_device_, &QPushButton::clicked, this, [this] {
-        if (p2p_account_device_id(account_.get())) syncCloudHostIfEnabled(true);
+        if (p2p_account_device_id_v2(account_.get())) syncCloudHostIfEnabled(true);
         else addLocalDevice();
     });
     ch_row->addWidget(add_device_);
@@ -1770,7 +1772,7 @@ void AccountWindow::showAccountMenu() {
     menu->setObjectName(QStringLiteral("remoteMenu"));
     menu->setAttribute(Qt::WA_DeleteOnClose);
 
-    const bool has_local = p2p_account_device_id(account_.get()) != nullptr;
+    const bool has_local = p2p_account_device_id_v2(account_.get()) != nullptr;
     if (!has_local) {
         menu->addAction(QStringLiteral("添加本机到云端设备"), this, &AccountWindow::addLocalDevice);
     }
@@ -2058,7 +2060,7 @@ void AccountWindow::updateDetailView() {
 
 void AccountWindow::updateControls() {
     if (!account_) return;
-    const auto* local = p2p_account_device_id(account_.get());
+    const auto* local = p2p_account_device_id_v2(account_.get());
     const bool signed_in = p2p_account_signed_in(account_.get()) != 0;
     const bool busy = request_ != Request::none;
     const bool changing_account = busy && request_ != Request::devices;
@@ -2164,7 +2166,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
         return;
     }
 
-    const bool has_cloud = active_credentials_ && p2p_account_device_id(account_.get()) != nullptr;
+    const bool has_cloud = active_credentials_ && p2p_account_device_id_v2(account_.get()) != nullptr;
     if (!installOrUpdateHostService(HostConfigUpdate::install, false, has_cloud, &error)) {
         setStatus(error, true);
         updateControls();
@@ -2181,15 +2183,15 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
     HostServiceConfig config;
     bool has_cloud = false;
     if (enabled) {
-        const auto* device = p2p_account_device_id(account_.get());
-        const auto* installation = p2p_account_installation_id(account_.get());
+        const auto* device = p2p_account_device_id_v2(account_.get());
+        const auto* installation = p2p_account_installation_id_v2(account_.get());
         if (active_credentials_ && device && installation) {
             has_cloud = true;
             config.server = active_credentials_->server;
             config.user = active_credentials_->user;
             config.password = active_credentials_->password;
-            config.installation_id = winText(installation);
-            config.device_id = winText(device);
+            config.installation_id = QString::fromUtf8(installation);
+            config.device_id = QString::fromUtf8(device);
             config.relay_only = options_.relay_only;
         }
         config.lan_enabled = false;
@@ -2325,7 +2327,7 @@ void AccountWindow::startLanHostFromCli(const QString& code, std::uint16_t port)
         lan_host_code_ = code;
         SecretStore::saveLan(QStringLiteral("HostAccessCode"), code);
     }
-    const bool has_cloud = active_credentials_ && p2p_account_device_id(account_.get()) != nullptr;
+    const bool has_cloud = active_credentials_ && p2p_account_device_id_v2(account_.get()) != nullptr;
     QString error;
     if (!installOrUpdateHostService(service_info_.installed ? HostConfigUpdate::lan : HostConfigUpdate::install,
             true, has_cloud, &error)) {
@@ -2732,8 +2734,8 @@ void AccountWindow::signIn(bool create) {
     const auto endpoint = pending_->server.toUtf8();
     const auto user = pending_->user.toUtf8();
     auto secret = password_->text().toUtf8();
-    const auto result = p2p_account_login_v2(account_.get(), endpoint.constData(), user.constData(), secret.constData(),
-        create, options_.compatible_http, options_.relay_only);
+    const auto result = p2p_account_login_utf8(account_.get(), endpoint.constData(), user.constData(), secret.constData(),
+        create, options_.relay_only);
     SecretStore::eraseTemporary(secret);
     if (result != P2P_OK) {
         const auto err = QString::fromUtf8(p2p_last_error_utf8());
@@ -2766,7 +2768,7 @@ void AccountWindow::refresh() {
 #endif
     if (request_ != Request::none || !p2p_account_signed_in(account_.get())) return;
     if (p2p_account_refresh(account_.get()) != P2P_OK) {
-        setStatus(winText(p2p_last_error()));
+        setStatus(QString::fromUtf8(p2p_last_error_utf8()));
         return;
     }
     request_ = Request::devices;
@@ -2774,7 +2776,7 @@ void AccountWindow::refresh() {
 }
 
 void AccountWindow::addLocalDevice() {
-    if (!p2p_account_signed_in(account_.get()) || p2p_account_device_id(account_.get())) return;
+    if (!p2p_account_signed_in(account_.get()) || p2p_account_device_id_v2(account_.get())) return;
     if (request_ == Request::devices) {
         if (!add_device_after_refresh_) {
             add_device_after_refresh_ = true;
@@ -2785,7 +2787,7 @@ void AccountWindow::addLocalDevice() {
     }
     if (request_ != Request::none) return;
     if (p2p_account_add_local_device(account_.get()) != P2P_OK) {
-        setStatus(winText(p2p_last_error()));
+        setStatus(QString::fromUtf8(p2p_last_error_utf8()));
         return;
     }
     request_ = Request::add_device;
@@ -2795,7 +2797,7 @@ void AccountWindow::addLocalDevice() {
 
 void AccountWindow::removeSelectedDevice() {
     if (request_ != Request::none || !p2p_account_signed_in(account_.get()) || !selected_.valid()) return;
-    const auto id = selected_.id.toStdWString();
+    const auto id = selected_.id.toUtf8();
     const auto name = selected_.name;
     QMessageBox confirm(QMessageBox::Question, QStringLiteral("移除设备"),
         QStringLiteral("确定移除「%1」？它将停止接收当前账号的远程连接，现有会话也会结束。").arg(name),
@@ -2806,8 +2808,8 @@ void AccountWindow::removeSelectedDevice() {
     const bool accepted = confirm.exec() == QMessageBox::Yes;
     refresh_.start();
     if (!accepted) return;
-    if (p2p_account_remove_device(account_.get(), id.c_str()) != P2P_OK) {
-        setStatus(winText(p2p_last_error()));
+    if (p2p_account_remove_device_v2(account_.get(), id.constData()) != P2P_OK) {
+        setStatus(QString::fromUtf8(p2p_last_error_utf8()));
         return;
     }
     request_ = Request::remove_device;
@@ -2816,7 +2818,7 @@ void AccountWindow::removeSelectedDevice() {
 }
 
 void AccountWindow::completeRequest() {
-    const auto registered_device = winText(p2p_account_device_id(account_.get()));
+    const auto registered_device = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
     const auto result = p2p_account_poll_events(account_.get());
     if (result == P2P_PENDING) return;
     const auto request = std::exchange(request_, Request::none);
@@ -2842,7 +2844,7 @@ void AccountWindow::completeRequest() {
             refresh_.start();
             refresh();
         } else if (request == Request::devices || request == Request::add_device || request == Request::remove_device) {
-            const auto current_local = winText(p2p_account_device_id(account_.get()));
+            const auto current_local = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
             if (!registered_device.isEmpty() && current_local.isEmpty()) {
                 if (service_info_.installed && service_info_.cloud_enabled) {
                     syncCloudHostIfEnabled(false, [this](bool ok) {
@@ -2870,7 +2872,7 @@ void AccountWindow::completeRequest() {
             setStatus(QStringLiteral("已退出账号。"));
         }
     } else {
-        const auto error = winText(p2p_last_error());
+        const auto error = QString::fromUtf8(p2p_last_error_utf8());
         if (result == P2P_LOGIN_EXPIRED) {
             refresh_.stop();
             if (service_info_.installed && service_info_.cloud_enabled) {
@@ -2923,7 +2925,7 @@ void AccountWindow::finishSignOut() {
     active_credentials_.reset();
     QSettings().setValue(QStringLiteral("autoLogin"), false);
     if (p2p_account_logout(account_.get()) != P2P_OK) {
-        setStatus(winText(p2p_last_error()), true);
+        setStatus(QString::fromUtf8(p2p_last_error_utf8()), true);
     } else {
         request_ = Request::logout;
         setStatus(QStringLiteral("正在退出账号…"));
@@ -2950,7 +2952,7 @@ void AccountWindow::fillDevices() {
         return;
     }
 
-    const auto local = winText(p2p_account_device_id(account_.get()));
+    const auto local = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
     const auto count = p2p_account_device_count(account_.get());
     if (count == 0) {
         auto* empty = new QListWidgetItem(QStringLiteral("暂无已绑定设备"), cloud_list_);
@@ -2964,12 +2966,12 @@ void AccountWindow::fillDevices() {
 
     QListWidgetItem* to_select{};
     for (size_t i = 0; i < count; ++i) {
-        p2p_device device{};
-        if (p2p_account_device(account_.get(), i, &device) != P2P_OK) continue;
-        const auto id = winText(device.id);
-        const auto state = winText(device.state);
-        const auto name = winText(device.name);
-        const auto platform = winText(device.platform);
+        p2p_device_v2 device{};
+        if (p2p_account_device_v2(account_.get(), i, &device) != P2P_OK) continue;
+        const auto id = QString::fromUtf8(device.id);
+        const auto state = QString::fromUtf8(device.state);
+        const auto name = QString::fromUtf8(device.name);
+        const auto platform = QString::fromUtf8(device.platform);
         const bool is_self = id == local
             || (service_info_.running && service_info_.cloud_enabled && id == service_info_.device_id);
         const auto label = is_self ? QStringLiteral("%1 (本机)").arg(name) : name;
@@ -3035,7 +3037,7 @@ void AccountWindow::stopForegroundHost() {
 void AccountWindow::updateForegroundHost(const HostServiceInfo& info) {
     const auto window = reinterpret_cast<HWND>(winId());
     const auto settings = AppSettings::loadPluginConfig(QStringLiteral("ai-agent"), true);
-    const auto device = winText(p2p_account_device_id(account_.get()));
+    const auto device = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
     const bool wants = !quitting_ && info.installed && info.running && info.pipe_connected &&
         info.cloud_enabled && !device.isEmpty() && info.device_id == device && active_credentials_ &&
         info.user == active_credentials_->user && screens_->count() &&
@@ -3239,7 +3241,7 @@ bool AccountWindow::installOrUpdateHostService(HostConfigUpdate update, bool ena
     HostServiceConfig config;
     config.monitor_index = std::max(0, screens_ ? screens_->currentIndex() : 0);
 
-    const auto* device_id = p2p_account_device_id(account_.get());
+    const auto* device_id = p2p_account_device_id_v2(account_.get());
     const bool has_cloud = enable_cloud && active_credentials_ && device_id;
     if (update == HostConfigUpdate::cloud && !has_cloud) {
         if (error) *error = QStringLiteral("请先登录并将本机添加到云端。");
@@ -3249,9 +3251,8 @@ bool AccountWindow::installOrUpdateHostService(HostConfigUpdate update, bool ena
         config.server = active_credentials_->server;
         config.user = active_credentials_->user;
         config.password = active_credentials_->password;
-        config.installation_id = winText(p2p_account_installation_id(account_.get()));
-        config.device_id = winText(device_id);
-        config.compatible_http = options_.compatible_http;
+        config.installation_id = QString::fromUtf8(p2p_account_installation_id_v2(account_.get()));
+        config.device_id = QString::fromUtf8(device_id);
         config.relay_only = options_.relay_only;
     }
 
@@ -3311,8 +3312,8 @@ void AccountWindow::changeLinuxCloudReceiving(bool enabled, std::function<void(b
     }
     std::optional<HostServiceConfig> config;
     if (enabled) {
-        const auto* device = p2p_account_device_id(account_.get());
-        const auto* installation = p2p_account_installation_id(account_.get());
+        const auto* device = p2p_account_device_id_v2(account_.get());
+        const auto* installation = p2p_account_installation_id_v2(account_.get());
         if (!active_credentials_ || !device || !installation || !service_info_.cloud_installed) {
             setStatus(QStringLiteral("请先添加本机并安装云端被控服务。"));
             if (completed) completed(false);
@@ -3322,8 +3323,8 @@ void AccountWindow::changeLinuxCloudReceiving(bool enabled, std::function<void(b
         config->server = active_credentials_->server;
         config->user = active_credentials_->user;
         config->password = active_credentials_->password;
-        config->installation_id = winText(installation);
-        config->device_id = winText(device);
+        config->installation_id = QString::fromUtf8(installation);
+        config->device_id = QString::fromUtf8(device);
         config->relay_only = options_.relay_only;
     }
     const auto device = config ? config->device_id : QString{};

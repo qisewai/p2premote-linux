@@ -89,8 +89,7 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
 }
 
 HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
-    bool trusted{};
-    if (const auto reply = ReadServiceStatus(250, &trusted)) {
+    if (const auto reply = ReadServiceStatus(250)) {
         const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(*reply));
         if (doc.isObject()) {
             const auto obj = doc.object();
@@ -102,15 +101,13 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
                     ? QString::fromLatin1(hash.result().toHex()) : QString{};
             }();
             const auto registered = QDir::fromNativeSeparators(obj.value(QStringLiteral("client_path")).toString());
-            info.needs_upgrade = !trusted || gui_hash.isEmpty() ||
+            info.needs_upgrade = gui_hash.isEmpty() ||
                 gui_hash != obj.value(QStringLiteral("client_hash")).toString() ||
                 registered.compare(QCoreApplication::applicationFilePath(), Qt::CaseInsensitive) != 0;
-            if (trusted) info.foreground_lease = obj.value(QStringLiteral("foreground_lease")).toString();
+            info.foreground_lease = obj.value(QStringLiteral("foreground_lease")).toString();
             info.user = obj.value(QStringLiteral("user")).toString();
             info.device_id = obj.value(QStringLiteral("device_id")).toString();
-            info.cloud_enabled = obj.contains(QStringLiteral("cloud_enabled"))
-                ? obj.value(QStringLiteral("cloud_enabled")).toBool()
-                : !info.device_id.isEmpty();
+            info.cloud_enabled = obj.value(QStringLiteral("cloud_enabled")).toBool();
             info.state = obj.value(QStringLiteral("state")).toInt();
             info.desktop_control = obj.value(QStringLiteral("desktop_control")).toBool();
             info.lan_enabled = obj.value(QStringLiteral("lan_enabled")).toBool();
@@ -152,7 +149,6 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
         obj.insert(QStringLiteral("password"), QString::fromStdWString(config.password));
         obj.insert(QStringLiteral("installation_id"), config.installation_id);
         obj.insert(QStringLiteral("device_id"), config.device_id);
-        obj.insert(QStringLiteral("compatible_http"), config.compatible_http);
         obj.insert(QStringLiteral("relay_only"), config.relay_only);
     }
     obj.insert(QStringLiteral("lan_enabled"), config.lan_enabled);

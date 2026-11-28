@@ -1,4 +1,4 @@
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -16,36 +16,39 @@ static void fullscreen_requested(void* context) {
 
 int main(void) {
     if (!check(p2p_core_abi_version() == P2P_CORE_ABI_VERSION, "ABI version mismatch")) return 1;
-    if (!check(p2p_default_server()[0] != 0, "Missing default server")) return 1;
+    if (!check(p2p_default_server_utf8()[0] != 0, "Missing default server")) return 1;
 
     p2p_account* account = p2p_account_create();
     if (!check(account != NULL, "Account allocation failed")) return 1;
-    int passed = check(!p2p_account_signed_in(account) && p2p_account_device_id(account) == NULL, "Unexpected initial login")
+    p2p_device_v2 device = {0};
+    int passed = check(!p2p_account_signed_in(account), "Unexpected initial login")
+        && check(!p2p_account_device_id_v2(account) && !p2p_account_installation_id_v2(account) &&
+            p2p_account_device_v2(account, 0, &device) == P2P_ERROR &&
+            p2p_account_remove_device_v2(account, "\xc0\xaf") == P2P_ERROR, "Invalid v2 device access accepted")
         && check(p2p_account_add_local_device(account) == P2P_ERROR, "Unauthenticated enrollment accepted")
-        && check(p2p_account_remove_device(account, L"device") == P2P_ERROR, "Unauthenticated removal accepted")
-        && check(p2p_account_service_login(account, L"http://127.0.0.1", L"test", L"test", NULL, NULL, 0, 0)
+        && check(p2p_account_remove_device_v2(account, "device") == P2P_ERROR, "Unauthenticated removal accepted")
+        && check(p2p_account_service_login_v2(account, L"http://127.0.0.1", L"test", L"test", NULL, NULL, 0)
             == P2P_ERROR, "Unbound service login accepted")
-        && check(p2p_stream_create(account, 1, NULL, NULL, NULL) == NULL, "Unauthenticated stream accepted")
+        && check(p2p_stream_create_v2(account, 1, NULL, NULL, NULL) == NULL, "Unauthenticated stream accepted")
         && check(p2p_account_refresh(account) == P2P_ERROR, "Unauthenticated refresh accepted")
-        && check(p2p_account_login(account, L"", L"test", L"test", 0, 0, 0) == P2P_ERROR, "Missing server accepted")
-        && check(p2p_last_error()[0] != 0, "No error from invalid login")
-        && check(p2p_account_complete(account) == P2P_PENDING, "Unexpected initial request completion")
-        && check(p2p_account_login(account, L"file:///test", L"test", L"test", 0, 0, 0) == P2P_OK, "Could not submit worker request")
-        && check(p2p_account_login(account, L"file:///test", L"test", L"test", 0, 0, 0) == P2P_ERROR, "Overlapping login accepted")
+        && check(p2p_account_login_utf8(account, "", "test", "test", 0, 0) == P2P_ERROR, "Missing server accepted")
+        && check(p2p_last_error_utf8()[0] != 0, "No error from invalid login")
+        && check(p2p_account_poll_events(account) == P2P_PENDING, "Unexpected initial request completion")
+        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK, "Could not submit worker request")
+        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_ERROR, "Overlapping login accepted")
         && check(WaitForSingleObject(p2p_account_event(account), 5000) == WAIT_OBJECT_0, "No worker event")
-        && check(p2p_account_complete(account) == P2P_ERROR, "Invalid origin accepted")
-        && check(p2p_last_error()[0] != 0, "Missing worker error")
+        && check(p2p_account_poll_events(account) == P2P_ERROR, "Invalid origin accepted")
+        && check(p2p_last_error_utf8()[0] != 0, "Missing worker error")
         && check(WaitForSingleObject(p2p_account_event(account), 0) == WAIT_TIMEOUT, "Completion event did not reset")
-        && check(p2p_account_login(account, L"file:///test", L"test", L"test", 0, 0, 0) == P2P_OK, "Could not resubmit worker request");
+        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK, "Could not resubmit worker request");
 
     p2p_account_cancel(account);
-    passed &= check(p2p_account_complete(account) == P2P_PENDING, "Cancelled result was published");
-    passed &= check(p2p_default_server_utf8()[0] != 0, "Missing UTF-8 default server")
-        && check(p2p_account_login_v2(account, "https://localhost", "\xC0\xAF", "test", 0, 0, 0) == P2P_ERROR,
+    passed &= check(p2p_account_poll_events(account) == P2P_PENDING, "Cancelled result was published");
+    passed &= check(p2p_account_login_utf8(account, "https://localhost", "\xC0\xAF", "test", 0, 0) == P2P_ERROR,
             "Malformed UTF-8 login accepted")
         && check(p2p_last_error_utf8()[0] != 0, "Missing UTF-8 error")
         && check(p2p_account_poll_events(account) == P2P_PENDING, "Malformed login produced a completion");
-    if (check(p2p_account_login_v2(account, "file:///test", "test", "test", 0, 0, 0) == P2P_OK,
+    if (check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK,
             "Could not submit UTF-8 worker request")) {
         int32_t event = P2P_PENDING;
         const ULONGLONG deadline = GetTickCount64() + 5000;
@@ -66,10 +69,10 @@ int main(void) {
             && check(p2p_stream_set_audio(NULL, &audio) == P2P_ERROR, "Null stream audio options accepted");
     }
     {
-        p2p_lan_options_v1 bad_lan = {L"127.0.0.1", P2P_LAN_DEFAULT_PORT, L"123", 1, NULL, NULL};
+        p2p_lan_options_v2 bad_lan = {"127.0.0.1", P2P_LAN_DEFAULT_PORT, "123", 1, NULL, NULL};
         p2p_lan_scanner* scanner = p2p_lan_scanner_create();
-        passed &= check(p2p_stream_create_lan(1, NULL, NULL) == NULL, "Null LAN options accepted")
-            && check(p2p_stream_create_lan(1, NULL, &bad_lan) == NULL, "Short LAN access code accepted")
+        passed &= check(p2p_stream_create_lan_v2(1, NULL, NULL) == NULL, "Null LAN options accepted")
+            && check(p2p_stream_create_lan_v2(1, NULL, &bad_lan) == NULL, "Short LAN access code accepted")
             && check(p2p_lan_local_addresses() != NULL, "Local LAN addresses returned NULL")
             && check(scanner != NULL, "LAN scanner creation failed");
         p2p_lan_scanner_destroy(scanner);

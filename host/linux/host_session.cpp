@@ -71,19 +71,19 @@ LinuxHostSession::LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSes
         std::cerr << "[host] No usable desktop backend\n";
         return;
     }
-    desktop_access_.Attach(desktop_->Input());
+    desktop_access_.Attach(*desktop_);
     if (!desktop_access_.CanInject()) {
         std::cerr << "[host] Input unavailable, desktop viewing remains available\n";
     }
 
     if (!cloud_) {
         LanSignalServer::Callbacks cb;
-        cb.on_client_authed = [this](const std::string& ip) { OnClientAuthed(ip); };
+        cb.allow_control = [this] { return SupportsControl(); };
+        cb.on_client_authed = [this](const std::string& ip, bool control) { OnClientAuthed(ip, control); };
         cb.on_minirtc = [this](const std::string& payload) { OnMiniRtcSignal(payload); };
         cb.on_ended = [this](const std::string& reason) { OnClientEnded(reason); };
         server_ = std::make_unique<LanSignalServer>(
-            config_.display_name, config_.port, config_.access_code, std::move(cb), config_.discovery_port,
-            SupportsControl());
+            config_.display_name, config_.port, config_.access_code, std::move(cb), config_.discovery_port);
         if (!server_->Start()) return;
     }
     capture_thread_ = std::jthread([this](std::stop_token stop) { CaptureLoop(stop); });
@@ -108,9 +108,9 @@ LinuxHostSession::~LinuxHostSession() {
     if (desktop_) desktop_->Stop();
 }
 
-void LinuxHostSession::OnClientAuthed(const std::string& peer_ip) {
+void LinuxHostSession::OnClientAuthed(const std::string& peer_ip, bool control) {
     std::cout << "[host] viewer authenticated from " << peer_ip << "\n" << std::flush;
-    if (StartPeer(TurnDisabled)) PublishState("negotiating");
+    if (StartPeer(TurnDisabled, control)) PublishState("negotiating");
     else server_->EndActiveClient("本机正在被远控或无法建立连接");
 }
 
@@ -134,8 +134,8 @@ void LinuxHostSession::PublishState(std::string_view state) {
     else NotifyHostState(state, config_.port);
 }
 
-bool LinuxHostSession::StartCloudPeer(TurnMode turn) {
-    return cloud_ && StartPeer(turn);
+bool LinuxHostSession::StartCloudPeer(TurnMode turn, bool control) {
+    return cloud_ && StartPeer(turn, control);
 }
 
 bool LinuxHostSession::ReceiveCloudSignal(const std::string& payload) {
@@ -147,7 +147,7 @@ void LinuxHostSession::StopCloudPeer() {
     if (cloud_) StopPeer();
 }
 
-bool LinuxHostSession::StartPeer(TurnMode turn) {
+bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
     StopPeer();
     const std::lock_guard lock(peer_mutex_);
     if (!api_) return false;
@@ -210,6 +210,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn) {
     {
         const std::lock_guard ilock(input_mutex_);
         desktop_access_.Clear();
+        desktop_access_.SetPeerControl(control);
         peer_active_.store(true, std::memory_order_release);
     }
     return true;
@@ -366,7 +367,7 @@ bool LinuxHostSession::DesktopCurrentLocked() const {
 
 std::optional<DesktopTarget> LinuxHostSession::ClipboardTarget() {
     const std::lock_guard lock(input_mutex_);
-    if (!connected_.load() || !SupportsControl() || !DesktopCurrentLocked() ||
+    if (!connected_.load() || !desktop_access_.ControlEnabled() || !DesktopCurrentLocked() ||
         !desktop_->Capabilities().clipboard_control) return {};
     return desktop_access_.UserTarget();
 }
@@ -393,14 +394,14 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
     std::uint64_t frames_sent = 0;
     std::uint64_t previous_generation = 0;
     bool logged_first_frame = false;
-    std::string_view waiting_status = "display";
+    std::string_view published_status = "display";
 
     while (!stop.stop_requested()) {
         const auto generation = peer_generation_.load(std::memory_order_acquire);
         if (previous_generation != generation) {
             previous_generation = generation;
             logged_first_frame = false;
-            waiting_status = "display";
+            published_status = "display";
             frames_sent = 0;
             cadence.Reset();
         }
@@ -416,13 +417,20 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             const auto state = desktop_->State();
             const auto status = WaitingDesktopStatus(state);
             const std::lock_guard ilock(input_mutex_);
+            if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load()) return false;
             const bool display_lost = desktop_access_.Recheck(state, desktop_->Target(), MonotonicMs());
             if (display_lost) {
                 cadence.Reset();
                 force_cursor_.store(true, std::memory_order_release);
             }
-            if (display_lost || (!desktop_access_.Target().valid() && status != waiting_status)) {
-                waiting_status = status;
+            if (desktop_access_.Target().valid()) {
+                const std::string_view active_status = desktop_access_.ControlEnabled() ? "streaming" : "viewing";
+                if (active_status != published_status) {
+                    published_status = active_status;
+                    PublishState(active_status);
+                }
+            } else if (display_lost || status != published_status) {
+                published_status = status;
                 PublishState(status);
             }
             return state != DesktopSessionState::waiting_permission && state != DesktopSessionState::revoked &&
@@ -464,7 +472,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                         const std::lock_guard ilock(input_mutex_);
                         if (connected_.load(std::memory_order_acquire) &&
                             desktop_access_.Activate(desktop_->Target())) {
-                            PublishState(SupportsControl() ? "streaming" : "viewing");
+                            published_status = desktop_access_.ControlEnabled() ? "streaming" : "viewing";
+                            PublishState(published_status);
                         }
                     }
                     ++frames_sent;
@@ -482,7 +491,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             }
         }
 
-        if (cursor_ready_.load(std::memory_order_acquire) &&
+        if (desktop_allowed && cursor_ready_.load(std::memory_order_acquire) &&
             (tick_start - last_cursor_poll >= std::chrono::milliseconds(33) ||
              force_cursor_.load(std::memory_order_acquire))) {
             last_cursor_poll = tick_start;

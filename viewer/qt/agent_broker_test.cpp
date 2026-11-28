@@ -71,8 +71,8 @@ CommandResult run(const QString& program, const QStringList& arguments, const QB
 
 int32_t p2p_account_signed_in(const p2p_account*) { return 1; }
 size_t p2p_account_device_count(const p2p_account*) { return 2; }
-int32_t p2p_account_device(const p2p_account*, size_t index, p2p_device* device) {
-    *device = {index ? L"pc-2" : L"pc-1", L"Test device", L"windows", L"online"};
+int32_t p2p_account_device_v2(const p2p_account*, size_t index, p2p_device_v2* device) {
+    *device = {index ? "pc-2" : "pc-1", "Test device", "windows", "online"};
     return P2P_OK;
 }
 

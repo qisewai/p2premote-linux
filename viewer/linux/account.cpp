@@ -1,6 +1,6 @@
 #include "cloud_connection.h"
 
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 #include <p2premote/service_identity.h>
 
 #include <QCryptographicHash>
@@ -30,7 +30,9 @@ thread_local QString last_error;
 constexpr qsizetype max_response_size = 4 * 1024 * 1024;
 
 struct Device {
-    std::wstring id, name, platform, state;
+    Device(const QString& id, const QString& name, const QString& platform, const QString& state)
+        : id(id.toUtf8()), name(name.toUtf8()), platform(platform.toUtf8()), state(state.toUtf8()) {}
+    QByteArray id, name, platform, state;
 };
 
 QString installationId() {
@@ -70,7 +72,7 @@ struct p2p_account {
     bool relay_only{};
     std::optional<CloudConnection> connection;
     std::vector<Device> devices;
-    std::wstring installation_id, device_id, removing_id;
+    QByteArray installation_id, device_id, removing_id;
 
     ~p2p_account() { if (reply) consumeReply(); }
 
@@ -115,22 +117,15 @@ const CloudConnection* cloudConnection(const p2p_account* account) {
 }
 
 uint32_t p2p_core_abi_version() { return P2P_CORE_ABI_VERSION; }
-const wchar_t* p2p_last_error() {
-    thread_local std::wstring result;
-    result = last_error.toStdWString();
-    return result.c_str();
-}
 const char* p2p_last_error_utf8() {
     thread_local QByteArray result;
     result = last_error.toUtf8();
     return result.constData();
 }
 const char* p2p_default_server_utf8() {
-    static const auto result = QString::fromWCharArray(p2p_default_server()).toUtf8();
+    static const auto result = QString::fromWCharArray(p2premote::wuhan_service_address).toUtf8();
     return result.constData();
 }
-const wchar_t* p2p_default_server() { return p2premote::wuhan_service_address; }
-
 p2p_account* p2p_account_create() { return new p2p_account; }
 void p2p_account_destroy(p2p_account* account) { delete account; }
 
@@ -151,7 +146,7 @@ int32_t login(p2p_account* account, const QString& server, const QString& user, 
         {"password", password}, {"installationId", installation},
         {"deviceName", QSysInfo::machineHostName()}, {"platform", QStringLiteral("Linux x64")}};
     account->origin = std::move(origin);
-    account->installation_id = installation.toStdWString();
+    account->installation_id = installation.toUtf8();
     account->relay_only = relay_only != 0;
     return account->request(p2p_account::Operation::login, create ? "/api/v2/register" : "/api/v2/login",
         "POST", QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -159,15 +154,8 @@ int32_t login(p2p_account* account, const QString& server, const QString& user, 
 
 } // namespace
 
-int32_t p2p_account_login(p2p_account* account, const wchar_t* server, const wchar_t* user,
-    const wchar_t* password, int32_t create, int32_t, int32_t relay_only) {
-    if (!server || !user || !password) return badRequest(QStringLiteral("无法开始登录"));
-    return login(account, QString::fromWCharArray(server), QString::fromWCharArray(user),
-        QString::fromWCharArray(password), create, relay_only);
-}
-
-int32_t p2p_account_login_v2(p2p_account* account, const char* server, const char* user,
-    const char* password, int32_t create, int32_t, int32_t relay_only) {
+int32_t p2p_account_login_utf8(p2p_account* account, const char* server, const char* user,
+    const char* password, int32_t create, int32_t relay_only) {
     if (!server || !user || !password) return badRequest(QStringLiteral("无法开始登录"));
     if (!QByteArrayView(server).isValidUtf8() || !QByteArrayView(user).isValidUtf8() ||
         !QByteArrayView(password).isValidUtf8()) {
@@ -187,13 +175,17 @@ int32_t p2p_account_refresh(p2p_account* account) {
     return account->request(p2p_account::Operation::refresh, "/api/v2/devices", "GET");
 }
 
-int32_t p2p_account_remove_device(p2p_account* account, const wchar_t* device_id) {
+static int32_t removeDevice(p2p_account* account, const QString& id) {
     if (!cloudConnection(account)) return badRequest(QStringLiteral("请先登录"));
-    const auto id = device_id ? QString::fromWCharArray(device_id) : QString{};
     if (!validIdentifier(id, 24)) return badRequest(QStringLiteral("设备编号无效"));
     const auto result = account->request(p2p_account::Operation::remove, QStringLiteral("/api/v2/devices/") + id, "DELETE");
-    if (result == P2P_OK) account->removing_id = device_id;
+    if (result == P2P_OK) account->removing_id = id.toUtf8();
     return result;
+}
+
+int32_t p2p_account_remove_device_v2(p2p_account* account, const char* device_id) {
+    if (!device_id || !QByteArrayView(device_id).isValidUtf8()) return badRequest(QStringLiteral("设备编号无效"));
+    return removeDevice(account, QString::fromUtf8(device_id));
 }
 
 int32_t p2p_account_logout(p2p_account* account) {
@@ -214,7 +206,7 @@ void p2p_account_cancel(p2p_account* account) {
     }
 }
 
-int32_t p2p_account_complete(p2p_account* account) {
+int32_t p2p_account_poll_events(p2p_account* account) {
     if (!account || !account->reply || !account->reply->isFinished()) return P2P_PENDING;
     const auto operation = std::exchange(account->operation, p2p_account::Operation::none);
     const auto response = account->reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -246,7 +238,7 @@ int32_t p2p_account_complete(p2p_account* account) {
         signal_url.setScheme(signal_url.scheme() == "https" ? "wss" : "ws");
         signal_url.setPath("/signal");
         account->connection = CloudConnection{signal_url, access_token.toLatin1(), servers, account->relay_only};
-        account->device_id = device_id.toStdWString();
+        account->device_id = device_id.toUtf8();
     } else if (operation == p2p_account::Operation::refresh) {
         const auto device_id = json.value("currentDeviceId").toString();
         if (!json.value("devices").isArray() || (!device_id.isEmpty() && !validIdentifier(device_id, 24))) {
@@ -257,18 +249,18 @@ int32_t p2p_account_complete(p2p_account* account) {
             const auto item = entry.toObject();
             const auto id = item.value("id").toString();
             if (!validIdentifier(id, 24)) continue;
-            devices.push_back({id.toStdWString(), item.value("name").toString().toStdWString(),
-                item.value("platform").toString().toStdWString(), item.value("state").toString("offline").toStdWString()});
+            devices.emplace_back(id, item.value("name").toString(), item.value("platform").toString(),
+                item.value("state").toString("offline"));
         }
         std::ranges::sort(devices, [](const Device& a, const Device& b) {
             return std::tie(a.name, a.id) < std::tie(b.name, b.id);
         });
         account->devices = std::move(devices);
-        account->device_id = device_id.toStdWString();
+        account->device_id = device_id.toUtf8();
     } else if (operation == p2p_account::Operation::add) {
         const auto id = json.value("id").toString();
         if (!validIdentifier(id, 24)) return badRequest(QStringLiteral("账号服务返回了无效的设备编号"));
-        account->device_id = id.toStdWString();
+        account->device_id = id.toUtf8();
     } else if (operation == p2p_account::Operation::remove) {
         if (account->device_id == account->removing_id) account->device_id.clear();
         std::erase_if(account->devices, [&](const Device& item) { return item.id == account->removing_id; });
@@ -278,21 +270,19 @@ int32_t p2p_account_complete(p2p_account* account) {
 }
 
 int32_t p2p_account_signed_in(const p2p_account* account) { return cloudConnection(account) != nullptr; }
-const wchar_t* p2p_account_device_id(const p2p_account* account) {
-    return cloudConnection(account) && !account->device_id.empty() ? account->device_id.c_str() : nullptr;
-}
-const wchar_t* p2p_account_installation_id(const p2p_account* account) {
-    return cloudConnection(account) ? account->installation_id.c_str() : nullptr;
-}
 size_t p2p_account_device_count(const p2p_account* account) { return account ? account->devices.size() : 0; }
 
-int32_t p2p_account_device(const p2p_account* account, size_t index, p2p_device* device) {
-    if (!account || !device || index >= account->devices.size()) return P2P_ERROR;
-    const auto& item = account->devices[index];
-    *device = {item.id.c_str(), item.name.c_str(), item.platform.c_str(), item.state.c_str()};
-    return P2P_OK;
+const char* p2p_account_device_id_v2(const p2p_account* account) {
+    return cloudConnection(account) && !account->device_id.isEmpty() ? account->device_id.constData() : nullptr;
 }
 
-int32_t p2p_account_poll_events(p2p_account* account) {
-    return p2p_account_complete(account);
+const char* p2p_account_installation_id_v2(const p2p_account* account) {
+    return cloudConnection(account) && !account->installation_id.isEmpty() ? account->installation_id.constData() : nullptr;
+}
+
+int32_t p2p_account_device_v2(const p2p_account* account, size_t index, p2p_device_v2* device) {
+    if (!account || !device || index >= account->devices.size()) return badRequest(QStringLiteral("无效的设备索引"));
+    const auto& item = account->devices[index];
+    *device = {item.id.constData(), item.name.constData(), item.platform.constData(), item.state.constData()};
+    return P2P_OK;
 }

@@ -14,7 +14,7 @@ Windows Qt 客户端默认在退出或被强制结束时断开入站会话，服
 
 两端安装内置 `clipboard-sync` 插件后，已授权的远控会话支持双向复制粘贴文本。连接时会先同步主控端现有的文本，随后同步两端新复制的文本，每条最多 60 KiB。可将程序旁 `plugins/clipboard-sync/plugin.json` 的 `enabled` 改为 `false`，下次连接时关闭同步。插件接口见 [Lua 插件设计](lua-plugin-design.md)。
 
-两端更新客户端后，可用 `Ctrl+C` 复制文件或文件夹，在另一端的文件管理器中按 `Ctrl+V` 粘贴。两端均采用虚拟文件按需传输，仅在粘贴时读取文件内容。一次复制最多 512 项，含子文件和子目录，清单上限为 60 KiB。请保持会话连接和源文件可读。若要关闭文件剪贴板，把程序旁 `plugins/file-clipboard/plugin.json` 的 `enabled` 改为 `false` 并重新连接。
+文件剪贴板使用 v2 握手。两端更新插件后，可用 `Ctrl+C` 复制文件或文件夹，在另一端的文件管理器中按 `Ctrl+V` 粘贴。两端均采用虚拟文件按需传输，仅在粘贴时读取文件内容。一次复制最多 512 项，含子文件和子目录，清单上限为 60 KiB。请保持会话连接和源文件可读。若要关闭文件剪贴板，把程序旁 `plugins/file-clipboard/plugin.json` 的 `enabled` 改为 `false` 并重新连接。
 
 Qt 主控的「输入」菜单提供快捷键、文本模板和键盘状态同步，「工具」菜单提供文件传输和远程终端，「画面」菜单提供智能画质和浮层开关。设置中的「输入与控制」「画面与音频」「画面浮层」提供对应配置。键盘同步和智能画质首次使用默认关闭。智能画质在「自动」档切换码率，分辨率独立设置。快捷输入和键盘同步需两端更新客户端。
 
@@ -52,8 +52,6 @@ PUBLIC_IPV4='203.0.113.10'
 服务器需要开放 TCP 8443、TCP/UDP 3478 和 UDP 40000–40199。云服务器在使用公网 IPv4 映射时，这些端口都要能到达服务进程。Windows 客户端的服务地址填写证书对应的域名，如 `https://remote.example.com:8443`。数据库 `accounts.db` 应保存在持久磁盘上。
 
 使用 Nginx 提供标准 HTTPS 443 时，可给同一个 Go 服务增加 `-proxy-socket /run/p2premote-web/nginx.sock -proxy-gid <Nginx 的组 ID>`。让 Nginx 通过该 Unix socket 转发 HTTP 和 `/signal` 的 WebSocket，并将 `X-P2PRemote-Client-IP` 覆盖为 Nginx 看到的客户端地址。客户端填写 `https://remote.example.com`。限制 socket 目录和组权限，并为 STUN/TURN 保留各自的监听端口。
-
-如果 Windows 客户端登录超时，可以用 `p2premote.exe --compat-account` 启动兼容登录。兼容模式通过 libcurl 和 Windows 证书库处理账号请求，服务地址仍填写 HTTPS 根地址。
 
 ### 本机运行
 
@@ -402,7 +400,7 @@ Linux 被控端默认以最高 30 fps 检查桌面变化。局域网和云端会
 
 运行 `p2premote_linux_host --backend=auto --probe` 可用 JSON 查看 X11 后端是否编译、是否发现活动的 Xorg 桌面以及当前进程是否能打开 `/dev/uinput`。显式选择 X11 时可传入 `--backend=x11`。只构建主控时可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`，也可用 `-DP2PREMOTE_LINUX_HOST_X11=OFF` 验证 Linux 服务和通用会话代码的无 X11 构建。
 
-Qt 客户端使用 [C ABI v2](core/include/p2premote/core_api_v2.h) 的 UTF-8 登录和会话入口、类型化渲染目标以及通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动，原有 [C ABI](core/include/p2premote/core_api.h) 继续可用。
+Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 登录、设备列表、设备标识、移除设备和会话接口，以及类型化渲染目标和通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动。客户端、服务和核心库须使用相同的 ABI 版本。
 
 构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包，以及 [libghostty-vt 1.0.1](https://lib.ghostty.org/vt/installing.html#build-from-source)。Linux 上从源码构建 libghostty-vt，可安装到 `~/.local/share/p2premote/ghostty-vt`，也可在配置时用 `CMAKE_PREFIX_PATH` 指定其前缀。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。
 
@@ -420,13 +418,13 @@ p2premote
 
 MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时给脚本设置 `P2PREMOTE_LINUX_MINIRTC_DIR`，并把同一路径作为 CMake 的 `-DP2PREMOTE_LINUX_MINIRTC_DIR`。Xmake 可通过 `XMAKE_BIN` 指定。
 
-安装后，在「本机」打开「允许远程控制本机」，通过桌面的 PolicyKit 授权，再按需打开「允许局域网连接」。首次安装默认关闭被控。升级时会保留旧版已启用的通道。Linux 被控支持 Xorg 同屏控制，采集跟随活动的虚拟终端，键鼠通过内核的 `/dev/uinput` 注入。登录界面和用户桌面都应运行 Xorg。
+安装后，在「本机」打开「允许远程控制本机」，通过桌面的 PolicyKit 授权，再按需打开「允许局域网连接」。首次安装默认关闭被控。接收授权保存在当前安装的 `host.enabled` 标记中。Linux 被控支持 Xorg 同屏控制，采集跟随活动的虚拟终端，键鼠通过内核的 `/dev/uinput` 注入。登录界面和用户桌面都应运行 Xorg。
 
 默认情况下，退出或强制结束客户端会断开远程会话，服务进入休眠。关闭窗口到托盘会保留前台进程。虚拟机需要在客户端退出后或登录前继续接收时，可以单独开启「无人值守」。关闭「允许远程控制本机」会停止并移除被控服务。
 
 使用云端被控时，登录账号并点击「添加到云端」。总开关已打开时，添加操作会同时申请启用云端接收。已经绑定的设备可点击「启用云端接收」重试授权。退出账号前会停止本机的云端接收。可通过 `journalctl -u p2premote-host.service` 查看局域网服务日志。
 
-云端服务使用绑定到本机设备的登录会话。用于开机登录的配置保存在 root 专用的 `/etc/p2premote/cloud-host.conf`，关闭云端接收时移除。运行状态和错误可通过 `journalctl -u p2premote-cloud-host.service` 查看。
+云端服务使用绑定到本机设备的登录会话。用于开机登录的配置保存在 root 专用的 `/etc/p2premote/cloud-host.conf`，关闭云端接收时移除。运行状态和错误可通过 `journalctl -u p2premote-host.service` 查看。
 
 局域网和云端被控都支持转发系统声音。主控端在会话顶部的「声音设置」中勾选「远端扬声器声音」即可收听。被控端采集当前 Xorg 用户的默认音频输出，支持 PulseAudio 和 PipeWire 的 PulseAudio 兼容服务。登录界面和没有可用音频输出的桌面可继续进行画面与键鼠控制。
 
@@ -436,7 +434,7 @@ MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时�
 
 除了 AppImage，还提供包含自包含运行库与安装脚本 `install.sh` 的系统安装包，统一通过 `sudo` 安装到 `/usr/local`：
 
-- 在线一键安装（自动从 GitHub Release 拉取清单并用内置公钥校验 `Ed25519` 签名后再安装）：
+- 在线一键安装（校验发布清单和安装包的 Ed25519 签名，镜像需原样提供 p2prelease 生成的清单）：
 
 ```bash
 curl -fsSL https://github.com/qisewai/p2premote-linux/releases/latest/download/install.sh | sudo bash

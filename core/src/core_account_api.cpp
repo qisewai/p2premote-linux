@@ -1,7 +1,7 @@
 #include "core_api_internal.h"
 
 #include <p2premote/service_identity.h>
-#include <p2premote/core_api_v2.h>
+#include <p2premote/core_api.h>
 
 #include <algorithm>
 #include <array>
@@ -39,7 +39,7 @@ struct p2p_account {
                     job(stop, result);
                 } catch (...) {
                     result.status = ReportException();
-                    wcsncpy_s(result.error.data(), result.error.size(), p2p_last_error(), _TRUNCATE);
+                    wcsncpy_s(result.error.data(), result.error.size(), error_text, _TRUNCATE);
                 }
             }
             SetEvent(ready.get());
@@ -58,6 +58,8 @@ struct p2p_account {
     winrt::handle ready{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::optional<AccountLogin> login;
     std::vector<AccountDevice> devices;
+    mutable std::string device_id_utf8, installation_id_utf8;
+    mutable std::array<std::string, 4> device_utf8;
     AccountResult result;
     std::jthread worker;
 };
@@ -81,7 +83,7 @@ std::wstring p2premote::abi::FromUtf8(const char* text) {
 const char* p2p_last_error_utf8() {
     thread_local std::string result;
     try {
-        result = winrt::to_string(std::wstring_view(p2p_last_error()));
+        result = winrt::to_string(std::wstring_view(error_text));
         return result.c_str();
     } catch (...) {
         return "Core error";
@@ -90,30 +92,13 @@ const char* p2p_last_error_utf8() {
 
 const char* p2p_default_server_utf8() {
     try {
-        static const auto result = winrt::to_string(std::wstring_view(p2p_default_server()));
+        static const auto result = winrt::to_string(std::wstring_view(wuhan_service_address));
         return result.c_str();
     } catch (...) {
         return "";
     }
 }
 
-int32_t p2p_account_login_v2(p2p_account* account, const char* server, const char* user, const char* password,
-    int32_t create, int32_t compatible_http, int32_t relay_only) {
-    try {
-        const auto url = FromUtf8(server), username = FromUtf8(user);
-        auto secret = FromUtf8(password);
-        const auto result = p2p_account_login(account, server ? url.c_str() : nullptr, user ? username.c_str() : nullptr,
-            password ? secret.c_str() : nullptr, create, compatible_http, relay_only);
-        SecureZeroMemory(secret.data(), secret.size() * sizeof(wchar_t));
-        return result;
-    } catch (...) {
-        return ReportException();
-    }
-}
-
-int32_t p2p_account_poll_events(p2p_account* account) {
-    return p2p_account_complete(account);
-}
 
 int32_t p2premote::abi::ReportException() noexcept {
     try {
@@ -140,9 +125,6 @@ ConnectionOptions p2premote::abi::GetConnection(const p2p_account* account) {
 }
 
 uint32_t p2p_core_abi_version() { return P2P_CORE_ABI_VERSION; }
-const wchar_t* p2p_last_error() { return error_text; }
-const wchar_t* p2p_default_server() { return wuhan_service_address; }
-
 p2p_account* p2p_account_create() {
     p2p_account* account{};
     Guard([&] { account = new p2p_account; });
@@ -154,7 +136,7 @@ void* p2p_account_event(const p2p_account* account) { return account ? account->
 
 namespace {
 int32_t StartLogin(p2p_account* account, const wchar_t* server, const wchar_t* user,
-    const wchar_t* password, int32_t create, int32_t compatible_http, int32_t relay_only,
+    const wchar_t* password, int32_t create, int32_t relay_only,
     std::wstring_view installation = {}, std::wstring_view service_device = {}) {
     return Guard([&] {
         auto& state = Required(account);
@@ -163,32 +145,41 @@ int32_t StartLogin(p2p_account* account, const wchar_t* server, const wchar_t* u
             throw std::invalid_argument("请输入服务地址、账号和密码");
         }
         state.Run([server = std::wstring(server), user = std::wstring(user), password = std::wstring(password),
-                      create, compatible_http, relay_only, installation = std::wstring(installation),
+                      create, relay_only, installation = std::wstring(installation),
                       service_device = std::wstring(service_device)](std::stop_token stop, AccountResult& result) mutable {
             struct ErasePassword {
                 std::wstring& password;
                 ~ErasePassword() { SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t)); }
             } erase{password};
-            result.login = SignIn(stop, server, user, password, create != 0, compatible_http != 0, relay_only != 0,
+            result.login = SignIn(stop, server, user, password, create != 0, relay_only != 0,
                 installation, service_device);
         });
     });
 }
 } // namespace
 
-int32_t p2p_account_login(p2p_account* account, const wchar_t* server, const wchar_t* user,
-    const wchar_t* password, int32_t create, int32_t compatible_http, int32_t relay_only) {
-    return StartLogin(account, server, user, password, create, compatible_http, relay_only);
+int32_t p2p_account_login_utf8(p2p_account* account, const char* server, const char* user, const char* password,
+    int32_t create, int32_t relay_only) {
+    try {
+        const auto url = FromUtf8(server), username = FromUtf8(user);
+        auto secret = FromUtf8(password);
+        const auto result = StartLogin(account, server ? url.c_str() : nullptr, user ? username.c_str() : nullptr,
+            password ? secret.c_str() : nullptr, create, relay_only);
+        SecureZeroMemory(secret.data(), secret.size() * sizeof(wchar_t));
+        return result;
+    } catch (...) {
+        return ReportException();
+    }
 }
 
-int32_t p2p_account_service_login(p2p_account* account, const wchar_t* server, const wchar_t* user,
+int32_t p2p_account_service_login_v2(p2p_account* account, const wchar_t* server, const wchar_t* user,
     const wchar_t* password, const wchar_t* installation_id, const wchar_t* device_id,
-    int32_t compatible_http, int32_t relay_only) {
+    int32_t relay_only) {
     if (!installation_id || !*installation_id || !device_id || !*device_id) {
         SetError(L"系统服务需要绑定已添加的本机设备");
         return P2P_ERROR;
     }
-    return StartLogin(account, server, user, password, 0, compatible_http, relay_only, installation_id, device_id);
+    return StartLogin(account, server, user, password, 0, relay_only, installation_id, device_id);
 }
 
 int32_t p2p_account_refresh(p2p_account* account) {
@@ -211,12 +202,12 @@ int32_t p2p_account_add_local_device(p2p_account* account) {
     });
 }
 
-int32_t p2p_account_remove_device(p2p_account* account, const wchar_t* device_id) {
+int32_t p2p_account_remove_device_v2(p2p_account* account, const char* device_id) {
     return Guard([&] {
         auto& state = Required(account);
         if (!state.login) throw std::logic_error("请先登录");
         if (!device_id || !*device_id) throw std::invalid_argument("请选择要移除的设备");
-        state.Run([login = *state.login, id = std::wstring(device_id)](std::stop_token stop, AccountResult& result) mutable {
+        state.Run([login = *state.login, id = FromUtf8(device_id)](std::stop_token stop, AccountResult& result) mutable {
             RemoveAccountDevice(stop, login, id);
             result.removed_device = std::move(id);
         });
@@ -237,7 +228,7 @@ void p2p_account_cancel(p2p_account* account) {
     if (account) Guard([&] { account->Cancel(); });
 }
 
-int32_t p2p_account_complete(p2p_account* account) {
+int32_t p2p_account_poll_events(p2p_account* account) {
     if (!account || !account->worker.joinable() || WaitForSingleObject(account->ready.get(), 0) != WAIT_OBJECT_0) {
         return P2P_PENDING;
     }
@@ -275,19 +266,26 @@ int32_t p2p_account_complete(p2p_account* account) {
 
 int32_t p2p_account_signed_in(const p2p_account* account) { return account && account->login; }
 
-const wchar_t* p2p_account_device_id(const p2p_account* account) {
-    return p2p_account_signed_in(account) && !account->login->device_id.empty() ? account->login->device_id.c_str() : nullptr;
-}
-
-const wchar_t* p2p_account_installation_id(const p2p_account* account) {
-    return p2p_account_signed_in(account) ? account->login->installation_id.c_str() : nullptr;
-}
-
 size_t p2p_account_device_count(const p2p_account* account) { return account ? account->devices.size() : 0; }
 
-int32_t p2p_account_device(const p2p_account* account, size_t index, p2p_device* device) {
+const char* p2p_account_device_id_v2(const p2p_account* account) {
+    if (!account || !account->login || account->login->device_id.empty()) return nullptr;
+    if (Guard([&] { account->device_id_utf8 = winrt::to_string(account->login->device_id); }) != P2P_OK) return nullptr;
+    return account->device_id_utf8.c_str();
+}
+
+const char* p2p_account_installation_id_v2(const p2p_account* account) {
+    if (!account || !account->login || account->login->installation_id.empty()) return nullptr;
+    if (Guard([&] { account->installation_id_utf8 = winrt::to_string(account->login->installation_id); }) != P2P_OK) return nullptr;
+    return account->installation_id_utf8.c_str();
+}
+
+int32_t p2p_account_device_v2(const p2p_account* account, size_t index, p2p_device_v2* device) {
     return Guard([&] {
-        const auto& info = Required(account).devices.at(index);
-        Required(device) = {info.id.c_str(), info.name.c_str(), info.platform.c_str(), info.state.c_str()};
+        const auto& item = Required(account).devices.at(index);
+        auto& fields = account->device_utf8;
+        fields = {winrt::to_string(item.id), winrt::to_string(item.name),
+            winrt::to_string(item.platform), winrt::to_string(item.state)};
+        Required(device) = {fields[0].c_str(), fields[1].c_str(), fields[2].c_str(), fields[3].c_str()};
     });
 }

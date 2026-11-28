@@ -25,7 +25,7 @@ namespace {
 constexpr qsizetype request_limit = 4096;
 constexpr qsizetype response_limit = 768 * 1024;
 
-QString text(const wchar_t* value) { return value ? QString::fromWCharArray(value) : QString{}; }
+QString text(const char* value) { return value ? QString::fromUtf8(value) : QString{}; }
 
 QJsonObject failure(const QString& status) { return {{QStringLiteral("status"), status}}; }
 
@@ -210,8 +210,8 @@ void AgentBroker::readRequest(QLocalSocket* socket) {
         QJsonArray devices;
         const auto count = p2p_account_device_count(account_);
         for (std::size_t i = 0; i < std::min<std::size_t>(count, 128); ++i) {
-            p2p_device device{};
-            if (p2p_account_device(account_, i, &device) != P2P_OK) continue;
+            p2p_device_v2 device{};
+            if (p2p_account_device_v2(account_, i, &device) != P2P_OK) continue;
             const auto id = text(device.id);
             devices.append(QJsonObject{{QStringLiteral("id"), id}, {QStringLiteral("name"), text(device.name).left(128)},
                 {QStringLiteral("state"), text(device.state).left(32)}, {QStringLiteral("shared"), id == device_}});

@@ -11,12 +11,10 @@
 #include <winrt/Windows.Web.Http.h>
 #include <winrt/Windows.Web.Http.Filters.h>
 #include <winrt/Windows.Web.Http.Headers.h>
-#include <curl/curl.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <memory>
 #include <stdexcept>
 #include <string_view>
 
@@ -89,13 +87,8 @@ auto AwaitAccount(const Operation& operation, std::stop_token stop) {
     return operation.GetResults();
 }
 
-struct AccountResponse {
-    long status;
-    winrt::hstring body;
-};
-
-AccountResponse WindowsAccountRequest(std::stop_token stop, const std::wstring& endpoint, const HttpMethod& method,
-    const std::wstring& token, const JsonObject& body) {
+winrt::hstring AccountRequest(std::stop_token stop, const std::wstring& endpoint, const HttpMethod& method,
+    const std::wstring& token = {}, const JsonObject& body = nullptr) {
     const Filters::HttpBaseProtocolFilter filter;
     filter.AllowAutoRedirect(false);
     const Uri address(endpoint);
@@ -116,93 +109,11 @@ AccountResponse WindowsAccountRequest(std::stop_token stop, const std::wstring& 
             winrt::Windows::Storage::Streams::UnicodeEncoding::Utf8, L"application/json"));
     }
     const auto response = AwaitAccount(client.SendRequestAsync(request, HttpCompletionOption::ResponseContentRead), stop);
-    return {static_cast<long>(response.StatusCode()), response.StatusCode() == HttpStatusCode::NoContent
-        ? winrt::hstring{} : AwaitAccount(response.Content().ReadAsStringAsync(), stop)};
-}
-
-void CheckCurl(CURLcode code) {
-    if (code == CURLE_OPERATION_TIMEDOUT) throw std::runtime_error("账号服务请求超时（兼容登录）");
-    if (code != CURLE_OK) throw std::runtime_error(std::string("账号服务连接失败（兼容登录） · ") + curl_easy_strerror(code));
-}
-
-AccountResponse CurlAccountRequest(std::stop_token stop, const std::wstring& endpoint, const HttpMethod& method,
-    const std::wstring& token, const JsonObject& body) {
-    struct CurlRuntime {
-        CurlRuntime() { CheckCurl(curl_global_init(CURL_GLOBAL_DEFAULT)); }
-        ~CurlRuntime() { curl_global_cleanup(); }
-    };
-    static const CurlRuntime runtime;
-    if (stop.stop_requested()) throw std::runtime_error("账号请求已取消");
-
-    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(nullptr, curl_slist_free_all);
-    const auto add_header = [&headers](const std::string& value) {
-        auto* next = curl_slist_append(headers.get(), value.c_str());
-        if (!next) throw std::bad_alloc();
-        headers.release();
-        headers.reset(next);
-    };
-    if (!token.empty()) add_header("Authorization: Bearer " + winrt::to_string(token));
-    if (body) add_header("Content-Type: application/json; charset=utf-8");
-
-    const auto url = winrt::to_string(endpoint);
-    const auto payload = body ? winrt::to_string(body.Stringify()) : std::string{};
-    std::string response;
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> request(curl_easy_init(), curl_easy_cleanup);
-    if (!request) throw std::runtime_error("无法初始化兼容登录连接");
-    const auto curl = request.get();
-    const auto secure = endpoint.starts_with(L"https:");
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_URL, url.c_str()));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, secure ? "https" : "http"));
-    if (!secure) CheckCurl(curl_easy_setopt(curl, CURLOPT_NOPROXY, "127.0.0.1"));
-    if (IsWuhanService(Uri(endpoint))) {
-        curl_blob authority{const_cast<char*>(wuhan_ca_certificate), sizeof(wuhan_ca_certificate) - 1, CURL_BLOB_COPY};
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_NOPROXY, "111.170.34.243"));
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &authority));
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, wuhan_public_key_pin));
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_SSL_OPTIONS, static_cast<long>(CURLSSLOPT_REVOKE_BEST_EFFORT)));
-    }
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2)));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1)));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 8'000L));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 12'000L));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers.get()));
-    if (method.Method() == L"POST") {
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_POSTFIELDS, payload.c_str()));
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(payload.size())));
-    } else if (method.Method() == L"DELETE") {
-        CheckCurl(curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE"));
-    }
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,
-        +[](char* bytes, std::size_t size, std::size_t count, void* context) noexcept -> std::size_t {
-            constexpr std::size_t max_response = 4 * 1024 * 1024;
-            auto& text = *static_cast<std::string*>(context);
-            if (size && count > (max_response - text.size()) / size) return 0;
-            const auto length = size * count;
-            try { text.append(bytes, length); } catch (...) { return 0; }
-            return length;
-        }));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &stop));
-    CheckCurl(curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION,
-        +[](void* context, curl_off_t, curl_off_t, curl_off_t, curl_off_t) noexcept -> int {
-            return static_cast<const std::stop_token*>(context)->stop_requested() ? 1 : 0;
-        }));
-    CheckCurl(curl_easy_perform(curl));
-    long status{};
-    CheckCurl(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status));
-    return {status, winrt::to_hstring(response)};
-}
-
-winrt::hstring AccountRequest(std::stop_token stop, bool compatible_http, const std::wstring& endpoint,
-    const HttpMethod& method, const std::wstring& token = {}, const JsonObject& body = nullptr) {
-    const auto [status, text] = compatible_http
-        ? CurlAccountRequest(stop, endpoint, method, token, body) : WindowsAccountRequest(stop, endpoint, method, token, body);
+    const long status = static_cast<long>(response.StatusCode());
+    const auto text = response.StatusCode() == HttpStatusCode::NoContent
+        ? winrt::hstring{} : AwaitAccount(response.Content().ReadAsStringAsync(), stop);
     if (!token.empty() && status == static_cast<long>(HttpStatusCode::Unauthorized)) {
         throw LoginExpired("登录已失效，请重新登录");
-    }
-    if (token.empty() && status == static_cast<long>(HttpStatusCode::NotFound)) {
-        throw std::runtime_error("服务器不支持手动设备管理，请更新账号服务后再登录");
     }
     if (status < 200 || status >= 300) {
         JsonObject error{nullptr};
@@ -222,7 +133,7 @@ AccountDevice ReadDevice(const JsonObject& item) {
 } // namespace
 
 AccountLogin SignIn(std::stop_token stop, const std::wstring& server, const std::wstring& user,
-    const std::wstring& password, bool create_account, bool compatible_http, bool relay_only,
+    const std::wstring& password, bool create_account, bool relay_only,
     std::wstring_view installation_id, std::wstring_view service_device_id) {
     const auto origin = AccountOrigin(server);
     auto installation = installation_id.empty() ? InstallationId() : std::wstring(installation_id);
@@ -235,7 +146,7 @@ AccountLogin SignIn(std::stop_token stop, const std::wstring& server, const std:
     if (!service_device_id.empty()) {
         body.SetNamedValue(L"serviceDeviceId", JsonValue::CreateStringValue(service_device_id));
     }
-    auto auth = JsonObject::Parse(AccountRequest(stop, compatible_http,
+    auto auth = JsonObject::Parse(AccountRequest(stop,
         origin + (create_account ? L"/api/v2/register" : L"/api/v2/login"), HttpMethod::Post(), {}, body));
     auto signal = origin;
     const bool secure = signal.starts_with(L"https:");
@@ -244,11 +155,11 @@ AccountLogin SignIn(std::stop_token stop, const std::wstring& server, const std:
     if (relay_only) auth.SetNamedValue(L"iceTransportPolicy", JsonValue::CreateStringValue(L"relay"));
     auto connection = ParseInternetConfig(auth.Stringify());
     return {origin, std::wstring(auth.GetNamedString(L"currentDeviceId")), std::move(installation),
-        std::move(connection), compatible_http};
+        std::move(connection)};
 }
 
 AccountDeviceList AccountDevices(std::stop_token stop, const AccountLogin& login) {
-    const auto data = JsonObject::Parse(AccountRequest(stop, login.compatible_http, login.server + L"/api/v2/devices",
+    const auto data = JsonObject::Parse(AccountRequest(stop, login.server + L"/api/v2/devices",
         HttpMethod::Get(), login.connection.access_token));
     AccountDeviceList snapshot{std::wstring(data.GetNamedString(L"currentDeviceId")), {}};
     for (const auto& entry : data.GetNamedArray(L"devices")) {
@@ -263,7 +174,7 @@ AccountDeviceList AccountDevices(std::stop_token stop, const AccountLogin& login
 }
 
 AccountDevice AddCurrentDevice(std::stop_token stop, const AccountLogin& login) {
-    return ReadDevice(JsonObject::Parse(AccountRequest(stop, login.compatible_http, login.server + L"/api/v2/devices/current",
+    return ReadDevice(JsonObject::Parse(AccountRequest(stop, login.server + L"/api/v2/devices/current",
         HttpMethod::Post(), login.connection.access_token)));
 }
 
@@ -272,12 +183,12 @@ void RemoveAccountDevice(std::stop_token stop, const AccountLogin& login, const 
             L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::wstring::npos) {
         throw std::invalid_argument("设备编号无效");
     }
-    AccountRequest(stop, login.compatible_http, login.server + L"/api/v2/devices/" + device_id,
+    AccountRequest(stop, login.server + L"/api/v2/devices/" + device_id,
         HttpMethod::Delete(), login.connection.access_token);
 }
 
 void SignOut(std::stop_token stop, const AccountLogin& login) {
-    AccountRequest(stop, login.compatible_http, login.server + L"/api/v2/logout", HttpMethod::Post(), login.connection.access_token);
+    AccountRequest(stop, login.server + L"/api/v2/logout", HttpMethod::Post(), login.connection.access_token);
 }
 
 } // namespace p2premote

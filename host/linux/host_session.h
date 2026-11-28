@@ -49,19 +49,19 @@ public:
     LinuxHostSession& operator=(const LinuxHostSession&) = delete;
 
     bool Valid() const noexcept { return capture_thread_.joinable(); }
-    bool SupportsControl() const noexcept { return desktop_access_.CanInject(); }
+    bool SupportsControl() const { return desktop_access_.CanInject(); }
     bool PeerActive() const noexcept { return peer_active_.load(std::memory_order_acquire); }
-    bool StartCloudPeer(TurnMode turn);
+    bool StartCloudPeer(TurnMode turn, bool control);
     bool ReceiveCloudSignal(const std::string& payload);
     void StopCloudPeer();
     std::uint64_t PeerGeneration() const noexcept { return peer_generation_.load(); }
 
 private:
-    void OnClientAuthed(const std::string& peer_ip);
+    void OnClientAuthed(const std::string& peer_ip, bool control);
     void OnMiniRtcSignal(const std::string& payload);
     void OnClientEnded(const std::string& reason);
 
-    bool StartPeer(TurnMode turn);
+    bool StartPeer(TurnMode turn, bool control);
     void StopPeer();
     void PublishState(std::string_view state);
     void CaptureLoop(std::stop_token stop);

@@ -26,13 +26,14 @@ std::string ExtractJsonString(std::string_view json, std::string_view key);
 class LanSignalServer final {
 public:
     struct Callbacks {
-        std::function<void(const std::string& peer_ip)> on_client_authed;
+        std::function<bool()> allow_control;
+        std::function<void(const std::string& peer_ip, bool control)> on_client_authed;
         std::function<void(const std::string& minirtc_payload)> on_minirtc;
         std::function<void(const std::string& reason)> on_ended;
     };
 
     LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
-        Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort, bool allow_control = true);
+        Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort);
     ~LanSignalServer();
 
     LanSignalServer(const LanSignalServer&) = delete;
@@ -55,7 +56,6 @@ private:
     std::uint16_t port_{};
     std::string access_code_;
     std::uint16_t discovery_port_{};
-    bool allow_control_{};
     std::mutex mutex_;
     std::deque<std::pair<std::string, std::string>> outbound_;
     std::atomic_bool end_client_{false};

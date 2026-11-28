@@ -1,4 +1,5 @@
 #include "clipboard_session.h"
+#include "clipboard_relay.h"
 #include "plugin_host.h"
 #include "plugin_platform.h"
 #include <p2premote/plugin_protocol.h>
@@ -48,27 +49,34 @@ std::future<QByteArray> pasteFile() {
     });
 }
 
-int exercise(bool host, int fd, int argc, char** argv, const QString& temp) {
+int exercise(bool host, int fd, int argc, char** argv, const QString& temp, int round, std::array<int, 2> helpers = {}) {
+    std::atomic<int> epoch{1};
     QApplication app(argc, argv);
     auto* clipboard = QApplication::clipboard();
-    const auto viewer_text = QStringLiteral("来自主控的文字");
-    const auto host_text = QStringLiteral("来自被控的文字");
+    const auto viewerText = [](int n) { return QStringLiteral("来自主控的文字 %1").arg(n); };
+    const auto hostText = [](int n) { return QStringLiteral("来自被控的文字 %1").arg(n); };
     int stage = 0;
     std::future<QByteArray> paste;
     QTimer timer;
     QObject::connect(&timer, &QTimer::timeout, [&] {
-        if (stage == 0 && clipboard->text() == (host ? viewer_text : host_text)) {
-            if (host) clipboard->setText(host_text);
-            else if (!copyFile(temp + "/from viewer.bin", 'V')) { app.exit(1); return; }
+        if (stage == 0 && clipboard->text() == (host ? viewerText(round) : hostText(round))) {
+            if (host) clipboard->setText(hostText(round));
+            else if (!copyFile(temp + "/from viewer.bin", 'V' + round)) { app.exit(1); return; }
             ++stage;
         } else if (stage == 1) {
             paste = pasteFile();
             if (paste.valid()) ++stage;
         } else if (stage == 2 && paste.wait_for(0ms) == std::future_status::ready) {
-            if (paste.get() != contents(host ? 'V' : 'H')) { app.exit(1); return; }
-            if (host && !copyFile(temp + "/来自被控.bin", 'H')) { app.exit(1); return; }
+            if (paste.get() != contents((host ? 'V' : 'H') + round)) { app.exit(1); return; }
+            if (host && !copyFile(temp + "/来自被控.bin", 'H' + round)) { app.exit(1); return; }
             ++stage;
-            if (!host) app.quit();
+            if (!host && round == 2) app.quit();
+            if (!host && round == 1) {
+                epoch = 0; // Lock; the relay must close the old helper.
+                ++round;
+                stage = 0;
+                QTimer::singleShot(250, &app, [&] { epoch = 2; });
+            }
         }
     });
     timer.start(15);
@@ -81,21 +89,32 @@ int exercise(bool host, int fd, int argc, char** argv, const QString& temp) {
         return rc || stage != 3;
     }
 
-    clipboard->setText(viewer_text);
+    clipboard->setText(viewerText(1));
     initializePluginClipboard();
-    PluginHost viewer(false, [fd](std::string_view packet) {
-        return send(fd, packet.data(), packet.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(packet.size());
+    std::unique_ptr<linux_host::ClipboardBridge> bridge;
+    PluginHost viewer(false, [&](std::string_view packet) {
+        bridge->Receive(packet);
+        return true;
     }, {}, {}, {}, false, {}, false, true);
-    QSocketNotifier readable(fd, QSocketNotifier::Read);
-    QObject::connect(&readable, &QSocketNotifier::activated, [&] {
-        std::array<char, plugin_frame_limit> buf;
-        const auto n = recv(fd, buf.data(), buf.size(), MSG_TRUNC);
-        if (n <= 0 || size_t(n) > buf.size()) { app.exit(1); return; }
-        viewer.Receive({buf.data(), size_t(n)});
-    });
+    bridge = linux_host::CreateClipboardBridge([&]() -> std::optional<linux_host::DesktopTarget> {
+        const auto n = epoch.load();
+        if (!n) return {};
+        return linux_host::DesktopTarget{linux_host::DisplayServer::x11, 1000, "login", 2,
+            temp.toStdString(), static_cast<std::uint64_t>(n), true};
+    }, [&](const linux_host::DesktopTarget& target, std::string_view frame) {
+        if (target.epoch != static_cast<unsigned>(epoch.load())) return false;
+        viewer.Receive(frame);
+        const auto packet = DecodePluginPacket(frame);
+        if (target.epoch == 2 && packet->id == "clipboard-sync" && packet->type == "ready") {
+            QMetaObject::invokeMethod(&app, [&] { clipboard->setText(viewerText(2)); }, Qt::QueuedConnection);
+        }
+        return true;
+    }, [&](const linux_host::DesktopTarget& target) { return std::exchange(helpers.at(target.epoch - 1), -1); });
     viewer.SetConnected(true);
     const int rc = app.exec();
     viewer.Stop();
+    bridge.reset();
+    for (int helper : helpers) if (helper >= 0) close(helper);
     return rc || stage != 3;
 }
 }
@@ -105,17 +124,25 @@ int main(int argc, char** argv) {
     if (!tmp.isValid()) return 1;
     qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
     qputenv("XDG_DATA_HOME", tmp.path().toUtf8());
-    int pair[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) return 1;
-    const auto child = fork();
-    if (child < 0) return 1;
-    if (!child) {
-        close(pair[0]);
-        _exit(exercise(true, pair[1], argc, argv, tmp.path()));
+    std::array<int, 2> helpers{-1, -1};
+    std::array<pid_t, 2> children{};
+    for (int i = 0; i < 2; ++i) {
+        int pair[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) return 1;
+        children[i] = fork();
+        if (children[i] < 0) return 1;
+        if (!children[i]) {
+            for (int helper : helpers) if (helper >= 0) close(helper);
+            close(pair[0]);
+            _exit(exercise(true, pair[1], argc, argv, tmp.path(), i + 1));
+        }
+        close(pair[1]);
+        helpers[i] = pair[0];
     }
-    close(pair[1]);
-    const auto rc = exercise(false, pair[0], argc, argv, tmp.path());
-    close(pair[0]);
-    int status{};
-    return waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) || rc;
+    int rc = exercise(false, -1, argc, argv, tmp.path(), 1, helpers);
+    for (auto child : children) {
+        int status{};
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) rc = 1;
+    }
+    return rc;
 }

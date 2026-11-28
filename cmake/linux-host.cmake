@@ -127,7 +127,7 @@ endif()
 
 enable_testing()
 add_executable(linux_clipboard_session_test host/linux/clipboard_session_test.cpp)
-target_link_libraries(linux_clipboard_session_test PRIVATE linux_host_clipboard)
+target_link_libraries(linux_clipboard_session_test PRIVATE linux_host_clipboard p2premote_linux_host_session)
 add_custom_command(TARGET linux_clipboard_session_test POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/clipboard-sync"
         "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/clipboard-sync"
