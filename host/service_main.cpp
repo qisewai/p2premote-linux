@@ -1,6 +1,10 @@
 #include "desktop_client.h"
 #include "service_protocol.h"
 #include "service_storage.h"
+#include "plugin_host.h"
+#include "service_worker_api.h"
+#include "user_plugin_bridge.h"
+#include "win_user_plugin_pipe.h"
 
 #include <p2premote/core_api.h>
 
@@ -13,20 +17,25 @@
 #include <winrt/Windows.Foundation.Collections.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
 
+using namespace p2premote;
 using namespace p2premote::service;
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
@@ -74,11 +83,73 @@ std::wstring ExecutablePath() {
     return path;
 }
 
-bool IsManagedRuntime(const std::filesystem::path& directory) {
+bool IsManagedRuntime(const std::filesystem::path& directory, bool user_agent = false) {
     const auto root = ServiceDirectory();
     return !root.empty() && directory.parent_path() == root
         && directory.filename().wstring().starts_with(L"runtime-")
-        && IsProtectedDirectory(root) && IsProtectedDirectory(directory);
+        && (user_agent ? IsProtectedDirectory(directory, true) :
+            IsProtectedDirectory(root) && (IsProtectedDirectory(directory, true) || IsProtectedDirectory(directory)));
+}
+
+int RunUserPluginAgent(const std::filesystem::path& directory, const std::wstring& pipe_name) {
+    if (RestrictedHostAccount() || !std::wstring_view(pipe_name).starts_with(win_bridge_pipe_prefix) ||
+        pipe_name.size() != win_bridge_pipe_prefix.size() + 64 ||
+        pipe_name.find_first_not_of(L"0123456789abcdef", win_bridge_pipe_prefix.size()) != std::wstring::npos) return 1;
+    const auto opened = CreateFileW(pipe_name.c_str(), win_bridge_client_access, 0, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+    if (opened == INVALID_HANDLE_VALUE) return 1;
+    const winrt::handle handle{opened};
+    if (!SystemOwnedObject(handle.get())) return 1;
+
+    WinUserPluginPipe pipe(handle.get());
+    UserBridgeQueue outgoing;
+    std::atomic_bool failed{}, unlocked{};
+    // PluginHost's worker already pumps Win32 messages for native clipboard and OLE.
+    PluginHost plugins(true, [&](std::string_view frame) {
+        const auto packet = DecodePluginPacket(frame);
+        if (!packet || (!unlocked.load() && UserSessionPluginNeedsUnlock(packet->id))) return false;
+        return outgoing.Push(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, frame));
+    }, directory / L"plugins", {}, {}, false, {}, false, false, true, [&] {
+        if (!outgoing.Push(EncodeUserBridgeReady(plugins.LoadedPluginIds()))) failed = true;
+    });
+    bool started{};
+    std::optional<std::string> pending;
+    while (pipe.Good() && !failed.load()) {
+        for (unsigned i = 0; i < 32; ++i) {
+            const auto bytes = pipe.Read();
+            if (!bytes) break;
+            const auto frame = DecodeUserBridgeFrame(*bytes);
+            if (!frame || frame->tag == UserBridgeTag::agent_ready ||
+                (!started && frame->tag != UserBridgeTag::lock_state)) {
+                failed = true;
+                break;
+            }
+            if (frame->tag == UserBridgeTag::lock_state) {
+                const bool desktop_unlocked = frame->body.front() != 0;
+                unlocked = desktop_unlocked;
+                if (!desktop_unlocked) {
+                    outgoing.DropDesktopFrames();
+                    if (pending && UserBridgeFrameNeedsUnlock(*pending)) pending.reset();
+                }
+                plugins.SetDesktopUnlocked(desktop_unlocked);
+                if (!started) {
+                    started = true;
+                    plugins.SetConnected(true);
+                }
+            } else {
+                plugins.Receive(frame->body);
+            }
+        }
+        while (!failed.load() && pipe.Writable()) {
+            if (!pending) pending = outgoing.Pop();
+            if (!pending) break;
+            if ((unlocked.load() || !UserBridgeFrameNeedsUnlock(*pending)) && !pipe.Write(*pending)) break;
+            pending.reset();
+        }
+        Sleep(5);
+    }
+    plugins.Stop();
+    return failed.load() ? 1 : 0;
 }
 
 std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
@@ -106,36 +177,8 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
     }
 }
 
-struct MonitorInfoEntry {
-    HMONITOR handle{};
-    bool primary{};
-};
-
-BOOL CALLBACK EnumMonitorProc(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
-    MONITORINFO info{sizeof(info)};
-    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
-    auto* list = reinterpret_cast<std::vector<MonitorInfoEntry>*>(context);
-    list->push_back({monitor, (info.dwFlags & MONITORINFOF_PRIMARY) != 0});
-    return TRUE;
-}
-
-HMONITOR SelectMonitor(int index) {
-    std::vector<MonitorInfoEntry> monitors;
-    EnumDisplayMonitors(nullptr, nullptr, EnumMonitorProc, reinterpret_cast<LPARAM>(&monitors));
-    std::stable_sort(monitors.begin(), monitors.end(), [](const auto& a, const auto& b) {
-        return a.primary && !b.primary;
-    });
-    if (monitors.empty()) {
-        return MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
-    }
-    if (index >= 0 && static_cast<std::size_t>(index) < monitors.size()) {
-        return monitors[static_cast<std::size_t>(index)].handle;
-    }
-    return monitors.front().handle;
-}
-
 // ============================================================================
-// Mode 1: --host-worker (runs as SYSTEM inside active console Session N)
+// Session 0 host configuration, status and stream loops
 // ============================================================================
 
 struct WorkerSharedStatus {
@@ -208,79 +251,270 @@ void SetLanWorkerStatus(WorkerSharedStatus& shared, int state, const std::wstrin
     if (monitor_index) shared.monitor_index = *monitor_index;
 }
 
+struct DesktopProcess {
+    winrt::handle process, job;
+
+    bool Alive() const noexcept {
+        return process && WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT;
+    }
+
+    void Stop() noexcept {
+        if (process) WaitForSingleObject(process.get(), 250);
+        job.close();
+        process.close();
+    }
+};
+
+bool LaunchDesktopProcess(DWORD session, std::wstring_view arguments, DesktopProcess& child) {
+    HANDLE raw{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &raw)) return false;
+    const winrt::handle token(raw);
+    if (!DuplicateTokenEx(token.get(), MAXIMUM_ALLOWED, nullptr, SecurityIdentification, TokenPrimary, &raw)) return false;
+    const winrt::handle interactive(raw);
+    if (!SetTokenInformation(interactive.get(), TokenSessionId, &session, sizeof(session))) return false;
+
+    DWORD ui_access = 1;
+    SetTokenInformation(interactive.get(), TokenUIAccess, &ui_access, sizeof(ui_access));
+    LPVOID raw_environment{};
+    CreateEnvironmentBlock(&raw_environment, interactive.get(), FALSE);
+    const std::unique_ptr<void, decltype(&DestroyEnvironmentBlock)> environment(raw_environment, DestroyEnvironmentBlock);
+
+    const auto exe = ExecutablePath();
+    std::wstring command = L"\"" + exe + L"\" ";
+    command.append(arguments);
+    const auto workdir = std::filesystem::path(exe).parent_path();
+    wchar_t desktop[] = L"winsta0\\default";
+    STARTUPINFOW start{};
+    start.cb = sizeof(start);
+    start.lpDesktop = desktop;
+    PROCESS_INFORMATION result{};
+    if (!CreateProcessAsUserW(interactive.get(), exe.c_str(), command.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, environment.get(),
+            workdir.c_str(), &start, &result)) return false;
+    const winrt::handle thread(result.hThread);
+    winrt::handle process(result.hProcess);
+    winrt::handle job(CreateJobObjectW(nullptr, nullptr));
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) ||
+        !AssignProcessToJobObject(job.get(), process.get()) || ResumeThread(thread.get()) == DWORD(-1)) {
+        TerminateProcess(process.get(), ERROR_PROCESS_ABORTED);
+        return false;
+    }
+    child.process = std::move(process);
+    child.job = std::move(job);
+    return true;
+}
+
+constexpr DWORD no_console = 0xffffffff;
+constexpr std::wstring_view watch_prefix = L"Global\\P2PRemoteConsoleClient-";
+std::atomic_uint64_t console_revision{};
+
+struct ClientPresence {
+    DWORD pid{};
+    bool diagnostics{};
+};
+
+class ConsoleClientWatch {
+public:
+    ~ConsoleClientWatch() { Stop(); }
+
+    ClientPresence Refresh() {
+        const DWORD console = WTSGetActiveConsoleSessionId();
+        const auto now = GetTickCount64();
+        if (console != session_) {
+            Stop();
+            session_ = console;
+            retry_at_ = 0;
+        }
+        if (console == no_console) return {};
+        if (!child_.Alive()) {
+            Stop();
+            if (now < retry_at_) return {};
+            retry_at_ = now + 500;
+            if (!Start()) return {};
+        }
+
+        const auto value = static_cast<ULONGLONG>(InterlockedCompareExchange64(presence_, 0, 0));
+        const auto pid = static_cast<DWORD>(value);
+        DWORD client_session{};
+        if (!pid || !ProcessIdToSessionId(pid, &client_session) || client_session != console ||
+            console != WTSGetActiveConsoleSessionId()) return {};
+        return {pid, (value >> 32) != 0};
+    }
+
+private:
+    bool Start() {
+        const auto suffix = UniqueSuffix();
+        if (suffix.empty()) return false;
+        const std::wstring name = std::wstring(watch_prefix) + suffix;
+        PSECURITY_DESCRIPTOR descriptor{};
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:SYG:SYD:P(A;;GA;;;SY)",
+                SDDL_REVISION_1, &descriptor, nullptr)) return false;
+        const LocalAllocation release(descriptor, LocalFree);
+        SECURITY_ATTRIBUTES security{sizeof(security), descriptor, FALSE};
+        winrt::handle mapping{CreateFileMappingW(INVALID_HANDLE_VALUE, &security, PAGE_READWRITE, 0,
+            sizeof(LONG64), name.c_str())};
+        if (!mapping || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+        winrt::handle stop{CreateEventW(&security, TRUE, FALSE, (name + L"-stop").c_str())};
+        if (!stop || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+        auto* presence = static_cast<volatile LONG64*>(MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(LONG64)));
+        if (!presence) return false;
+        if (!LaunchDesktopProcess(session_, L"--console-client-watch --stop-event " + name, child_)) {
+            UnmapViewOfFile(const_cast<LONG64*>(presence));
+            return false;
+        }
+        presence_ = presence;
+        mapping_ = std::move(mapping);
+        stop_ = std::move(stop);
+        return true;
+    }
+
+    void Stop() noexcept {
+        if (stop_) SetEvent(stop_.get());
+        child_.Stop();
+        if (presence_) UnmapViewOfFile(const_cast<LONG64*>(std::exchange(presence_, nullptr)));
+        stop_.close();
+        mapping_.close();
+    }
+
+    DesktopProcess child_;
+    winrt::handle mapping_, stop_;
+    volatile LONG64* presence_{};
+    DWORD session_{no_console};
+    ULONGLONG retry_at_{};
+};
+
+int WatchConsoleClient(const std::filesystem::path& directory, const std::wstring& name) {
+    if (!std::wstring_view(name).starts_with(watch_prefix) || name.size() != watch_prefix.size() + 38 ||
+        name.find_first_not_of(L"0123456789abcdefABCDEF-{}", watch_prefix.size()) != std::wstring::npos) return 1;
+    DWORD session{};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session || session != WTSGetActiveConsoleSessionId())
+        return 1;
+    const winrt::handle stop{OpenEventW(SYNCHRONIZE | READ_CONTROL, FALSE, (name + L"-stop").c_str())};
+    const winrt::handle mapping{OpenFileMappingW(FILE_MAP_WRITE | READ_CONTROL, FALSE, name.c_str())};
+    if (!stop || !mapping || !SystemOwnedObject(stop.get()) || !SystemOwnedObject(mapping.get())) return 1;
+    const std::unique_ptr<void, decltype(&UnmapViewOfFile)> view(
+        MapViewOfFile(mapping.get(), FILE_MAP_WRITE, 0, 0, sizeof(LONG64)), UnmapViewOfFile);
+    if (!view) return 1;
+
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    auto raw = ReadEncryptedConfig(directory / L"host.dat");
+    if (!raw) return 1;
+    const auto config = ParseHostConfig(*raw);
+    SecureZeroMemory(raw->data(), raw->size());
+    if (!config || config->client_path.empty() || config->client_hash.empty()) return 1;
+
+    auto* presence = static_cast<volatile LONG64*>(view.get());
+    DesktopClient client;
+    do {
+        if (session != WTSGetActiveConsoleSessionId()) break;
+        if (!client.alive()) client = FindDesktopClient(config->client_path, config->client_hash);
+        const auto value = client.alive()
+            ? (static_cast<ULONGLONG>(client.requestsDiagnostics()) << 32) | client.pid : 0;
+        InterlockedExchange64(presence, static_cast<LONG64>(value));
+    } while (WaitForSingleObject(stop.get(), 100) == WAIT_TIMEOUT);
+    InterlockedExchange64(presence, 0);
+    return 0;
+}
+
+struct WorkerExit {
+    HANDLE stop;
+
+    bool Pending(DWORD timeout = 0) const noexcept {
+        return WaitForSingleObject(stop, timeout) != WAIT_TIMEOUT;
+    }
+};
+
 template <typename OnStatus>
-void PumpHostStream(p2p_stream* stream, HANDLE stop_event, OnStatus&& on_status) {
-    bool input_ready = false;
+void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnStatus&& on_status) {
     int last_state = -1;
-    bool last_desktop = false;
+    bool last_desktop{};
     std::wstring last_status;
     ULONGLONG next_tick = GetTickCount64() + 500;
-    ULONGLONG next_cursor = GetTickCount64() + 33;
+    DesktopProcess desktop;
+    DWORD desktop_session{no_console};
+    std::uint64_t attached_revision{};
+    ULONGLONG retry_at{};
 
-    auto publish = [&]() -> bool {
+    const auto detach = [&] {
+        p2p_service_detach_console_capture(stream);
+        desktop.Stop();
+    };
+    const auto refresh_console = [&]() {
+        const auto console = WTSGetActiveConsoleSessionId();
+        const auto revision = console_revision.load();
+        const auto now = GetTickCount64();
+        if (desktop_session != console || attached_revision != revision) {
+            detach();
+            desktop_session = console;
+            attached_revision = revision;
+            retry_at = 0;
+            return false;
+        }
+        if (desktop.process && (last_state != P2P_STREAMING || !desktop.Alive())) {
+            detach();
+            return false;
+        }
+        if (!desktop.process && console != no_console && last_state == P2P_STREAMING && now >= retry_at) {
+            retry_at = now + 500;
+            const wchar_t* channel{};
+            if (p2p_service_attach_console_capture(stream, &channel) == P2P_OK &&
+                !LaunchDesktopProcess(console, L"--desktop-worker --desktop-frames " + std::wstring(channel) +
+                    L" --monitor-index " + std::to_wstring(std::max(0, monitor_index)), desktop)) detach();
+        }
+        return desktop.Alive();
+    };
+
+    const auto publish = [&] {
         p2p_stream_snapshot_v2 snap{};
         if (p2p_stream_snapshot_v2_read(stream, &snap) != P2P_OK) return false;
-        input_ready = snap.input_ready != 0;
-        const bool desktop = snap.desktop_control != 0;
-        const std::wstring st = snap.status ? std::wstring(winrt::to_hstring(snap.status)) : L"";
-        if (snap.state != last_state || desktop != last_desktop || st != last_status) {
+        const bool desktop_control = snap.desktop_control != 0 && desktop.Alive();
+        const std::wstring status = snap.status ? std::wstring(winrt::to_hstring(snap.status)) : L"";
+        if (snap.state != last_state || desktop_control != last_desktop || status != last_status) {
             last_state = snap.state;
-            last_desktop = desktop;
-            last_status = st;
-            on_status(snap.state, st, desktop);
+            last_desktop = desktop_control;
+            last_status = status;
+            on_status(snap.state, status, desktop_control);
         }
         return snap.state != P2P_STOPPED;
     };
 
-    if (!publish()) return;
-
-    while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
-        HANDLE wait_handles[3]{stop_event};
+    while (!exit.Pending() && publish()) {
+        refresh_console();
+        HANDLE waits[3]{exit.stop};
         uint32_t kinds[3]{};
         DWORD count = 1;
         if (const auto event = p2p_stream_wait_handle(stream, P2P_WAIT_SESSION)) {
-            wait_handles[count] = event;
+            waits[count] = event;
             kinds[count++] = P2P_WAIT_SESSION;
         }
         if (const auto capture = p2p_stream_wait_handle(stream, P2P_WAIT_CAPTURE)) {
-            wait_handles[count] = capture;
+            waits[count] = capture;
             kinds[count++] = P2P_WAIT_CAPTURE;
         }
-
         auto now = GetTickCount64();
-        ULONGLONG due = next_tick;
-        if (input_ready) due = std::min(due, next_cursor);
-        const DWORD timeout = due > now ? static_cast<DWORD>(std::min<ULONGLONG>(due - now, 200)) : 0;
-
-        const DWORD waited = MsgWaitForMultipleObjectsEx(count, wait_handles, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (waited == WAIT_OBJECT_0) {
-            p2p_stream_stop_v2(stream, "系统服务已停止");
-            break;
-        }
-        if (waited == WAIT_FAILED) break;
-        if (waited >= WAIT_OBJECT_0 + 1 && waited < WAIT_OBJECT_0 + count) {
+        const auto timeout = next_tick > now ? static_cast<DWORD>(std::min<ULONGLONG>(next_tick - now, 50)) : 0;
+        const auto waited = MsgWaitForMultipleObjectsEx(count, waits, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (waited == WAIT_OBJECT_0 || waited == WAIT_FAILED) break;
+        if (waited > WAIT_OBJECT_0 && waited < WAIT_OBJECT_0 + count) {
             const auto kind = kinds[waited - WAIT_OBJECT_0];
-            if (p2p_stream_dispatch(stream, kind) != P2P_OK) break;
+            if ((kind != P2P_WAIT_CAPTURE || refresh_console()) && p2p_stream_dispatch(stream, kind) != P2P_OK) break;
         }
-
-        MSG msg{};
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
-
         now = GetTickCount64();
         if (now >= next_tick) {
             next_tick = now + 500;
+            refresh_console();
             if (p2p_stream_tick(stream) != P2P_OK) break;
         }
-        if (input_ready && now >= next_cursor) {
-            next_cursor = now + 33;
-            if (p2p_stream_poll_cursor(stream) != P2P_OK) break;
-        }
-
-        if (!publish()) break;
     }
+    detach();
+    if (exit.Pending()) p2p_stream_stop_v2(stream, "系统服务已停止");
 }
 
 std::wstring CoreError(const wchar_t* fallback) {
@@ -288,41 +522,31 @@ std::wstring CoreError(const wchar_t* fallback) {
     return error && *error ? std::wstring(winrt::to_hstring(error)) : fallback;
 }
 
-void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE stop_event) {
+void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExit exit) {
     SetLanWorkerStatus(shared, P2P_WAITING, L"[系统服务] 正在启动局域网直连监听 (SYSTEM)…",
         false, cfg.lan_port, cfg.monitor_index);
-    while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
+    while (!exit.Pending()) {
         const auto code = winrt::to_string(cfg.lan_access_code);
-        const p2p_lan_options_v2 lan_settings{
-            nullptr, cfg.lan_port, code.c_str(), 1, nullptr, nullptr};
+        const p2p_lan_options_v2 settings{nullptr, cfg.lan_port, code.c_str(), 1, nullptr, nullptr};
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
-            p2p_stream_create_lan_v2(1, nullptr, &lan_settings), p2p_stream_destroy);
-        if (!stream) {
-            const std::wstring err = CoreError(L"无法创建局域网接收会话");
-            SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + err, false, cfg.lan_port);
-            WaitForSingleObject(stop_event, 3000);
-            continue;
-        }
-        HMONITOR monitor = SelectMonitor(cfg.monitor_index);
-        if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
-            const std::wstring err = CoreError(L"无法启动局域网接收");
-            SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + err, false, cfg.lan_port);
-            WaitForSingleObject(stop_event, 3000);
+            p2p_stream_create_lan_v2(1, nullptr, &settings), p2p_stream_destroy);
+        if (!stream || p2p_service_start_console_host(stream.get()) != P2P_OK) {
+            const std::wstring error = CoreError(L"无法启动局域网接收");
+            SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + error, false, cfg.lan_port);
+            exit.Pending(3000);
             continue;
         }
 
-        PumpHostStream(stream.get(), stop_event, [&](int state, const std::wstring& status, bool desktop_control) {
+        PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool desktop_control) {
             SetLanWorkerStatus(shared, state, L"[系统服务] " + status, desktop_control, cfg.lan_port);
         });
-
-        if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) break;
         stream.reset();
-        WaitForSingleObject(stop_event, 1500);
+        exit.Pending(1500);
     }
 }
 
-bool WaitAccountComplete(p2p_account* account, HANDLE stop_event, std::wstring& error) {
-    HANDLE handles[]{stop_event, p2p_account_event(account)};
+bool WaitAccountComplete(p2p_account* account, WorkerExit exit, std::wstring& error) {
+    HANDLE handles[]{exit.stop, p2p_account_event(account)};
     for (;;) {
         const DWORD w = WaitForMultipleObjects(2, handles, FALSE, 200);
         if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) return false;
@@ -334,12 +558,12 @@ bool WaitAccountComplete(p2p_account* account, HANDLE stop_event, std::wstring& 
     }
 }
 
-void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE stop_event) {
+void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExit exit) {
     const auto sleep_interruptible = [&](DWORD ms) {
-        WaitForSingleObject(stop_event, ms);
+        exit.Pending(ms);
     };
 
-    while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
+    while (!exit.Pending()) {
         SetWorkerStatus(shared, P2P_WAITING, L"系统服务正在登录账号…", false, L"", cfg.user, cfg.monitor_index);
         std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> account(p2p_account_create(), p2p_account_destroy);
         if (!account) {
@@ -357,7 +581,7 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
         }
 
         std::wstring login_err;
-        if (!WaitAccountComplete(account.get(), stop_event, login_err)) {
+        if (!WaitAccountComplete(account.get(), exit, login_err)) {
             if (!login_err.empty()) {
                 SetWorkerStatus(shared, P2P_STOPPED, L"系统服务登录失败：" + login_err);
                 sleep_interruptible(5000);
@@ -369,7 +593,7 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
         const std::wstring dev_id(winrt::to_hstring(id ? id : ""));
         SetWorkerStatus(shared, P2P_WAITING, L"系统服务已就绪 · 等待远程连接 (SYSTEM)", false, dev_id, cfg.user, cfg.monitor_index);
 
-        while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
+        while (!exit.Pending()) {
             const p2p_connection_options_v2 settings{nullptr, nullptr, "", 0, 1, 0};
             std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
                 p2p_stream_create_v2(account.get(), 1, nullptr, nullptr, &settings), p2p_stream_destroy);
@@ -378,26 +602,25 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
                 sleep_interruptible(3000);
                 break;
             }
-            HMONITOR monitor = SelectMonitor(cfg.monitor_index);
-            if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
+            if (p2p_service_start_console_host(stream.get()) != P2P_OK) {
                 SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"无法启动主机接收"));
                 sleep_interruptible(3000);
                 break;
             }
 
-            PumpHostStream(stream.get(), stop_event, [&](int state, const std::wstring& status, bool desktop_control) {
+            PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool desktop_control) {
                 SetWorkerStatus(shared, state, L"[系统服务] " + status, desktop_control);
             });
 
-            if (WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) break;
+            if (exit.Pending()) break;
             stream.reset();
             std::wstring refresh_error;
             if (p2p_account_refresh(account.get()) != P2P_OK
-                || !WaitAccountComplete(account.get(), stop_event, refresh_error)) break;
+                || !WaitAccountComplete(account.get(), exit, refresh_error)) break;
             const auto* current = p2p_account_device_id_v2(account.get());
             if (!current || cfg.device_id != std::wstring_view(winrt::to_hstring(current))) {
                 SetWorkerStatus(shared, P2P_STOPPED, L"服务绑定的设备已移除，请在客户端重新配置", false, L"");
-                WaitForSingleObject(stop_event, INFINITE);
+                exit.Pending(INFINITE);
                 break;
             }
             // Stream ended (e.g. viewer disconnected or transient drop); re-listen shortly.
@@ -406,38 +629,33 @@ void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, HANDLE 
     }
 }
 
-int RunHostWorker(const std::filesystem::path& directory, const std::wstring& stop_name) {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
     winrt::init_apartment(winrt::apartment_type::single_threaded);
 
     WorkerSharedStatus shared;
-
-    if (stop_name.empty()) return 1;
-    const winrt::handle stop{OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, FALSE, stop_name.c_str())};
-    if (!stop) return 1;
-    const auto stop_event = stop.get();
+    ConsoleClientWatch watch;
+    const WorkerExit worker_exit{stop_event};
 
     // The status pipe does not accept service-management commands.
-    std::jthread pipe_thread([&](std::stop_token token) {
-        const std::stop_callback shutdown(token, [stop_event] { SetEvent(stop_event); });
+    const auto run_status_pipe = [&] {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         PSECURITY_DESCRIPTOR pipe_sd{};
         // Interactive clients may read and acknowledge status. They cannot create a server instance.
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120003;;;IU)", SDDL_REVISION_1, &pipe_sd, nullptr)) return;
+                L"O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x120083;;;IU)", SDDL_REVISION_1, &pipe_sd, nullptr)) return;
         const LocalAllocation free_sd(pipe_sd, LocalFree);
         SECURITY_ATTRIBUTES pipe_sa{sizeof(pipe_sa), pipe_sd, FALSE};
         const winrt::handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
         if (!event) return;
         winrt::handle pipe;
-        while (WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT) {
+        while (!worker_exit.Pending()) {
             if (!pipe) {
                 const HANDLE opened = CreateNamedPipeW(kPipeName,
                     PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     1, 4096, 4096, 1000, &pipe_sa);
                 if (opened == INVALID_HANDLE_VALUE) {
-                    WaitForSingleObject(stop_event, 200);
+                    worker_exit.Pending(200);
                     continue;
                 }
                 pipe.attach(opened);
@@ -465,17 +683,22 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
                     static_cast<DWORD>(reply.size()), size, deadline, stop_event) && size == reply.size()) {
                 // Disconnect discards unread data. Wait for the client to consume the response.
                 char received{};
-                TransferPipeBytes(pipe.get(), event.get(), false, &received, sizeof(received), size, deadline, stop_event);
+                TransferPipeBytes(pipe.get(), event.get(), false, &received, sizeof(received), size, deadline,
+                    stop_event);
             }
             DisconnectNamedPipe(pipe.get());
         }
+    };
+    std::jthread pipe_thread([&](std::stop_token token) {
+        const std::stop_callback shutdown(token, [stop_event] { SetEvent(stop_event); });
+        run_status_pipe();
     });
 
     const auto sleep_interruptible = [&](DWORD ms) {
-        WaitForSingleObject(stop_event, ms);
+        worker_exit.Pending(ms);
     };
 
-    while (WaitForSingleObject(stop_event, 0) != WAIT_OBJECT_0) {
+    while (!worker_exit.Pending()) {
         auto raw = ReadEncryptedConfig(directory / L"host.dat");
         if (!raw) {
             SetWorkerStatus(shared, P2P_IDLE, L"服务运行中 · 等待配置", false, L"", L"");
@@ -490,8 +713,9 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
             continue;
         }
 
-        auto client = FindDesktopClient(cfg->client_path, cfg->client_hash);
-        const bool foreground = cfg->HasCloud() && client.requestsDiagnostics();
+        const bool watch_client = !cfg->unattended || cfg->HasCloud();
+        const auto client = watch_client ? watch.Refresh() : ClientPresence{};
+        const bool foreground = cfg->HasCloud() && client.diagnostics;
         const bool run_cloud = cfg->HasCloud() && !foreground;
         const bool run_lan = cfg->HasLan();
         // The worker owns the mutex until this configuration is revoked. An
@@ -506,7 +730,7 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
             SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
             const auto suffix = UniqueSuffix();
             if (suffix.empty()) return 1;
-            lease_name = L"Local\\P2PRemote.Foreground." + suffix;
+            lease_name = L"Global\\P2PRemote.Foreground." + suffix;
             lease.attach(CreateMutexW(&sa, TRUE, lease_name.c_str()));
             if (!lease || GetLastError() == ERROR_ALREADY_EXISTS) return 1;
         }
@@ -535,7 +759,7 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
             }
         }
 
-        if (!cfg->unattended && !client.alive()) {
+        if (!cfg->unattended && !client.pid) {
             SetWorkerStatus(shared, P2P_IDLE, L"[系统服务] 已休眠（前台软件未运行，已禁止远程连接）",
                 false, cfg->device_id, cfg->user, cfg->monitor_index);
             if (run_lan) {
@@ -549,16 +773,13 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
         const winrt::handle session_stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
         if (!session_stop) return 1;
         const auto active_stop = session_stop.get();
+        const WorkerExit stream_exit{active_stop};
         std::jthread client_watcher([&](std::stop_token token) {
-            while (!token.stop_requested()) {
-                HANDLE events[]{stop_event, client.process.get()};
-                const DWORD wait = WaitForMultipleObjects(client.process ? 2 : 1, events, FALSE, 250);
-                if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
-                if (!client.alive()) {
-                    if (!cfg->unattended || foreground) break;
-                    client = FindDesktopClient(cfg->client_path, cfg->client_hash);
-                }
-                if (cfg->HasCloud() && client.requestsDiagnostics() != foreground) {
+            while (!token.stop_requested() && !worker_exit.Pending(100)) {
+                if (!watch_client) continue;
+                const auto presence = watch.Refresh();
+                if ((!cfg->unattended && !presence.pid) || (foreground && presence.pid != client.pid)) break;
+                if (cfg->HasCloud() && presence.diagnostics != foreground) {
                     const std::lock_guard lock(shared.mutex);
                     const auto busy = [](int state) {
                         return state == P2P_APPROVAL || state == P2P_NEGOTIATING || state == P2P_STREAMING;
@@ -569,52 +790,59 @@ int RunHostWorker(const std::filesystem::path& directory, const std::wstring& st
             SetEvent(active_stop);
         });
 
+        const auto release_foreground = [&] {
+            if (!lease) return;
+            ReleaseMutex(lease.get());
+            lease.close();
+            const std::lock_guard lock(shared.mutex);
+            shared.foreground_lease.clear();
+            shared.foreground_pid = 0;
+        };
         if (run_cloud && run_lan) {
             std::jthread lan_thread([&] {
                 winrt::init_apartment(winrt::apartment_type::single_threaded);
-                RunLanHostLoop(*cfg, shared, active_stop);
+                RunLanHostLoop(*cfg, shared, stream_exit);
             });
-            RunCloudHostLoop(*cfg, shared, active_stop);
+            RunCloudHostLoop(*cfg, shared, stream_exit);
             if (lan_thread.joinable()) lan_thread.join();
         } else if (run_lan) {
-            RunLanHostLoop(*cfg, shared, active_stop);
+            RunLanHostLoop(*cfg, shared, stream_exit);
         } else if (run_cloud) {
-            RunCloudHostLoop(*cfg, shared, active_stop);
+            RunCloudHostLoop(*cfg, shared, stream_exit);
         } else if (foreground) {
-            WaitForSingleObject(active_stop, INFINITE);
+            stream_exit.Pending(INFINITE);
         } else {
             SetWorkerStatus(shared, P2P_IDLE,
                 L"[系统服务] 已开启被控（待机中 · 添加本机到云端或开启局域网直连即可接入）",
                 false, L"", L"", cfg->monitor_index);
-            WaitForSingleObject(active_stop, INFINITE);
+            stream_exit.Pending(INFINITE);
         }
         if (client_watcher.joinable()) {
             client_watcher.request_stop();
             client_watcher.join();
         }
-        if (lease) {
-            ReleaseMutex(lease.get());
-            const std::lock_guard lock(shared.mutex);
-            shared.foreground_lease.clear();
-            shared.foreground_pid = 0;
-        }
+        release_foreground();
     }
 
-    if (pipe_thread.joinable()) pipe_thread.join();
+    if (pipe_thread.joinable()) {
+        pipe_thread.request_stop();
+        pipe_thread.join();
+    }
     return 0;
 }
 
 // ============================================================================
-// Mode 2: --service (Session 0 SCM LocalSystem supervisor)
+// --service (Session 0 SCM LocalSystem network host)
 // ============================================================================
 
 SERVICE_STATUS_HANDLE g_status_handle{};
 SERVICE_STATUS g_service_status{};
-HANDLE g_svc_stop_event{};
-HANDLE g_svc_session_event{};
+std::atomic<HANDLE> g_svc_stop_event{};
 
 void ReportServiceState(DWORD state, DWORD win32_exit = NO_ERROR, DWORD wait_hint = 0) {
+    static std::mutex mutex;
     static DWORD checkpoint = 1;
+    const std::lock_guard lock(mutex);
     g_service_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_service_status.dwCurrentState = state;
     g_service_status.dwWin32ExitCode = win32_exit;
@@ -626,18 +854,18 @@ void ReportServiceState(DWORD state, DWORD win32_exit = NO_ERROR, DWORD wait_hin
     SetServiceStatus(g_status_handle, &g_service_status);
 }
 
-DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD event_type, LPVOID, LPVOID) {
+DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD event_type, LPVOID event_data, LPVOID) {
     switch (control) {
     case SERVICE_CONTROL_STOP:
     case SERVICE_CONTROL_SHUTDOWN:
         ReportServiceState(SERVICE_STOP_PENDING, NO_ERROR, 5000);
-        if (g_svc_stop_event) SetEvent(g_svc_stop_event);
+        if (const auto stop = g_svc_stop_event.load()) SetEvent(stop);
         return NO_ERROR;
     case SERVICE_CONTROL_SESSIONCHANGE:
         if (event_type == WTS_CONSOLE_CONNECT || event_type == WTS_CONSOLE_DISCONNECT ||
-            event_type == WTS_SESSION_LOGON || event_type == WTS_SESSION_LOGOFF ||
-            event_type == WTS_SESSION_LOCK || event_type == WTS_SESSION_UNLOCK) {
-            if (g_svc_session_event) SetEvent(g_svc_session_event);
+            (event_type == WTS_SESSION_LOGOFF && event_data &&
+             static_cast<WTSSESSION_NOTIFICATION*>(event_data)->dwSessionId == WTSGetActiveConsoleSessionId())) {
+            ++console_revision;
         }
         return NO_ERROR;
     default:
@@ -645,161 +873,27 @@ DWORD WINAPI ServiceCtrlHandler(DWORD control, DWORD event_type, LPVOID, LPVOID)
     }
 }
 
-bool SpawnWorkerInSession(DWORD session_id, HANDLE& out_process, HANDLE& out_job, winrt::handle& out_stop) {
-    out_process = nullptr;
-    out_job = nullptr;
-    const auto suffix = UniqueSuffix();
-    if (suffix.empty()) return false;
-    const auto stop_name = L"Global\\P2PRemoteHostStop-" + suffix;
-    PSECURITY_DESCRIPTOR descriptor{};
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;BA)",
-            SDDL_REVISION_1, &descriptor, nullptr)) return false;
-    const LocalAllocation free_descriptor(descriptor, LocalFree);
-    SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-    winrt::handle stop{CreateEventW(&attributes, TRUE, FALSE, stop_name.c_str())};
-    if (!stop || GetLastError() == ERROR_ALREADY_EXISTS) return false;
-
-    HANDLE own_token{};
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &own_token)) return false;
-
-    HANDLE dup_token{};
-    const BOOL dup_ok = DuplicateTokenEx(own_token, MAXIMUM_ALLOWED, nullptr,
-        SecurityIdentification, TokenPrimary, &dup_token);
-    CloseHandle(own_token);
-    if (!dup_ok) return false;
-
-    if (!SetTokenInformation(dup_token, TokenSessionId, &session_id, sizeof(session_id))) {
-        CloseHandle(dup_token);
-        return false;
-    }
-
-    // Best-effort UIAccess flag so the worker has full UI privilege even across restricted apps.
-    DWORD ui_access = 1;
-    SetTokenInformation(dup_token, TokenUIAccess, &ui_access, sizeof(ui_access));
-
-    LPVOID env{};
-    CreateEnvironmentBlock(&env, dup_token, FALSE);
-
-    const std::wstring exe = ExecutablePath();
-    std::wstring cmdline = L"\"" + exe + L"\" --host-worker --stop-event " + stop_name;
-    const std::wstring workdir = std::filesystem::path(exe).parent_path().wstring();
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
-
-    PROCESS_INFORMATION pi{};
-    const BOOL created = CreateProcessAsUserW(
-        dup_token,
-        exe.c_str(),
-        cmdline.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-        env,
-        workdir.c_str(),
-        &si,
-        &pi);
-
-    if (env) DestroyEnvironmentBlock(env);
-    CloseHandle(dup_token);
-    if (!created) return false;
-
-    winrt::handle job{CreateJobObjectW(nullptr, nullptr)};
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jinfo{};
-    jinfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    const winrt::handle thread{pi.hThread};
-    winrt::handle process{pi.hProcess};
-    if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &jinfo, sizeof(jinfo))
-            || !AssignProcessToJobObject(job.get(), process.get()) || ResumeThread(thread.get()) == DWORD(-1)) {
-        TerminateProcess(process.get(), ERROR_PROCESS_ABORTED);
-        return false;
-    }
-
-    out_process = process.detach();
-    out_job = job.detach();
-    out_stop = std::move(stop);
-    return true;
-}
-
-void StopWorkerProcess(HANDLE& process, HANDLE& job, winrt::handle& stop) {
-    if (stop) SetEvent(stop.get());
-    if (process) {
-        if (WaitForSingleObject(process, 3000) == WAIT_TIMEOUT) {
-            if (TerminateProcess(process, 0)) WaitForSingleObject(process, 1000);
-        }
-        CloseHandle(process);
-        process = nullptr;
-    }
-    if (job) {
-        CloseHandle(job);
-        job = nullptr;
-    }
-    stop.close();
-}
-
 void WINAPI ServiceMain(DWORD, LPWSTR*) {
     g_status_handle = RegisterServiceCtrlHandlerExW(kServiceName, ServiceCtrlHandler, nullptr);
     if (!g_status_handle) return;
-
     ReportServiceState(SERVICE_START_PENDING, NO_ERROR, 3000);
-    g_svc_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    g_svc_session_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_svc_stop_event || !g_svc_session_event) {
-        if (g_svc_stop_event) CloseHandle(g_svc_stop_event);
-        if (g_svc_session_event) CloseHandle(g_svc_session_event);
-        ReportServiceState(SERVICE_STOPPED, ERROR_NOT_ENOUGH_MEMORY);
+    const winrt::handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!stop) {
+        ReportServiceState(SERVICE_STOPPED, GetLastError());
         return;
     }
+
+    g_svc_stop_event = stop.get();
     ReportServiceState(SERVICE_RUNNING);
-
-    HANDLE worker_proc{};
-    HANDLE worker_job{};
-    winrt::handle worker_stop;
-    DWORD worker_session = 0xFFFFFFFF;
-
-    while (WaitForSingleObject(g_svc_stop_event, 0) != WAIT_OBJECT_0) {
-        const DWORD active_session = WTSGetActiveConsoleSessionId();
-        if (active_session == 0xFFFFFFFF) {
-            if (worker_proc) {
-                StopWorkerProcess(worker_proc, worker_job, worker_stop);
-                worker_session = 0xFFFFFFFF;
-            }
-            HANDLE waits[2] = {g_svc_stop_event, g_svc_session_event};
-            WaitForMultipleObjects(2, waits, FALSE, 1000);
-            continue;
-        }
-
-        if (worker_proc && worker_session != active_session) {
-            StopWorkerProcess(worker_proc, worker_job, worker_stop);
-            worker_session = 0xFFFFFFFF;
-        }
-
-        if (!worker_proc) {
-            if (SpawnWorkerInSession(active_session, worker_proc, worker_job, worker_stop)) {
-                worker_session = active_session;
-            } else {
-                HANDLE waits[2] = {g_svc_stop_event, g_svc_session_event};
-                WaitForMultipleObjects(2, waits, FALSE, 2000);
-                continue;
-            }
-        }
-
-        HANDLE waits[3] = {g_svc_stop_event, g_svc_session_event, worker_proc};
-        const DWORD w = WaitForMultipleObjects(3, waits, FALSE, 2000);
-        if (w == WAIT_OBJECT_0) break;
-        if (w == WAIT_OBJECT_0 + 2) {
-            StopWorkerProcess(worker_proc, worker_job, worker_stop);
-            worker_session = 0xFFFFFFFF;
-            WaitForSingleObject(g_svc_stop_event, 2000);
-        }
+    auto result = ERROR_SERVICE_NOT_ACTIVE;
+    try {
+        const auto directory = std::filesystem::path(ExecutablePath()).parent_path();
+        if (RunHostService(directory, stop.get()) == 0) result = NO_ERROR;
+    } catch (...) {
+        result = ERROR_EXCEPTION_IN_SERVICE;
     }
-
-    StopWorkerProcess(worker_proc, worker_job, worker_stop);
-    CloseHandle(g_svc_session_event);
-    CloseHandle(g_svc_stop_event);
-    ReportServiceState(SERVICE_STOPPED);
+    ReportServiceState(SERVICE_STOPPED, result);
+    g_svc_stop_event = nullptr;
 }
 
 // ============================================================================
@@ -807,7 +901,8 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 // ============================================================================
 
 constexpr const wchar_t* runtime_files[]{L"p2premote_service.exe", L"p2premote_core.dll", L"p2premote_minirtc.dll"};
-constexpr const wchar_t* service_plugins[]{L"clipboard-sync", L"shortcut-macros", L"keyboard-sync", L"adaptive-quality"};
+constexpr const wchar_t* service_plugins[]{L"clipboard-sync", L"shortcut-macros", L"keyboard-sync", L"adaptive-quality",
+    L"port-forward", L"file-transfer", L"file-clipboard"};
 
 bool RemoveRuntime(const std::filesystem::path& directory) {
     if (!IsManagedRuntime(directory)) return false;
@@ -848,7 +943,7 @@ bool CopyPackageFile(const std::filesystem::path& source, const std::filesystem:
 
 bool DeployRuntime(const std::filesystem::path& directory, const std::string& config) {
     const auto source = std::filesystem::path(ExecutablePath()).parent_path();
-    if (source.empty() || !EnsureProtectedDirectory(directory)) return false;
+    if (source.empty() || !EnsureProtectedDirectory(directory, true)) return false;
     for (const auto* name : runtime_files) {
         if (!CopyPackageFile(source / name, directory / name)) return false;
     }
@@ -913,6 +1008,17 @@ winrt::handle LockServiceDirectory(const std::filesystem::path& root) {
     return lock == INVALID_HANDLE_VALUE ? winrt::handle{} : winrt::handle{lock};
 }
 
+bool SetServicePortForward(bool enabled) {
+    HKEY key{};
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\P2PRemote", 0, nullptr, 0, KEY_SET_VALUE,
+            nullptr, &key, nullptr) != ERROR_SUCCESS) return false;
+    const DWORD disabled = enabled ? 0 : 1;
+    const auto rc = RegSetValueExW(key, L"DisablePortForward", 0, REG_DWORD,
+        reinterpret_cast<const BYTE*>(&disabled), sizeof(disabled));
+    RegCloseKey(key);
+    return rc == ERROR_SUCCESS;
+}
+
 int InstallAndStartService(const std::wstring& staging_path, std::wstring_view mode) {
     const auto root = ServiceDirectory();
     if (root.empty() || !EnsureProtectedDirectory(root)) return 3;
@@ -955,6 +1061,8 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
                 L"device_id", L"relay_only"});
             else return 2;
             obj = std::move(stored);
+        } else if (mode == L"--install") {
+            if (!SetServicePortForward(obj.GetNamedBoolean(L"port_forward_enabled", true))) return 3;
         } else if (mode == L"--disable-cloud") {
             for (auto key : {L"server", L"user", L"password", L"installation_id", L"device_id"}) {
                 if (obj.HasKey(key)) obj.Remove(key);
@@ -1051,24 +1159,58 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     std::wstring mode;
     std::wstring config_file;
     std::wstring stop_name;
+    std::wstring pipe_name;
+    std::wstring desktop_frames;
+    int monitor_index{};
     for (int i = 1; i < argc; ++i) {
         const std::wstring arg(argv[i]);
-        if (arg == L"--service" || arg == L"--host-worker" || arg == L"--install" || arg == L"--uninstall" ||
+        if (arg == L"--enable-port-forward" || arg == L"--disable-port-forward") {
+            if (argc != 2) { LocalFree(argv); return 2; }
+            const bool ok = SetServicePortForward(arg == L"--enable-port-forward");
+            LocalFree(argv);
+            return ok ? 0 : 3;
+        }
+        if (arg == L"--service" || arg == L"--desktop-worker" || arg == L"--console-client-watch" || arg == L"--user-agent" ||
+            arg == L"--install" || arg == L"--uninstall" ||
             arg == L"--upgrade" || arg == L"--enable-unattended" || arg == L"--disable-unattended" || arg == L"--disable-cloud") {
             mode = arg;
         } else if (arg == L"--config-file" && i + 1 < argc) {
             config_file = argv[++i];
         } else if (arg == L"--stop-event" && i + 1 < argc) {
             stop_name = argv[++i];
+        } else if (arg == L"--pipe" && i + 1 < argc) {
+            pipe_name = argv[++i];
+        } else if (arg == L"--desktop-frames" && i + 1 < argc) {
+            desktop_frames = argv[++i];
+        } else if (arg == L"--monitor-index" && i + 1 < argc) {
+            const auto* value = argv[++i];
+            wchar_t* end{};
+            monitor_index = static_cast<int>(std::wcstol(value, &end, 10));
+            if (end == value || *end || monitor_index < 0) { LocalFree(argv); return 2; }
         }
     }
     if (argv) LocalFree(argv);
 
-    if (mode == L"--service" || mode == L"--host-worker") {
+    if (mode == L"--user-agent") {
+        try {
+            const auto directory = std::filesystem::path(ExecutablePath()).parent_path();
+            if (!IsManagedRuntime(directory, true) ||
+                !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return 1;
+            return RunUserPluginAgent(directory, pipe_name);
+        } catch (...) { return 1; }
+    }
+    if (mode == L"--service" || mode == L"--console-client-watch" || mode == L"--desktop-worker") {
         const auto directory = std::filesystem::path(ExecutablePath()).parent_path();
         if (!IsManagedRuntime(directory)
                 || !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return 1;
-        if (mode == L"--host-worker") return RunHostWorker(directory, stop_name);
+        if (mode == L"--console-client-watch") {
+            try { return WatchConsoleClient(directory, stop_name); }
+            catch (...) { return 1; }
+        }
+        if (mode == L"--desktop-worker") {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            return p2p_service_capture_console(desktop_frames.c_str(), monitor_index) == P2P_OK ? 0 : 1;
+        }
     }
     if (mode == L"--service") {
         SERVICE_TABLE_ENTRYW table[] = {

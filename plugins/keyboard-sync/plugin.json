@@ -7,14 +7,19 @@
   "roles": ["viewer", "host"],
   "enabled": true,
   "permissions": ["ui", "input", "channel", "config"],
-  "settings_ui": { "mode": "page", "page": "input", "page_title": "输入与控制", "nav_group": "软件设置", "order": 30 },
-  "settings": [
+  "settings_entries": [
     {
-      "key": "enabled",
-      "type": "bool",
-      "label": "默认启用键盘锁定键状态同步",
-      "description": "保持本机与被控端 CapsLock / NumLock 指示灯与输入状态一致",
-      "default": false
+      "path": ["远控与媒体", "输入与控制"],
+      "order": 30,
+      "fields": [
+        {
+          "key": "enabled",
+          "type": "bool",
+          "label": "默认启用键盘锁定键状态同步",
+          "description": "保持本机与被控端 CapsLock / NumLock 指示灯与输入状态一致",
+          "default": false
+        }
+      ]
     }
   ]
 }

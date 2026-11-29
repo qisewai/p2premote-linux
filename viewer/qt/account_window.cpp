@@ -8,21 +8,14 @@
 
 #include <QAbstractButton>
 #include <QApplication>
-#include <QBuffer>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
-#include <QDateTime>
-#include <QDir>
 #include <QEvent>
-#include <QFile>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
-#include <QHeaderView>
-#include <QImage>
-#include <QJsonDocument>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLinearGradient>
@@ -43,14 +36,11 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QSystemTrayIcon>
-#include <QTableWidget>
 #include <QVBoxLayout>
 
 #if defined(Q_OS_WIN)
 #include <windows.h>
-#include <dwmapi.h>
 #include "../../host/service_protocol.h"
-#include <aclapi.h>
 #else
 #include <QSysInfo>
 #include <QLocalSocket>
@@ -63,12 +53,8 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <functional>
-#include <future>
-#include <mutex>
 #include <thread>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -190,149 +176,9 @@ BOOL CALLBACK enumMonitors(HMONITOR monitor, HDC, LPRECT, LPARAM context) {
         return FALSE;
     }
 }
-bool interactiveDesktop() {
-    const auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
-    if (!desktop) return false;
-    wchar_t name[32]{};
-    DWORD size{};
-    const bool valid = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &size) &&
-        _wcsicmp(name, L"Default") == 0;
-    CloseDesktop(desktop);
-    return valid;
-}
-
-QByteArray captureAgentScreen(void* monitor) {
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(static_cast<HMONITOR>(monitor), &info) || !interactiveDesktop()) return {};
-    DwmFlush();
-    if (!interactiveDesktop()) return {};
-    const auto& area = info.rcMonitor;
-    const QSize source(area.right - area.left, area.bottom - area.top);
-    const auto output = source.width() > 1280 || source.height() > 720
-        ? source.scaled(QSize(1280, 720), Qt::KeepAspectRatio) : source;
-    if (output.isEmpty()) return {};
-
-    struct DesktopDc {
-        HDC dc{GetDC(nullptr)};
-        ~DesktopDc() { if (dc) ReleaseDC(nullptr, dc); }
-    } desktop;
-    if (!desktop.dc) return {};
-    const std::unique_ptr<std::remove_pointer_t<HDC>, decltype(&DeleteDC)> memory(CreateCompatibleDC(desktop.dc), DeleteDC);
-    if (!memory) return {};
-    BITMAPINFO bitmap{};
-    bitmap.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bitmap.bmiHeader.biWidth = output.width();
-    bitmap.bmiHeader.biHeight = -output.height();
-    bitmap.bmiHeader.biPlanes = 1;
-    bitmap.bmiHeader.biBitCount = 32;
-    bitmap.bmiHeader.biCompression = BI_RGB;
-    void* pixels{};
-    const std::unique_ptr<std::remove_pointer_t<HBITMAP>, decltype(&DeleteObject)> dib(
-        CreateDIBSection(desktop.dc, &bitmap, DIB_RGB_COLORS, &pixels, nullptr, 0), DeleteObject);
-    if (!dib || !pixels) return {};
-    const auto previous = SelectObject(memory.get(), dib.get());
-    if (!previous || previous == HGDI_ERROR) return {};
-    SetStretchBltMode(memory.get(), HALFTONE);
-    SetBrushOrgEx(memory.get(), 0, 0, nullptr);
-    const auto copied = StretchBlt(memory.get(), 0, 0, output.width(), output.height(), desktop.dc,
-        area.left, area.top, source.width(), source.height(), SRCCOPY | CAPTUREBLT);
-    GdiFlush();
-    SelectObject(memory.get(), previous);
-    if (!copied || !interactiveDesktop()) return {};
-    auto image = QImage(static_cast<const uchar*>(pixels), output.width(), output.height(), QImage::Format_RGB32).copy();
-    if (image.isNull() || !interactiveDesktop()) return {};
-    for (const auto& size : {QSize(1280, 720), QSize(960, 540), QSize(640, 360), QSize(480, 270)}) {
-        if (image.width() > size.width() || image.height() > size.height()) {
-            image = image.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-        QByteArray png;
-        QBuffer buffer(&png);
-        if (buffer.open(QIODevice::WriteOnly) && image.save(&buffer, "PNG") && png.size() <= P2P_AGENT_IMAGE_LIMIT) {
-            return png;
-        }
-    }
-    return {};
-}
 #endif
 
 } // namespace
-
-class ToggleSwitch final : public QAbstractButton {
-public:
-    explicit ToggleSwitch(const QString& label = {}, QWidget* parent = nullptr)
-        : QAbstractButton(parent), label_(label) {
-        setCheckable(true);
-        setAttribute(Qt::WA_Hover, true);
-        setFocusPolicy(Qt::NoFocus);
-        setCursor(Qt::PointingHandCursor);
-        setFixedHeight(label_.isEmpty() ? 26 : 26);
-        updateWidth();
-    }
-
-protected:
-    bool event(QEvent* event) override {
-        if (event->type() == QEvent::Enter || event->type() == QEvent::HoverEnter) {
-            hovered_ = true;
-            update();
-        } else if (event->type() == QEvent::Leave || event->type() == QEvent::HoverLeave) {
-            hovered_ = false;
-            update();
-        } else if (event->type() == QEvent::FontChange) {
-            updateWidth();
-        }
-        return QAbstractButton::event(event);
-    }
-
-    void paintEvent(QPaintEvent*) override {
-        const auto& theme = AppTheme::current();
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-
-        const bool standalone = label_.isEmpty();
-        const qreal track_w = standalone ? 46.0 : 36.0;
-        const qreal track_h = standalone ? 24.0 : 20.0;
-        const qreal track_y = (height() - track_h) / 2.0;
-        const QRectF track(width() - track_w - 1.0, track_y, track_w, track_h);
-
-        if (!standalone) {
-            QFont f = font();
-            f.setPixelSize(std::max(12, theme.font_size - 1));
-            f.setWeight(isChecked() ? QFont::DemiBold : QFont::Normal);
-            p.setFont(f);
-            p.setPen(QColor(isChecked() || hovered_ ? theme.text : theme.text_secondary));
-            p.drawText(QRectF(4.0, 0.0, track.left() - 10.0, height()),
-                Qt::AlignVCenter | Qt::AlignRight, label_);
-        }
-
-        QColor track_color = isChecked()
-            ? QColor(hovered_ ? theme.accent_hover : theme.accent)
-            : (theme.is_dark ? QColor(255, 255, 255, hovered_ ? 64 : 42) : QColor(0, 0, 0, hovered_ ? 64 : 44));
-        p.setPen(Qt::NoPen);
-        p.setBrush(track_color);
-        p.drawRoundedRect(track, track_h / 2.0, track_h / 2.0);
-
-        const qreal pad = standalone ? 3.0 : 2.5;
-        const qreal knob = track_h - pad * 2.0;
-        const qreal kx = isChecked() ? (track.right() - knob - pad) : (track.left() + pad);
-        const qreal ky = track.top() + pad;
-        p.setBrush(QColor(Qt::white));
-        p.drawEllipse(QRectF(kx, ky, knob, knob));
-    }
-
-private:
-    void updateWidth() {
-        if (label_.isEmpty()) {
-            setFixedWidth(48);
-        } else {
-            const int text_w = fontMetrics().horizontalAdvance(label_);
-            setFixedWidth(text_w + 52);
-        }
-    }
-
-    QString label_;
-    bool hovered_{};
-};
 
 class DeviceHeroWidget final : public QWidget {
 public:
@@ -350,7 +196,7 @@ public:
         subtitle_->setStyleSheet(QStringLiteral("color: rgba(255,255,255,0.86); font-size: 13px; background: transparent;"));
         layout->addWidget(subtitle_);
 
-        action_ = new QPushButton(QStringLiteral("开始远程控制"), this);
+        action_ = new QPushButton(QStringLiteral("连接设备"), this);
         action_->setObjectName(QStringLiteral("primary"));
         action_->setCursor(Qt::PointingHandCursor);
         action_->setMinimumWidth(148);
@@ -430,279 +276,8 @@ private:
     bool online_style_{true};
 };
 
-#if defined(Q_OS_WIN)
-class HostSession final {
-public:
-    using Callback = std::function<void(int state, const QString& status, bool desktop_control)>;
-    using AgentCallback = std::function<void(std::uint32_t id, int tool)>;
-
-    HostSession(p2p_account* account, void* monitor, LaunchOptions options, winrt::handle lease, Callback on_update,
-        AgentCallback on_agent, QString* error)
-        : lease_(std::move(lease)), wake_(CreateEventW(nullptr, FALSE, FALSE, nullptr)), on_update_(std::move(on_update)), on_agent_(std::move(on_agent)) {
-        init(account, monitor, std::move(options), error);
-    }
-
-    ~HostSession() {
-        stop();
-        if (wake_) CloseHandle(wake_);
-    }
-
-    bool valid() const { return started_; }
-
-    void displayChanged() {
-        display_changed_.store(true, std::memory_order_release);
-        if (wake_) SetEvent(wake_);
-    }
-
-    void answerAgent(std::uint32_t id, bool approved, QByteArray png = {}) {
-        {
-            const std::lock_guard lock(agent_mutex_);
-            agent_answer_ = AgentAnswer{id, approved, std::move(png)};
-        }
-        if (wake_) SetEvent(wake_);
-    }
-
-    void revokeAgent(bool temporary_block) {
-        agent_revoke_.store(temporary_block ? 2 : 1, std::memory_order_release);
-        if (wake_) SetEvent(wake_);
-    }
-
-private:
-    struct AgentAnswer {
-        std::uint32_t id;
-        bool approved;
-        QByteArray png;
-    };
-
-    void init(p2p_account* account, void* monitor, LaunchOptions options,
-        QString* error) {
-        if (!wake_) {
-            if (error) *error = QStringLiteral("无法创建接收线程唤醒事件。");
-            return;
-        }
-        std::promise<QString> started;
-        auto ready = started.get_future();
-        thread_ = std::jthread([this, account, monitor, options = std::move(options),
-            started = std::move(started)](std::stop_token stop) mutable {
-            run(stop, account, monitor, options, std::move(started));
-        });
-        const auto startup_error = ready.get();
-        if (!startup_error.isEmpty()) {
-            if (error) *error = startup_error;
-            stop();
-            return;
-        }
-        started_ = true;
-    }
-
-    void stop() {
-        if (thread_.joinable()) {
-            thread_.request_stop();
-            if (wake_) SetEvent(wake_);
-            thread_.join();
-        }
-    }
-
-    void run(std::stop_token stop, p2p_account* account, void* monitor, const LaunchOptions& options, std::promise<QString> started) {
-        std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(nullptr, p2p_stream_destroy);
-        if (!lease_ || WaitForSingleObject(lease_.get(), 0) != WAIT_TIMEOUT) {
-            started.set_value(QStringLiteral("服务已撤销前台接收权限。"));
-            return;
-        }
-        const auto ice = QString::fromStdWString(options.ice_trace).toUtf8();
-        const auto latency = QString::fromStdWString(options.latency_trace).toUtf8();
-        const p2p_connection_options_v2 settings{
-            ice.constData(), latency.constData(), options.stun.c_str(), options.stun_only, 1, 1};
-        stream.reset(p2p_stream_create_v2(account, 1, nullptr, nullptr, &settings));
-        if (!stream) {
-            started.set_value(QString::fromUtf8(p2p_last_error_utf8()));
-            return;
-        }
-        if (p2p_stream_start(stream.get(), monitor, 60) != P2P_OK) {
-            started.set_value(QString::fromUtf8(p2p_last_error_utf8()));
-            return;
-        }
-        started.set_value(QString{});
-
-        int last_state = -1;
-        bool last_desktop = false;
-        bool input_ready = false;
-        std::uint32_t agent_approval{};
-        std::uint32_t input_blocked_for{};
-        QString last_status;
-        auto publish = [&](bool force) {
-            p2p_stream_snapshot_v2 snapshot{};
-            if (p2p_stream_snapshot_v2_read(stream.get(), &snapshot) != P2P_OK) {
-                const auto error = QString::fromUtf8(p2p_last_error_utf8());
-                const auto reason = error.toUtf8();
-                p2p_stream_stop_v2(stream.get(), reason.constData());
-                if (on_update_) on_update_(P2P_STOPPED, error, false);
-                return false;
-            }
-            input_ready = snapshot.input_ready != 0;
-            const auto status = QString::fromUtf8(snapshot.status);
-            const bool desktop = snapshot.desktop_control != 0;
-            if (force || snapshot.state != last_state || desktop != last_desktop || status != last_status) {
-                last_state = snapshot.state;
-                last_desktop = desktop;
-                last_status = status;
-                if (on_update_) on_update_(snapshot.state, status, desktop);
-            }
-            return snapshot.state != P2P_STOPPED;
-        };
-
-        auto fail = [&]() {
-            const auto error = QString::fromUtf8(p2p_last_error_utf8());
-            const auto reason = error.toUtf8();
-            p2p_stream_stop_v2(stream.get(), reason.constData());
-            publish(true);
-        };
-
-        if (!publish(true)) return;
-
-        constexpr ULONGLONG tick_interval_ms = 1000;
-        constexpr ULONGLONG cursor_interval_ms = 33;
-        auto now = GetTickCount64();
-        auto next_tick = now + tick_interval_ms;
-        auto next_cursor = now + cursor_interval_ms;
-
-        while (!stop.stop_requested()) {
-            HANDLE handles[4]{lease_.get(), wake_};
-            uint32_t kinds[4]{};
-            DWORD count = 2;
-            if (const auto event = p2p_stream_wait_handle(stream.get(), P2P_WAIT_SESSION)) {
-                handles[count] = event;
-                kinds[count++] = P2P_WAIT_SESSION;
-            }
-            if (const auto capture = p2p_stream_wait_handle(stream.get(), P2P_WAIT_CAPTURE)) {
-                handles[count] = capture;
-                kinds[count++] = P2P_WAIT_CAPTURE;
-            }
-
-            now = GetTickCount64();
-            ULONGLONG wait_ms = next_tick > now ? (next_tick - now) : 0;
-            if (input_ready) {
-                const ULONGLONG cursor_wait = next_cursor > now ? (next_cursor - now) : 0;
-                wait_ms = std::min(wait_ms, cursor_wait);
-            }
-
-            const DWORD waited = MsgWaitForMultipleObjectsEx(count, handles, static_cast<DWORD>(wait_ms),
-                QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED_0 || waited == WAIT_FAILED) {
-                on_update_(P2P_STOPPED, QStringLiteral("前台接收授权已结束"), false);
-                break;
-            }
-            if (stop.stop_requested()) break;
-
-            bool check_snapshot = false;
-            if (display_changed_.exchange(false, std::memory_order_acq_rel)) {
-                if (p2p_stream_display_changed(stream.get()) != P2P_OK) {
-                    fail();
-                    break;
-                }
-                check_snapshot = true;
-            }
-
-            if (const auto revoke = agent_revoke_.exchange(0, std::memory_order_acq_rel)) {
-                p2p_stream_revoke_agent_approval(stream.get(), revoke == 2);
-                check_snapshot = true;
-            }
-            std::optional<AgentAnswer> answer;
-            {
-                const std::lock_guard lock(agent_mutex_);
-                answer = std::exchange(agent_answer_, {});
-            }
-            if (answer) {
-                const auto id = answer->id;
-                p2p_stream_decide_agent_approval(stream.get(), id, answer->approved, answer->png.constData(),
-                    static_cast<std::size_t>(answer->png.size()));
-                if (input_blocked_for == id) {
-                    if (p2p_stream_block_agent_prompt_input(stream.get(), 0) != P2P_OK) {
-                        fail();
-                        break;
-                    }
-                    input_blocked_for = 0;
-                }
-                check_snapshot = true;
-            }
-
-            if (waited >= WAIT_OBJECT_0 + 2 && waited < WAIT_OBJECT_0 + count) {
-                const auto kind = kinds[waited - WAIT_OBJECT_0];
-                if (p2p_stream_dispatch(stream.get(), kind) != P2P_OK) {
-                    fail();
-                    break;
-                }
-                if (kind == P2P_WAIT_SESSION) check_snapshot = true;
-            }
-
-            MSG msg{};
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if (stop.stop_requested()) break;
-
-            now = GetTickCount64();
-            if (now >= next_tick) {
-                next_tick = now + tick_interval_ms;
-                if (p2p_stream_tick(stream.get()) != P2P_OK) {
-                    fail();
-                    break;
-                }
-                check_snapshot = true;
-            }
-            if (input_ready && now >= next_cursor) {
-                next_cursor = now + cursor_interval_ms;
-                if (p2p_stream_poll_cursor(stream.get()) != P2P_OK) {
-                    fail();
-                    break;
-                }
-            }
-
-            if (check_snapshot || p2p_stream_state(stream.get()) != last_state
-                || (p2p_stream_input_ready(stream.get()) != 0) != input_ready) {
-                if (!publish(false)) break;
-            }
-            if (check_snapshot) {
-                int tool{};
-                const auto next = p2p_stream_pending_agent_approval(stream.get(), &tool);
-                if (next != agent_approval) {
-                    if (next) {
-                        if (p2p_stream_block_agent_prompt_input(stream.get(), 1) != P2P_OK) {
-                            fail();
-                            break;
-                        }
-                        input_blocked_for = next;
-                    }
-                    if (!next && input_blocked_for) {
-                        if (p2p_stream_block_agent_prompt_input(stream.get(), 0) != P2P_OK) {
-                            fail();
-                            break;
-                        }
-                        input_blocked_for = 0;
-                    }
-                    agent_approval = next;
-                    if (on_agent_) on_agent_(next, tool);
-                }
-            }
-        }
-    }
-
-    winrt::handle lease_;
-    HANDLE wake_{};
-    Callback on_update_;
-    AgentCallback on_agent_;
-    std::mutex agent_mutex_;
-    std::optional<AgentAnswer> agent_answer_;
-    std::atomic<int> agent_revoke_{};
-    std::atomic<bool> display_changed_{false};
-    bool started_{false};
-    std::jthread thread_;
-};
-#endif
-
 AccountWindow::AccountWindow(LaunchOptions options)
-    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), options_(std::move(options)) {
+    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint), options_(std::move(options)), device_sessions_(this) {
     account_.reset(p2p_account_create());
     startClientAliveBeacon();
     setWindowTitle(QStringLiteral("P2P Remote"));
@@ -806,6 +381,19 @@ AccountWindow::AccountWindow(LaunchOptions options)
         if (hero_widget_) hero_widget_->update();
     });
 
+    for (const auto& plugin : AppSettings::discoverPlugins()) {
+        if (plugin.id == QStringLiteral("file-transfer")) file_transfer_enabled_ = plugin.enabled;
+        if (plugin.id == QStringLiteral("port-forward")) port_forward_enabled_ = plugin.enabled;
+    }
+    connect(&AppSettings::instance(), &AppSettings::pluginRegistrationChanged, this,
+        [this](const QString& id, bool enabled) {
+            if (id == QStringLiteral("file-transfer")) file_transfer_enabled_ = enabled;
+            else if (id == QStringLiteral("port-forward")) port_forward_enabled_ = enabled;
+            else return;
+            updateDetailView();
+        });
+
+    connect(&device_sessions_, &DeviceSessions::toolError, this, [this](const QString& text) { setStatus(text, true); });
     makeTray();
     refreshServiceStatus();
     connect(&service_refresh_, &QTimer::timeout, this, &AccountWindow::refreshServiceStatus);
@@ -904,13 +492,6 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     connect(direct_btn, &QPushButton::clicked, this, &AccountWindow::openLanConnectDialog);
     nav->addWidget(direct_btn);
 
-#if defined(Q_OS_WIN)
-    auto* audit_btn = new QPushButton(QStringLiteral("AI Agent 诊断记录"), nav_body);
-    audit_btn->setObjectName(QStringLiteral("sidebarActionBtn"));
-    audit_btn->setFocusPolicy(Qt::NoFocus);
-    connect(audit_btn, &QPushButton::clicked, this, &AccountWindow::openAgentAudit);
-    nav->addWidget(audit_btn);
-#endif
 
     root->addWidget(nav_body, 1);
 
@@ -946,7 +527,7 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     });
     connect(cloud_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
         if (!item || !(item->flags() & Qt::ItemIsSelectable)) return;
-        connectSelectedDevice(false);
+        connectSelectedDevice();
     });
 
     return sidebar;
@@ -1027,7 +608,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
         refreshServiceStatus();
     });
 #endif
-    host_enable_switch_ = new ToggleSwitch(QString{}, local_host_card_);
+    host_enable_switch_ = new ToggleSwitch(local_host_card_);
     host_enable_switch_->setToolTip(QStringLiteral("开启后安装并启动被控服务，关闭后停止并移除服务"));
     connect(host_enable_switch_, &QAbstractButton::toggled, this, &AccountWindow::setHostServiceEnabled);
     host_hdr->addWidget(host_enable_switch_, 0, Qt::AlignVCenter);
@@ -1058,7 +639,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     lan_title_col->addWidget(local_lan_desc_);
     lan_hdr->addLayout(lan_title_col, 1);
 
-    lan_allow_switch_ = new ToggleSwitch(QString{}, host_active_area_);
+    lan_allow_switch_ = new ToggleSwitch(host_active_area_);
     lan_allow_switch_->setToolTip(QStringLiteral("允许同网段设备通过 IP 与连接验证码直连本机"));
     connect(lan_allow_switch_, &QAbstractButton::toggled, this, &AccountWindow::setLanAllowEnabled);
     lan_hdr->addWidget(lan_allow_switch_, 0, Qt::AlignVCenter);
@@ -1208,13 +789,6 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     auto* info_title = new QLabel(QStringLiteral("本机信息与云端状态"), info_card);
     info_title->setObjectName(QStringLiteral("cardTitle"));
     info_hdr->addWidget(info_title, 1);
-#if defined(Q_OS_WIN)
-    auto* audit_link = new QPushButton(QStringLiteral("AI Agent 诊断记录"), info_card);
-    audit_link->setObjectName(QStringLiteral("miniGhostBtn"));
-    audit_link->setFocusPolicy(Qt::NoFocus);
-    connect(audit_link, &QPushButton::clicked, this, &AccountWindow::openAgentAudit);
-    info_hdr->addWidget(audit_link);
-#endif
     info_card_vbox->addLayout(info_hdr);
 
     auto makeSummaryCol = [&](const QString& label_text, QLabel*& value_out) {
@@ -1284,7 +858,6 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(16);
 
-    // Header row: status pill + large bold device name + overflow menu (UU Remote style)
     auto* hdr = new QHBoxLayout;
     hdr->setSpacing(10);
     detail_status_pill_ = new QLabel(QStringLiteral("● 在线"), page);
@@ -1296,11 +869,6 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
     detail_name_->setTextFormat(Qt::PlainText);
     hdr->addWidget(detail_name_);
 
-    detail_more_btn_ = new QPushButton(QStringLiteral("⋮"), page);
-    detail_more_btn_->setObjectName(QStringLiteral("sidebarIconBtn"));
-    detail_more_btn_->setFocusPolicy(Qt::NoFocus);
-    detail_more_btn_->setToolTip(QStringLiteral("更多操作"));
-    hdr->addWidget(detail_more_btn_);
     hdr->addStretch(1);
     layout->addLayout(hdr);
 
@@ -1313,7 +881,7 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
 
     hero_widget_ = new DeviceHeroWidget(hero_container);
     connect(hero_widget_->actionButton(), &QPushButton::clicked, this, [this] {
-        connectSelectedDevice(false);
+        connectSelectedDevice();
     });
     hero_vbox->addWidget(hero_widget_);
 
@@ -1329,40 +897,32 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
         btn->setFocusPolicy(Qt::NoFocus);
         return btn;
     };
-    strip_btn_1_ = makeStripBtn(QStringLiteral("远程控制"));
-    strip_btn_2_ = makeStripBtn(QStringLiteral("只读诊断"));
-    strip_btn_3_ = makeStripBtn(QStringLiteral("移除设备"));
+    file_transfer_btn_ = makeStripBtn(QStringLiteral("文件传输"));
+    port_forward_btn_ = makeStripBtn(QStringLiteral("端口转发"));
+    remove_device_btn_ = makeStripBtn(QStringLiteral("移除设备"));
 
     auto addSep = [&] {
         auto* s = new QFrame(strip);
         s->setObjectName(QStringLiteral("titleSeparator"));
         strip_row->addWidget(s);
     };
-    strip_row->addWidget(strip_btn_1_, 1);
+    strip_row->addWidget(file_transfer_btn_, 1);
     addSep();
-    strip_row->addWidget(strip_btn_2_, 1);
+    strip_row->addWidget(port_forward_btn_, 1);
     addSep();
-    strip_row->addWidget(strip_btn_3_, 1);
+    strip_row->addWidget(remove_device_btn_, 1);
     hero_vbox->addWidget(strip);
 
     layout->addWidget(hero_container);
 
-    connect(strip_btn_1_, &QPushButton::clicked, this, [this] {
-        connectSelectedDevice(false);
+    connect(file_transfer_btn_, &QPushButton::clicked, this, [this] {
+        connectSelectedDevice(DeviceAction::file_transfer);
     });
-    connect(strip_btn_2_, &QPushButton::clicked, this, [this] {
-        connectSelectedDevice(true);
+    connect(port_forward_btn_, &QPushButton::clicked, this, [this] {
+        connectSelectedDevice(DeviceAction::port_forward);
     });
-    connect(strip_btn_3_, &QPushButton::clicked, this, &AccountWindow::removeSelectedDevice);
-    connect(detail_more_btn_, &QPushButton::clicked, this, [this] {
-        auto* menu = new QMenu(detail_more_btn_);
-        menu->setObjectName(QStringLiteral("remoteMenu"));
-        menu->setAttribute(Qt::WA_DeleteOnClose);
-        menu->addAction(QStringLiteral("只读诊断"), this, [this] { connectSelectedDevice(true); })
-            ->setEnabled(selected_.state == QStringLiteral("online") && !selected_.is_self);
-        menu->addAction(QStringLiteral("移除此设备"), this, &AccountWindow::removeSelectedDevice);
-        menu->popup(detail_more_btn_->mapToGlobal(QPoint(0, detail_more_btn_->height() + 4)));
-    });
+    connect(remove_device_btn_, &QPushButton::clicked, this, &AccountWindow::removeSelectedDevice);
+
 
     // Lower section: Quick direct connect
     auto* quick_title = new QLabel(QStringLiteral("快速启动"), page);
@@ -1514,9 +1074,6 @@ void AccountWindow::makeTray() {
         restore();
         openLanConnectDialog();
     });
-#if defined(Q_OS_WIN)
-    menu->addAction(QStringLiteral("AI Agent 诊断记录…"), this, &AccountWindow::openAgentAudit);
-#endif
     menu->addAction(QStringLiteral("设置…"), this, &AccountWindow::openSettings);
     menu->addSeparator();
     menu->addAction(QStringLiteral("退出程序"), this, &AccountWindow::quit);
@@ -1562,7 +1119,6 @@ bool AccountWindow::nativeEvent(const QByteArray& type, void* message, qintptr* 
         return true;
     }
     if (msg->message == WM_DISPLAYCHANGE) {
-        if (host_) host_->displayChanged();
         QMetaObject::invokeMethod(this, [this] {
             refreshScreens();
         }, Qt::QueuedConnection);
@@ -1573,7 +1129,48 @@ bool AccountWindow::nativeEvent(const QByteArray& type, void* message, qintptr* 
 
 void AccountWindow::openSettings() {
     if (!settings_dialog_) {
-        settings_dialog_ = new SettingsDialog(this, updater_);
+        settings_dialog_ = new SettingsDialog(this, updater_, [this](const QString& id,
+            p2premote::PluginRegistration state, SettingsDialog::RegistrationResult done) {
+            const auto save = [id, state] {
+                return AppSettings::setPluginRegistration(id, state) ? QString{} : QStringLiteral("保存插件状态失败。");
+            };
+            if (id != QStringLiteral("port-forward")) {
+                done(save());
+                return;
+            }
+            if (port_forward_update_pending_) {
+                done(QStringLiteral("端口转发设置正在更新。"));
+                return;
+            }
+            const auto service = HostServiceAdapter::query();
+            if (!service && service_info_.installed) {
+                done(QStringLiteral("无法读取被控服务状态，请重试。"));
+                return;
+            }
+            if (!service || !service->installed) {
+                done(save());
+                return;
+            }
+            port_forward_update_pending_ = true;
+            const bool enabled = state == p2premote::PluginRegistration::installed;
+            const bool previous = AppSettings::portForwardEnabled();
+            HostServiceAdapter::configure(this, HostConfigUpdate::port_forward, enabled, {},
+                [this, previous, save, done](QString error) {
+                    if (error.isEmpty()) {
+                        error = save();
+                        if (!error.isEmpty()) {
+                            HostServiceAdapter::configure(this, HostConfigUpdate::port_forward, previous, {},
+                                [this, error, done](QString rollback) {
+                                    port_forward_update_pending_ = false;
+                                    done(rollback.isEmpty() ? error : error + QStringLiteral(" 服务设置回退失败：") + rollback);
+                                });
+                            return;
+                        }
+                    }
+                    port_forward_update_pending_ = false;
+                    done(error);
+                });
+        });
         settings_dialog_->setAttribute(Qt::WA_DeleteOnClose);
     }
     settings_dialog_->show();
@@ -1582,15 +1179,12 @@ void AccountWindow::openSettings() {
 }
 
 bool AccountWindow::isRemoteSessionBusy() const {
-    if (viewer_) return true;
+    if (device_sessions_.busy()) return true;
     if (service_info_.running &&
         ((service_info_.desktop_control && service_info_.state == P2P_STREAMING) ||
          (service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING))) {
         return true;
     }
-#if defined(Q_OS_WIN)
-    if (host_ && foreground_control_ && foreground_state_ == P2P_STREAMING) return true;
-#endif
     return false;
 }
 
@@ -1776,13 +1370,7 @@ void AccountWindow::showAccountMenu() {
     if (!has_local) {
         menu->addAction(QStringLiteral("添加本机到云端设备"), this, &AccountWindow::addLocalDevice);
     }
-#if defined(Q_OS_WIN)
-    menu->addSeparator();
-    menu->addAction(QStringLiteral("暂停 AI Agent 诊断"), this, &AccountWindow::stopAgentDiagnostics);
-    menu->addSeparator();
-#else
-    menu->addSeparator();
-#endif
+    if (!menu->isEmpty()) menu->addSeparator();
     menu->addAction(QStringLiteral("退出账号"), this, &AccountWindow::signOut);
 
     account_btn_->setProperty("menuOpen", true);
@@ -1814,11 +1402,7 @@ void AccountWindow::updateLocalPage() {
 #endif
         ;
     const bool lan_controlled = service_lan_active && service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING;
-    const bool cloud_controlled = service_cloud_active && service_info_.desktop_control && service_info_.state == P2P_STREAMING
-#if defined(Q_OS_WIN)
-        || (host_ && foreground_control_ && foreground_state_ == P2P_STREAMING)
-#endif
-        ;
+    const bool cloud_controlled = service_cloud_active && service_info_.desktop_control && service_info_.state == P2P_STREAMING;
     const bool any_controlled = lan_controlled || cloud_controlled;
 #if defined(Q_OS_LINUX)
     const bool lan_checked = host_enabled && (service_info_.lan_enabled || service_info_.enabled);
@@ -2041,21 +1625,18 @@ void AccountWindow::updateDetailView() {
     detail_status_pill_->style()->unpolish(detail_status_pill_);
     detail_status_pill_->style()->polish(detail_status_pill_);
 
-    const bool can_connect = online && !selected_.is_self;
+    const bool can_connect = canConnectSelectedDevice();
     QString subtitle = selected_.platform;
     if (selected_.is_self) subtitle += QStringLiteral(" · 本机云端设备");
-    else if (online) subtitle += QStringLiteral(" · 云端在线，可建立远程控制");
+    else if (online) subtitle += QStringLiteral(" · 云端在线");
     else if (busy) subtitle += QStringLiteral(" · 设备正在被控制");
     else subtitle += QStringLiteral(" · 设备离线");
     hero_widget_->setContent(subtitle,
-        selected_.is_self ? QStringLiteral("当前为本机") : QStringLiteral("开始远程控制"),
+        selected_.is_self ? QStringLiteral("当前为本机") : QStringLiteral("连接设备"),
         can_connect, online || busy);
-    strip_btn_1_->setText(QStringLiteral("远程控制"));
-    strip_btn_1_->setEnabled(can_connect);
-    strip_btn_2_->setText(QStringLiteral("只读诊断"));
-    strip_btn_2_->setEnabled(can_connect);
-    strip_btn_3_->setText(QStringLiteral("移除设备"));
-    strip_btn_3_->setEnabled(request_ == Request::none);
+    file_transfer_btn_->setEnabled(can_connect && file_transfer_enabled_);
+    port_forward_btn_->setEnabled(!selected_.is_self && port_forward_enabled_);
+    remove_device_btn_->setEnabled(request_ == Request::none);
 }
 
 void AccountWindow::updateControls() {
@@ -2089,9 +1670,7 @@ void AccountWindow::updateControls() {
         add_device_->setEnabled(signed_in && !changing_account && !add_device_after_refresh_);
     }
     if (cloud_host_status_) {
-        if (host_) {
-            cloud_host_status_->setText(foreground_status_);
-        } else if (service_cloud_active) {
+        if (service_cloud_active) {
             cloud_host_status_->setText(service_info_.status.isEmpty()
                 ? QStringLiteral("[系统服务] 云端被控已上线") : service_info_.status);
         } else if (local && host_enabled) {
@@ -2136,11 +1715,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
             && service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING;
         const bool cloud_controlled = service_info_.running && service_info_.cloud_enabled
             && service_info_.desktop_control && service_info_.state == P2P_STREAMING;
-        if (lan_controlled || cloud_controlled
-#if defined(Q_OS_WIN)
-            || (host_ && foreground_control_ && foreground_state_ == P2P_STREAMING)
-#endif
-        ) {
+        if (lan_controlled || cloud_controlled) {
             const auto reply = QMessageBox::question(this, QStringLiteral("关闭本机被控"),
                 QStringLiteral("当前有远程主控正在连接本机，关闭后将立即断开连接并停止移除被控服务，是否继续？"),
                 QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
@@ -2294,8 +1869,6 @@ void AccountWindow::startClientAliveBeacon() {
 
 void AccountWindow::stopClientAliveBeacon() {
 #if defined(Q_OS_WIN)
-    stopForegroundHost();
-    RemovePropW(reinterpret_cast<HWND>(winId()), p2premote::service::kDiagnosticWindow);
     RemovePropW(reinterpret_cast<HWND>(winId()), p2premote::service::kClientWindow);
 #else
     if (client_alive_fd_ >= 0) {
@@ -2350,8 +1923,7 @@ void AccountWindow::connectLanFromCli(const QString& target, const QString& code
     }
     if (host.isEmpty() || code.size() < 6 || code.size() > 32) return;
     LanConnectOptions lan{host.toStdWString(), port, code.toStdWString()};
-    if (!viewer_) viewer_ = new RemoteWindow(this);
-    viewer_->openLanSession(lan, host, options_);
+    showDesktop(device_sessions_.local(lan, host, options_));
 }
 
 #if defined(Q_OS_LINUX)
@@ -2706,15 +2278,32 @@ void AccountWindow::openLanConnectDialog() {
     else code_edit->setFocus();
 
     if (dialog.exec() == QDialog::Accepted) {
-        if (!viewer_) viewer_ = new RemoteWindow(this);
-        viewer_->openLanSession(result, display_name, options_);
+        showDesktop(device_sessions_.local(result, display_name, options_));
     }
 }
 
-void AccountWindow::connectSelectedDevice(bool diagnostics) {
-    if (!selected_.valid() || selected_.state != QStringLiteral("online") || selected_.is_self) return;
-    if (!viewer_) viewer_ = new RemoteWindow(this);
-    viewer_->openSession(account_.get(), selected_.id, selected_.name, options_, diagnostics);
+bool AccountWindow::canConnectSelectedDevice() const {
+    return selected_.valid() && !selected_.is_self && (selected_.state == QStringLiteral("online")
+        || device_sessions_.activeCloud(selected_.id));
+}
+
+void AccountWindow::connectSelectedDevice(DeviceAction action) {
+    if (!selected_.valid() || selected_.is_self) return;
+    if (action != DeviceAction::port_forward && !canConnectSelectedDevice()) return;
+    auto* session = device_sessions_.cloud(account_.get(), selected_.id, selected_.name, options_);
+    if (action == DeviceAction::desktop) {
+        showDesktop(session);
+    } else {
+        session->openTool(action);
+    }
+}
+
+void AccountWindow::showDesktop(DeviceSession* session) {
+    if (!viewer_) {
+        viewer_ = new RemoteWindow(this);
+        connect(viewer_, &RemoteWindow::closing, this, [this] { viewer_.clear(); });
+    }
+    viewer_->showSession(session);
 }
 
 void AccountWindow::loadCredentials() {
@@ -2874,6 +2463,7 @@ void AccountWindow::completeRequest() {
     } else {
         const auto error = QString::fromUtf8(p2p_last_error_utf8());
         if (result == P2P_LOGIN_EXPIRED) {
+            closeCloudSessions();
             refresh_.stop();
             if (service_info_.installed && service_info_.cloud_enabled) {
                 syncCloudHostIfEnabled(false);
@@ -2913,11 +2503,13 @@ void AccountWindow::signOut() {
     finishSignOut();
 }
 
+void AccountWindow::closeCloudSessions() {
+    if (viewer_) viewer_->closeCloudTabs();
+    device_sessions_.clearCloud();
+}
+
 void AccountWindow::finishSignOut() {
-#if defined(Q_OS_WIN)
-    stopForegroundHost();
-    RemovePropW(reinterpret_cast<HWND>(winId()), p2premote::service::kDiagnosticWindow);
-#endif
+    closeCloudSessions();
     refresh_.stop();
     p2p_account_cancel(account_.get());
     request_ = Request::none;
@@ -3024,184 +2616,12 @@ void AccountWindow::refreshScreens() {
     updateControls();
 }
 
-void AccountWindow::stopForegroundHost() {
-    ++host_generation_;
-    clearAgentApproval();
-    host_.reset();
-    foreground_state_ = P2P_IDLE;
-    foreground_control_ = false;
-    foreground_status_.clear();
-    host_lease_.clear();
-}
-
-void AccountWindow::updateForegroundHost(const HostServiceInfo& info) {
-    const auto window = reinterpret_cast<HWND>(winId());
-    const auto settings = AppSettings::loadPluginConfig(QStringLiteral("ai-agent"), true);
-    const auto device = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
-    const bool wants = !quitting_ && info.installed && info.running && info.pipe_connected &&
-        info.cloud_enabled && !device.isEmpty() && info.device_id == device && active_credentials_ &&
-        info.user == active_credentials_->user && screens_->count() &&
-        ((host_ && foreground_control_ && foreground_state_ == P2P_STREAMING) ||
-         settings.value(QStringLiteral("allow_host_access")).toBool() ||
-         settings.value(QStringLiteral("allow_screen_snapshot")).toBool());
-    if (!wants) {
-        if (host_) stopForegroundHost();
-        RemovePropW(window, p2premote::service::kDiagnosticWindow);
-        return;
-    }
-    if (GetPropW(window, p2premote::service::kDiagnosticWindow) != window &&
-        !SetPropW(window, p2premote::service::kDiagnosticWindow, window)) return;
-    if (host_ && host_lease_ != info.foreground_lease) stopForegroundHost();
-    if (host_ || info.foreground_lease.isEmpty()) return;
-    winrt::handle lease{OpenMutexW(SYNCHRONIZE | READ_CONTROL, FALSE, info.foreground_lease.toStdWString().c_str())};
-    if (!lease || !p2premote::service::SystemOwnedObject(lease.get())) return;
-    const auto screen = reinterpret_cast<void*>(static_cast<quintptr>(screens_->currentData().toULongLong()));
-    const auto generation = ++host_generation_;
-    QString error;
-    auto host = std::make_unique<HostSession>(account_.get(), screen, options_, std::move(lease),
-        [this, generation](int state, const QString& status, bool control) {
-            QMetaObject::invokeMethod(this, [this, generation, state, status, control] {
-                if (generation != host_generation_) return;
-                foreground_state_ = state;
-                foreground_status_ = status;
-                foreground_control_ = control;
-                if (state == P2P_STOPPED) stopForegroundHost();
-                updateControls();
-            }, Qt::QueuedConnection);
-        }, [this, generation, screen](std::uint32_t id, int tool) {
-            QMetaObject::invokeMethod(this, [this, generation, id, tool, screen] {
-                showAgentApproval(id, tool, generation, screen);
-            }, Qt::QueuedConnection);
-        }, &error);
-    if (!host->valid()) {
-        setStatus(error);
-        return;
-    }
-    host_lease_ = info.foreground_lease;
-    host_ = std::move(host);
-}
-
-std::uint32_t AccountWindow::clearAgentApproval() {
-    const auto previous = std::exchange(agent_prompt_id_, 0);
-    if (auto* prompt = agent_prompt_.data()) {
-        prompt->hide();
-        prompt->deleteLater();
-        agent_prompt_.clear();
-    }
-    return previous;
-}
-
-void AccountWindow::showAgentApproval(std::uint32_t id, int tool, std::uint64_t generation, void* monitor) {
-    if (generation != host_generation_ || !host_ || id == agent_prompt_id_) return;
-    const auto previous = clearAgentApproval();
-    if (previous) host_->answerAgent(previous, false);
-    if (!id) return;
-    const bool screen = tool == P2P_AGENT_SCREEN_SNAPSHOT;
-    auto* prompt = new QMessageBox(QMessageBox::Question, QStringLiteral("AI Agent 诊断"), screen
-        ? QStringLiteral("已连接的主控请求截取当前共享显示器的一帧。是否批准？")
-        : QStringLiteral("已连接的主控请求查看本机系统摘要。是否批准本次请求？"), QMessageBox::NoButton, this);
-    prompt->setAttribute(Qt::WA_DeleteOnClose);
-    prompt->setWindowFlag(Qt::WindowStaysOnTopHint);
-    prompt->setInformativeText(screen
-        ? QStringLiteral("批准后，将把所选显示器当前可见内容发送给主控端。请确认屏幕上可见的内容可以共享。")
-        : QStringLiteral("摘要包括系统版本、硬件、开机时长、系统盘容量、主机名和被控程序运行账户及权限。"
-        "\n批准仅对本次生效，未确认将自动拒绝。确认期间本会话的远程键鼠暂停。"));
-    auto* approve = prompt->addButton(QStringLiteral("批准本次"), QMessageBox::AcceptRole);
-    auto* reject = prompt->addButton(QStringLiteral("拒绝"), QMessageBox::RejectRole);
-    prompt->setDefaultButton(reject);
-    prompt->setEscapeButton(reject);
-    agent_prompt_ = prompt;
-    agent_prompt_id_ = id;
-    connect(prompt, &QMessageBox::finished, this, [this, generation, id, prompt, approve, screen, monitor] {
-        if (generation != host_generation_ || agent_prompt_id_ != id || !host_) return;
-        const bool approved = prompt->clickedButton() == approve;
-        clearAgentApproval();
-        host_->answerAgent(id, approved, approved && screen ? captureAgentScreen(monitor) : QByteArray{});
-    });
-    prompt->show();
-    prompt->raise();
-}
-
-void AccountWindow::stopAgentDiagnostics() {
-    const bool saved = AppSettings::savePluginConfig(QStringLiteral("ai-agent"),
-        {{QStringLiteral("allow_host_access"), false}, {QStringLiteral("allow_screen_snapshot"), false}}, true);
-    if (host_) {
-        host_->revokeAgent(!saved);
-        if (const auto id = clearAgentApproval()) host_->answerAgent(id, false);
-    }
-    const auto message = saved ? QStringLiteral("已暂停 AI Agent 诊断。可在设置中重新开启。")
-        : QStringLiteral("无法保存 AI Agent 授权设置。");
-    if (saved) setStatus(message);
-    else QMessageBox::warning(this, QStringLiteral("AI Agent 诊断"), message);
-}
-
-void AccountWindow::openAgentAudit() {
-    const auto directory = AppSettings::pluginConfigDirectory();
-    QVector<QJsonObject> records;
-    if (!directory.isEmpty()) {
-        const QDir logs(directory);
-        for (const auto& name : {QStringLiteral("ai-agent.audit.previous.jsonl"), QStringLiteral("ai-agent.audit.jsonl")}) {
-            QFile file(logs.filePath(name));
-            if (!file.open(QIODevice::ReadOnly) || file.size() > 256 * 1024) continue;
-            for (const auto& line : file.read(256 * 1024).split('\n')) {
-                const auto event = QJsonDocument::fromJson(line).object();
-                if (event.value(QStringLiteral("tool")).toString() == QStringLiteral("system_info")
-                    || event.value(QStringLiteral("tool")).toString() == QStringLiteral("screen_snapshot")) {
-                    records.append(event);
-                }
-            }
-        }
-    }
-    auto* dialog = new FramelessDialog(QStringLiteral("AI Agent 诊断记录"), true, this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->resize(650, 370);
-    const auto count = std::min<qsizetype>(records.size(), 200);
-    if (!count) {
-        auto* empty = new QLabel(QStringLiteral("暂无本机诊断记录。"), dialog);
-        empty->setObjectName(QStringLiteral("muted"));
-        empty->setAlignment(Qt::AlignCenter);
-        dialog->contentLayout()->addStretch(1);
-        dialog->contentLayout()->addWidget(empty);
-        dialog->contentLayout()->addStretch(1);
-    } else {
-        auto* table = new QTableWidget(static_cast<int>(count), 5, dialog);
-        table->setHorizontalHeaderLabels({QStringLiteral("时间"), QStringLiteral("请求"), QStringLiteral("操作"), QStringLiteral("结果"),
-            QStringLiteral("耗时 (ms)")});
-        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-        table->verticalHeader()->hide();
-        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        const QHash<QString, QString> outcomes{
-            {QStringLiteral("approved"), QStringLiteral("已批准")},
-            {QStringLiteral("denied"), QStringLiteral("已拒绝")},
-            {QStringLiteral("expired"), QStringLiteral("超时")},
-            {QStringLiteral("revoked"), QStringLiteral("已撤销")},
-            {QStringLiteral("cancelled"), QStringLiteral("主控已取消")},
-            {QStringLiteral("disconnected"), QStringLiteral("会话已断开")},
-            {QStringLiteral("unavailable"), QStringLiteral("不可用")}
-        };
-        for (int row = 0; row < count; ++row) {
-            const auto& record = records[records.size() - 1 - row];
-            const auto date = QDateTime::fromString(record.value(QStringLiteral("utc")).toString(), Qt::ISODate).toLocalTime();
-            table->setItem(row, 0, new QTableWidgetItem(date.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"))));
-            table->setItem(row, 1, new QTableWidgetItem(QString::number(record.value(QStringLiteral("id")).toInteger())));
-            table->setItem(row, 2, new QTableWidgetItem(record.value(QStringLiteral("tool")).toString() ==
-                QStringLiteral("screen_snapshot") ? QStringLiteral("屏幕截图") : QStringLiteral("系统摘要")));
-            table->setItem(row, 3, new QTableWidgetItem(outcomes.value(record.value(QStringLiteral("result")).toString(),
-                QStringLiteral("未知"))));
-            table->setItem(row, 4, new QTableWidgetItem(QString::number(record.value(QStringLiteral("elapsed_ms")).toInteger())));
-        }
-        dialog->contentLayout()->addWidget(table);
-    }
-    dialog->show();
-}
-
 void AccountWindow::refreshServiceStatus() {
     auto status = HostServiceAdapter::query().value_or(HostServiceInfo{});
     if (status.running != service_info_.running || status.installed != service_info_.installed) {
         ++service_status_generation_;
         service_status_age_.invalidate();
         service_info_ = status;
-        updateForegroundHost(service_info_);
         updateControls();
     } else {
         updateLocalAddresses();
@@ -3231,7 +2651,6 @@ void AccountWindow::refreshServiceStatus() {
                 || service_info_.unattended != info.unattended
                 || service_info_.device_id != info.device_id;
             service_info_ = std::move(info);
-            updateForegroundHost(service_info_);
             if (status_changed) updateControls();
         }, Qt::QueuedConnection);
     });
@@ -3378,5 +2797,6 @@ void AccountWindow::closeSessions() {
     refresh_.stop();
     status_clear_timer_.stop();
     delete viewer_.data();
+    device_sessions_.clear();
     stopClientAliveBeacon();
 }

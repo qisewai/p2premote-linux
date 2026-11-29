@@ -1,4 +1,5 @@
 #include "viewer_session.h"
+#include "tcp_tunnel.h"
 #include "video_surface.h"
 #include "plugin_host.h"
 #include "plugin_platform.h"
@@ -73,6 +74,7 @@ struct p2p_stream {
     std::deque<PluginUiCommand> commands;
     PluginUiCommand current_command;
     AgentSummary summary;
+    std::vector<p2premote::TunnelRuleSnapshot> tunnel_rules;
 };
 
 namespace {
@@ -400,5 +402,65 @@ int32_t p2p_stream_take_agent_summary(p2p_stream* stream, uint32_t id, p2p_agent
 int32_t p2p_stream_cancel_agent_summary(p2p_stream* stream, uint32_t id) {
     if (!stream || !stream->session.plugins()) return P2P_ERROR;
     stream->session.plugins()->CancelAgentSummary(id);
+    return P2P_OK;
+}
+
+int32_t p2p_stream_tunnel_supported(const p2p_stream* stream) {
+    return stream && stream->session.tunnelSupported() ? 1 : 0;
+}
+
+uint32_t p2p_stream_tunnel_add(p2p_stream* stream, uint16_t local_port, uint16_t remote_port,
+    const char* label, uint16_t* assigned_local_port) {
+    return p2p_stream_tunnel_add_at(stream, "127.0.0.1", local_port, "127.0.0.1", remote_port, label, assigned_local_port);
+}
+
+uint32_t p2p_stream_tunnel_add_at(p2p_stream* stream, const char* listen_address, uint16_t local_port,
+    const char* target_address, uint16_t remote_port, const char* label, uint16_t* assigned_local_port) {
+    if (!stream) {
+        setCoreError(QStringLiteral("会话指针为空"));
+        return 0;
+    }
+    QString error;
+    const std::uint32_t id = stream->session.addTunnelRule(local_port, remote_port,
+        label ? QString::fromUtf8(label) : QString{}, &error, assigned_local_port, listen_address ? listen_address : "", target_address ? target_address : "");
+    if (id == 0) {
+        setCoreError(error.isEmpty() ? QStringLiteral("添加端口转发规则失败") : error);
+    }
+    return id;
+}
+
+int32_t p2p_stream_tunnel_remove(p2p_stream* stream, uint32_t rule_id) {
+    if (!stream || !stream->session.removeTunnelRule(rule_id)) return P2P_ERROR;
+    return P2P_OK;
+}
+
+size_t p2p_stream_tunnel_read(p2p_stream* stream) {
+    if (!stream) return 0;
+    stream->tunnel_rules = stream->session.tunnelRules();
+    return stream->tunnel_rules.size();
+}
+
+int32_t p2p_stream_tunnel_addresses(const p2p_stream* stream, size_t index, const char** listen_address,
+    const char** target_address) {
+    if (!stream || index >= stream->tunnel_rules.size() || !listen_address || !target_address) return P2P_ERROR;
+    const auto& rule = stream->tunnel_rules[index];
+    *listen_address = rule.listen_address.c_str();
+    *target_address = rule.target_address.c_str();
+    return P2P_OK;
+}
+
+int32_t p2p_stream_tunnel_item(const p2p_stream* stream, size_t index, p2p_tunnel_rule_v2* item) {
+    if (!stream || !item || index >= stream->tunnel_rules.size()) return P2P_ERROR;
+    const auto& rule = stream->tunnel_rules[index];
+    *item = {};
+    item->id = rule.id;
+    item->local_port = rule.local_port;
+    item->remote_port = rule.remote_port;
+    item->active_connections = rule.active_connections;
+    item->bytes_sent = rule.bytes_sent;
+    item->bytes_received = rule.bytes_received;
+    item->listening = rule.listening ? 1 : 0;
+    item->label = rule.label.c_str();
+    item->last_error = rule.last_error.c_str();
     return P2P_OK;
 }

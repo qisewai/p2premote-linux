@@ -1,26 +1,25 @@
 #pragma once
-#include "desktop_target.h"
 
-#include <deque>
+#include "desktop_target.h"
 #include <functional>
 #include <memory>
-#include <mutex>
-#include <string>
-#include <thread>
+#include <string_view>
 
 namespace p2premote::linux_host {
 
 class ClipboardBridge {
 public:
-    using ActiveTarget = std::function<std::optional<DesktopTarget>()>;
-    using Send = std::function<bool(const DesktopTarget&, std::string_view)>;
+    using Allowed = std::function<bool()>;
+    using CaptureTarget = std::function<DesktopTarget()>;
+    using FindLogin = std::function<std::optional<DesktopTarget>()>;
+    using ConnectAgent = std::function<int(const DesktopTarget&)>;
+    using Send = std::function<bool(std::string_view)>;
     virtual ~ClipboardBridge() = default;
     virtual void Receive(std::string_view bytes) = 0;
 };
 
-// Connect returns an authenticated session socket owned by the bridge.
-using ClipboardConnect = std::function<int(const DesktopTarget&)>;
-std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::ActiveTarget target, ClipboardBridge::Send send,
-    ClipboardConnect connect = {});
+std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::Allowed allowed,
+    ClipboardBridge::CaptureTarget capture, ClipboardBridge::Send send,
+    ClipboardBridge::FindLogin find_login = ActiveUserDesktop, ClipboardBridge::ConnectAgent connect = {});
 
 } // namespace p2premote::linux_host

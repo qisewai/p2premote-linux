@@ -28,7 +28,7 @@
 
 namespace p2premote {
 
-void initializePluginClipboard();
+void initializePluginClipboard(bool monitor = true);
 bool setHostLockKey(std::string_view key, bool enabled);
 
 struct LocalClipboardFile {
@@ -47,6 +47,7 @@ public:
     bool Poll(std::uint64_t now);
     unsigned long Wait(std::uint64_t now) const noexcept;
     void CancelWrite() noexcept;
+    void SetMonitoring(bool enabled) noexcept;
     void WatchFiles() noexcept;
     const std::vector<LocalClipboardFile>& Files() const noexcept { return files_; }
     std::string_view FileIssue() const noexcept { return file_issue_; }
@@ -145,6 +146,7 @@ struct LinuxPluginFile {
 
 private:
     int file_{-1};
+    bool anonymous_temp_{};
     std::unique_ptr<DirectoryHandle> parent_;
     std::string temp_, target_;
     std::unique_ptr<QCryptographicHash> hash_;

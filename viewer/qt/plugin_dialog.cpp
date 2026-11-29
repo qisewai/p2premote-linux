@@ -1,6 +1,5 @@
 #include "plugin_dialog.h"
 #include "frameless_chrome.h"
-#include "terminal_widget.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
@@ -129,6 +128,11 @@ public:
     }
 
     void applyPatch(const QJsonObject& patch) {
+        if (patch.value(QStringLiteral("activate")).toBool()) {
+            if (isMinimized()) showNormal();
+            raise();
+            activateWindow();
+        }
         if (const auto title = patch.value(QStringLiteral("title")); title.isString()) {
             setDialogTitle(title.toString());
         }
@@ -158,7 +162,7 @@ protected:
     }
 
 private:
-    enum class ControlKind { other, label, input, button, checkbox, combo, progress, table, terminal, spin, slider };
+    enum class ControlKind { other, label, input, button, checkbox, combo, progress, table, spin, slider };
 
     struct ControlRef {
         ControlKind kind{ControlKind::other};
@@ -475,28 +479,6 @@ private:
             return tree;
         }
 
-        if (type == QStringLiteral("terminal")) {
-            auto* term = new GhosttyTerminalWidget(parent);
-            registerControl(node, ControlKind::terminal, term);
-            if (!id.isEmpty()) {
-                connect(term, &GhosttyTerminalWidget::inputChunk, this,
-                    [this, id](quint32 session, quint32 sequence, const QByteArray& bytes) {
-                    QJsonObject payload;
-                    payload.insert(QStringLiteral("session"), static_cast<qint64>(session));
-                    payload.insert(QStringLiteral("seq"), static_cast<qint64>(sequence));
-                    payload.insert(QStringLiteral("data_b64"), QString::fromLatin1(bytes.toBase64()));
-                    emitControlEvent(id, QStringLiteral("data"), std::move(payload));
-                });
-                connect(term, &GhosttyTerminalWidget::resized, this, [this, id](int cols, int rows) {
-                    QJsonObject payload;
-                    payload.insert(QStringLiteral("cols"), cols);
-                    payload.insert(QStringLiteral("rows"), rows);
-                    emitControlEvent(id, QStringLiteral("resize"), std::move(payload));
-                });
-            }
-            return term;
-        }
-
         return nullptr;
     }
 
@@ -516,7 +498,7 @@ private:
     void addNodeToLayout(const QJsonObject& node, QBoxLayout* layout, QWidget* parent) {
         const auto type = node.value(QStringLiteral("type")).toString();
         const int stretch = std::max(0, node.value(QStringLiteral("stretch")).toInt(
-            (type == QStringLiteral("table") || type == QStringLiteral("split") || type == QStringLiteral("terminal")) ? 1 : 0));
+            (type == QStringLiteral("table") || type == QStringLiteral("split")) ? 1 : 0));
         if (type == QStringLiteral("spacer")) {
             layout->addStretch(stretch > 0 ? stretch : 1);
             return;
@@ -614,26 +596,6 @@ private:
                 populateTableRows(static_cast<QTreeWidget*>(ref.widget), patch.value(QStringLiteral("rows")), style());
             }
             break;
-        case ControlKind::terminal: {
-            auto* term = static_cast<GhosttyTerminalWidget*>(ref.widget);
-            if (const auto session = patch.value(QStringLiteral("input_session")); session.isDouble()) {
-                term->setInputSession(static_cast<quint32>(session.toInteger()));
-            }
-            if (patch.value(QStringLiteral("reset")).toBool()) term->resetTerminal();
-            if (patch.value(QStringLiteral("clear")).toBool()) term->clearDisplay();
-            if (const auto b64 = patch.value(QStringLiteral("write_b64")); b64.isString()) {
-                const auto bytes = QByteArray::fromBase64(b64.toString().toLatin1());
-                if (!bytes.isEmpty()) term->feed(bytes);
-            }
-            if (patch.value(QStringLiteral("focus")).toBool(false)) {
-                term->setFocus();
-            }
-            if (const auto sequence = patch.value(QStringLiteral("input_ack")); sequence.isDouble()) {
-                term->acknowledgeInput(static_cast<quint32>(sequence.toInteger()));
-            }
-            if (patch.value(QStringLiteral("interrupt")).toBool()) term->interrupt();
-            break;
-        }
         case ControlKind::other:
             break;
         }
@@ -674,6 +636,10 @@ void PluginDialogManager::closeAll() {
 
 void PluginDialogManager::applyCommand(const p2p_ui_command& command) {
     const auto kind = QString::fromUtf8(command.kind ? command.kind : "");
+    if (kind == QStringLiteral("port_forward")) {
+        emit portForwardRequested();
+        return;
+    }
     if (kind == QStringLiteral("close")) {
         if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end()) {
             auto* dialog = it->second;
@@ -701,18 +667,23 @@ void PluginDialogManager::applyCommand(const p2p_ui_command& command) {
             },
             [this](uint32_t dialog_id, bool programmatic) {
                 dialogs_.erase(dialog_id);
+                emit dialogsChanged();
                 if (!programmatic && current_stream_) {
                     sendEvent(current_stream_, dialog_id, QString{}, QStringLiteral("close"), QByteArrayLiteral("{}"));
                 }
             },
             parent_window_);
         dialogs_[command.dialog_id] = dialog;
+        emit dialogPresented();
         dialog->show();
         dialog->raise();
         dialog->activateWindow();
     } else if (kind == QStringLiteral("update")) {
         if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end() && it->second) {
             it->second->applyPatch(obj);
+            const auto error = obj.value(QStringLiteral("file_transfer_error")).toString();
+            if (!error.isEmpty()) emit fileTransferUnavailable(error);
+            if (obj.value(QStringLiteral("activate")).toBool()) emit dialogPresented();
         }
     }
 }

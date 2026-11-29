@@ -51,7 +51,7 @@ struct HostServiceConfig {
     int monitor_index{};
 };
 
-enum class HostConfigUpdate { install, lan, cloud, monitor, unattended, upgrade };
+enum class HostConfigUpdate { install, lan, cloud, monitor, unattended, upgrade, port_forward };
 
 class HostServiceAdapter {
 public:

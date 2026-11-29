@@ -26,10 +26,21 @@
 #include <memory>
 #include <mutex>
 
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <vector>
+
 class QJsonObject;
 class ViewerAudio;
 
-namespace p2premote { class PluginHost; class PluginOverlays; }
+namespace p2premote {
+class PluginHost;
+class PluginOverlays;
+class TcpTunnelEndpoint;
+struct TunnelRuleSnapshot;
+}
 
 class ViewerSession final : public QObject {
 public:
@@ -60,6 +71,12 @@ public:
     const QByteArray& iceProtocol() const { return ice_protocol_; }
     bool srtpActive() const { return srtp_active_; }
     std::uint32_t confirmedBitrate() const { return confirmed_bitrate_; }
+    bool tunnelSupported() const;
+    std::uint32_t addTunnelRule(std::uint16_t local_port, std::uint16_t remote_port,
+        const QString& label, QString* error = nullptr, std::uint16_t* assigned_port = nullptr,
+        std::string listen_address = "127.0.0.1", std::string target_address = "127.0.0.1");
+    bool removeTunnelRule(std::uint32_t rule_id);
+    std::vector<p2premote::TunnelRuleSnapshot> tunnelRules() const;
 
     std::function<void(const QString&)> statusChanged;
     std::function<void()> frameReady;
@@ -143,7 +160,12 @@ private:
     QString cloud_device_;
     bool plugin_channel_{};
     bool plugin_ready_{};
+    bool tunnel_channel_{};
     int workspace_attempts_{};
+    std::atomic<std::uint64_t> tunnel_recv_generation_{};
+    mutable std::mutex tunnel_send_mutex_;
+    bool tunnel_send_active_{};
+    std::unique_ptr<p2premote::TcpTunnelEndpoint> tunnel_;
     std::shared_ptr<p2premote::PluginOverlays> overlay_;
     std::unique_ptr<p2premote::PluginHost> plugins_;
     std::unique_ptr<p2premote::PluginHost> overlay_plugins_;

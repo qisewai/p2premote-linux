@@ -93,7 +93,10 @@ bool LinuxPluginFile::openWrite(const std::filesystem::path& path) {
     QByteArray random(12, Qt::Uninitialized);
     if (RAND_bytes(reinterpret_cast<unsigned char*>(random.data()), random.size()) != 1) return false;
     auto temp = ".p2ptmp." + random.toHex().toStdString();
-    const int file = ::openat(parent->get(), temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    // Keep unfinished uploads unnamed when the destination filesystem supports it.
+    int file = ::openat(parent->get(), ".", O_WRONLY | O_TMPFILE | O_CLOEXEC, 0600);
+    anonymous_temp_ = file >= 0;
+    if (file < 0) file = ::openat(parent->get(), temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (file < 0) return false;
     parent_ = std::move(parent);
     temp_ = std::move(temp);
@@ -136,6 +139,11 @@ QByteArray LinuxPluginFile::hashResult() { return hash_ ? hash_->result().toHex(
 bool LinuxPluginFile::commit() {
     if (!parent_ || ::fsync(file_) != 0) return false;
     const auto fd = parent_->get();
+    if (anonymous_temp_) {
+        const auto open_file = "/proc/self/fd/" + std::to_string(file_);
+        if (::linkat(AT_FDCWD, open_file.c_str(), fd, temp_.c_str(), AT_SYMLINK_FOLLOW) != 0) return false;
+        anonymous_temp_ = false;
+    }
     if (::renameat(fd, temp_.c_str(), fd, target_.c_str()) != 0) return false;
     temp_.clear();
     clear();
@@ -144,7 +152,8 @@ bool LinuxPluginFile::commit() {
 
 void LinuxPluginFile::clear() noexcept {
     if (file_ >= 0) ::close(file_);
-    if (parent_ && !temp_.empty()) ::unlinkat(parent_->get(), temp_.c_str(), 0);
+    if (parent_ && !temp_.empty() && !anonymous_temp_) ::unlinkat(parent_->get(), temp_.c_str(), 0);
+    anonymous_temp_ = false;
     file_ = -1;
     parent_.reset();
     temp_.clear();

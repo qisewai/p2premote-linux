@@ -421,7 +421,7 @@ local remote_dir = ""
 local remote_parent = ""
 local remote_entries = {}
 local remote_quick_items = {}
-local remote_list_req = 0
+local browse_request = nil
 
 local queue = {}
 local active = nil -- { id, dir="upload"|"download", name, local_path, remote_dir, fh, total, done, start_ms, last_ui_ms, next_seq, acked_seq, eof, pending_seq, pending_chunk, retry_timer, accepted, sha256, pace_bps, last_token_ms, tokens }
@@ -482,24 +482,61 @@ local function refresh_local(target_path)
     })
 end
 
+local function stop_browse_request()
+    if browse_request and browse_request.timer then
+        p2p.timer.cancel(browse_request.timer)
+    end
+    browse_request = nil
+end
+
+-- Only handshake and directory reads are safe to replay after a missing reply.
+local function start_browse_request(kind, payload, loading, timeout, req)
+    stop_browse_request()
+    local request = { kind = kind, req = req }
+    browse_request = request
+    update_ui({ remote_info = { text = loading } })
+    local attempts = 0
+    local function send_or_timeout()
+        if browse_request ~= request then return end
+        if attempts == 3 then
+            browse_request = nil
+            update_ui({ remote_info = { text = timeout .. "。点击“刷新”重试。" } })
+            return
+        end
+        attempts = attempts + 1
+        request.timer = p2p.timer.after(4000, send_or_timeout)
+        p2p.channel.send(kind, payload)
+    end
+    send_or_timeout()
+end
+
 local function request_remote_list(path, child)
     if not peer_ready then
         set_status("正在等待远端文件传输插件就绪…")
         return
     end
     req_seq = req_seq + 1
-    remote_list_req = req_seq
-    if child and child ~= "" then
-        send_json("list_req", { req = req_seq, dir = path, child = child })
+    local query = child and { req = req_seq, dir = path, child = child }
+        or { req = req_seq, path = path }
+    start_browse_request("list_req", p2p.json.encode(query), "正在读取远端目录…",
+        "远端目录读取超时", req_seq)
+end
+
+local function refresh_remote()
+    if not peer_ready then
+        start_browse_request("hello", "1", "正在连接远端文件传输插件…",
+            "远端文件传输插件未响应，请检查远端插件和接收模式")
+    elseif remote_dir ~= "" then
+        request_remote_list(remote_dir)
     else
-        send_json("list_req", { req = req_seq, path = path })
+        start_browse_request("roots_req", "{}", "正在获取远端磁盘…", "远端磁盘列表读取超时")
     end
 end
 
 local function set_transfer_buttons(busy)
     update_ui({
-        upload_btn = { enabled = (not busy) and peer_ready },
-        download_btn = { enabled = (not busy) and peer_ready },
+        upload_btn = { enabled = (not busy) and peer_ready and remote_dir ~= "" },
+        download_btn = { enabled = (not busy) and peer_ready and remote_dir ~= "" },
         cancel_btn = { enabled = busy }
     })
 end
@@ -815,6 +852,7 @@ end
 
 local function handle_dialog_event(ev)
     if ev.event == "close" and ev.control == "" then
+        stop_browse_request()
         dialog_id = nil
         cancel_transfer("传输窗口已关闭")
         return
@@ -868,7 +906,7 @@ local function handle_dialog_event(ev)
     elseif ctrl == "remote_up" and ev.event == "click" then
         if remote_parent ~= "" then request_remote_list(remote_parent) end
     elseif ctrl == "remote_refresh" and ev.event == "click" then
-        if remote_dir ~= "" then request_remote_list(remote_dir) end
+        refresh_remote()
     elseif ctrl == "remote_mkdir" and ev.event == "click" then
         local name = trim(ev.text)
         if name ~= "" and remote_dir ~= "" and peer_ready then
@@ -959,9 +997,9 @@ end
 
 local function open_transfer_dialog()
     if dialog_id then
-        -- Bring existing state up to date by reopening or refreshing.
+        update_ui({activate = true})
         refresh_local(local_dir)
-        if peer_ready and remote_dir ~= "" then request_remote_list(remote_dir) end
+        if not browse_request then refresh_remote() end
         return
     end
 
@@ -1053,7 +1091,7 @@ local function open_transfer_dialog()
                                     type = "hbox",
                                     spacing = 6,
                                     children = {
-                                        { type = "input", id = "remote_path", text = remote_dir, placeholder = "等待远端连接…", stretch = 1 },
+                                        { type = "input", id = "remote_path", text = remote_dir, placeholder = "输入远端路径后回车…", stretch = 1 },
                                         { type = "button", id = "remote_go", text = "前往" }
                                     }
                                 },
@@ -1065,7 +1103,7 @@ local function open_transfer_dialog()
                                     multi_select = true,
                                     stretch = 1
                                 },
-                                { type = "label", id = "remote_info", text = "远端：正在连接…", muted = true }
+                                { type = "label", id = "remote_info", text = "正在打开远端文件列表…", muted = true, wrap = true }
                             }
                         }
                     }
@@ -1074,8 +1112,8 @@ local function open_transfer_dialog()
                     type = "hbox",
                     spacing = 8,
                     children = {
-                        { type = "button", id = "upload_btn", text = "上传到远端 →", primary = true, enabled = peer_ready },
-                        { type = "button", id = "download_btn", text = "← 下载到本机", primary = true, enabled = peer_ready },
+                        { type = "button", id = "upload_btn", text = "上传到远端 →", primary = true, enabled = false },
+                        { type = "button", id = "download_btn", text = "← 下载到本机", primary = true, enabled = false },
                         { type = "spacer" },
                         { type = "button", id = "cancel_btn", text = "取消传输", enabled = false }
                     }
@@ -1096,21 +1134,17 @@ local function open_transfer_dialog()
     if not dialog_id then return end
 
     if initial_local ~= "" then refresh_local(initial_local) end
-    if peer_ready then
-        send_json("roots_req", {})
-    else
-        p2p.channel.send("hello", "1")
-    end
+    refresh_remote()
 end
 
 p2p.session.on("connected", function()
     p2p.ui.add_menu({menu = "tools", label = "文件传输…", order = 10, on_click = open_transfer_dialog})
-    p2p.channel.send("hello", "1")
 end)
 
 p2p.timer.every(500, adapt_transfer_rate)
 
 p2p.session.on("disconnected", function()
+    stop_browse_request()
     peer_ready = false
     cancel_transfer("连接已断开")
     dialog_id = nil
@@ -1118,9 +1152,36 @@ end)
 
 p2p.channel.on_message(function(kind, payload)
     if kind == "ready" then
+        if peer_ready then return end
         peer_ready = true
-        set_transfer_buttons(active ~= nil)
-        if dialog_id then send_json("roots_req", {}) end
+        if dialog_id then refresh_remote() end
+        return
+    elseif kind == "unavailable" then
+        if not dialog_id then return end
+        local reasons = {
+            no_user_logged_in = "远端当前无人登录桌面，无法访问用户文件",
+            desktop_locked = "远端桌面已锁屏，请解锁后重试",
+            plugin_disabled = "远端用户已停用文件传输插件",
+            agent_offline = "远端用户态服务暂不可用，请稍后重试",
+            user_logged_out = "远端用户已注销，传输已中止",
+            restricted_host = "当前远端接收模式不支持文件传输，请使用登录用户的普通接收模式。"
+        }
+        if not browse_request and not active and not peer_ready and payload ~= "user_logged_out" then return end
+        stop_browse_request()
+        local reason = reasons[payload]
+            or "远端未加载文件传输插件，请检查插件是否已安装并启用。"
+        peer_ready = false
+        remote_dir, remote_parent, remote_entries, remote_quick_items = "", "", {}, {}
+        if active then finish_active(false, reason) end
+        set_transfer_buttons(false)
+        update_ui({
+            file_transfer_error = reason,
+            remote_info = { text = reason },
+            remote_path = { text = "" },
+            remote_up = { enabled = false },
+            remote_quick = { items = remote_quick_items, selected = "" },
+            remote_table = { rows = {} }
+        })
         return
     end
 
@@ -1154,26 +1215,32 @@ p2p.channel.on_message(function(kind, payload)
     if type(msg) ~= "table" then return end
 
     if kind == "roots_res" then
+        if not browse_request or browse_request.kind ~= "roots_req" then return end
+        stop_browse_request()
         remote_quick_items = build_quick_items(msg.home, msg.roots)
-        local initial_remote = (msg.home and (msg.home.desktop or msg.home.home))
-            or (msg.roots and msg.roots[1] and msg.roots[1].path) or ""
+        local initial_remote = remote_quick_items[1] and remote_quick_items[1].value or ""
+        if type(msg.home) == "table" and trim(msg.home.desktop) == "" and trim(msg.home.home) ~= "" then
+            initial_remote = msg.home.home
+        end
         update_ui({
-            remote_quick = { items = remote_quick_items, selected = initial_remote },
-            upload_btn = { enabled = active == nil },
-            download_btn = { enabled = active == nil }
+            remote_quick = { items = remote_quick_items, selected = initial_remote }
         })
         if initial_remote ~= "" then
             request_remote_list(initial_remote)
+        else
+            update_ui({ remote_info = { text = "远端没有返回可浏览的位置，可输入路径或点击“刷新”。" } })
         end
     elseif kind == "list_res" then
-        if msg.req ~= remote_list_req then return end
+        if not browse_request or browse_request.kind ~= "list_req" or msg.req ~= browse_request.req then return end
+        stop_browse_request()
         if not msg.ok then
-            set_status("远端目录读取失败：" .. (msg.err or "未知错误"))
+            update_ui({ remote_info = { text = "远端目录读取失败：" .. (msg.err or "未知错误") } })
             return
         end
         remote_dir = msg.path or ""
         remote_parent = msg.parent or ""
         remote_entries = msg.entries or {}
+        set_transfer_buttons(active ~= nil)
         local info = string.format("远端：%d 项%s", #remote_entries, msg.truncated and "（已截断）" or "")
         update_ui({
             remote_path = { text = remote_dir },

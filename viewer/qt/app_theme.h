@@ -2,6 +2,7 @@
 
 #include "app_settings.h"
 
+#include <QAbstractButton>
 #include <QColor>
 #include <QString>
 
@@ -38,4 +39,13 @@ public:
     static const ThemePalette& current();
     static QString buildStyleSheet(const ThemePalette& p);
     static void apply(const AppSettingsData& settings);
+};
+
+class ToggleSwitch final : public QAbstractButton {
+public:
+    explicit ToggleSwitch(QWidget* parent = nullptr);
+
+protected:
+    bool event(QEvent* event) override;
+    void paintEvent(QPaintEvent* event) override;
 };

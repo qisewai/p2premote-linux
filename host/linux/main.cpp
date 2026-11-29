@@ -47,6 +47,8 @@ int main(int argc, char** argv) {
     using namespace p2premote::linux_host;
 
     if (argc == 2 && std::string_view(argv[1]) == "--capture-desktop-audio") return RunDesktopAudioCapture();
+    if (argc == 2 && std::string_view(argv[1]) == "--enable-port-forward") return SetServicePortForward(true);
+    if (argc == 2 && std::string_view(argv[1]) == "--disable-port-forward") return SetServicePortForward(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-service") return ManageHostService(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-service") return ManageHostService(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-cloud-service") {

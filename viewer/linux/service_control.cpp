@@ -1,3 +1,4 @@
+#include "../qt/app_settings.h"
 #include "../qt/service_control.h"
 #include "appimage.h"
 
@@ -256,6 +257,10 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
             !config.installation_id.isEmpty() && !config.device_id.isEmpty()) {
             payload = cloudCredentials(config);
         }
+        if (enabled && !AppSettings::portForwardEnabled()) payload.prepend("port-forward=disabled\n");
+        break;
+    case HostConfigUpdate::port_forward:
+        command = enabled ? QStringLiteral("--enable-port-forward") : QStringLiteral("--disable-port-forward");
         break;
     case HostConfigUpdate::lan:
         command = enabled ? QStringLiteral("--enable-service") : QStringLiteral("--disable-service");

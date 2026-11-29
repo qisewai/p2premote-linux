@@ -23,6 +23,7 @@ namespace p2premote {
 
 class PluginHost;
 class PluginOverlays;
+class WinUserPluginBridge;
 
 class MiniRtcCall final {
 public:
@@ -52,6 +53,12 @@ public:
     void SetPluginsConnected(bool connected) noexcept;
     void ProbeWorkspace() noexcept;
     PluginHost* Plugins() const noexcept { return plugins_.get(); }
+    using TunnelReceiver = std::function<void(std::string_view frame)>;
+    bool TunnelSupported() const noexcept {
+        return tunnel_registered_.load() && tunnel_transport_.load() && !diagnostics_ && allow_input_;
+    }
+    bool SendTunnelFrame(std::string_view frame) noexcept;
+    void SetTunnelReceiver(TunnelReceiver receiver);
     bool HasFrame() const;
     std::optional<DecodedFrame> TakeFrame();
     std::uint64_t ReplacedFrames() const;
@@ -81,7 +88,14 @@ private:
     std::mutex audio_mutex_;
     AudioReceiver audio_receiver_;
     std::unique_ptr<PluginHost> plugins_;
+    std::unique_ptr<WinUserPluginBridge> user_plugin_bridge_;
     std::atomic_bool plugin_transport_{};
+    std::atomic_bool tunnel_registered_{};
+    std::atomic_bool tunnel_transport_{};
+    std::atomic_bool tunnel_send_closed_{};
+    std::mutex tunnel_send_mutex_;
+    std::mutex tunnel_recv_mutex_;
+    TunnelReceiver tunnel_receiver_;
     std::atomic_bool workspace_peer_{};
     std::atomic_bool workspace_running_{};
     std::atomic_bool workspace_reply_pending_{};

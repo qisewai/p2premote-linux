@@ -67,7 +67,7 @@ public:
         Enqueue(std::move(event));
     }
 
-    void SetDesktopInput(DesktopInput* desktop) {
+    void SetDesktopInput(DesktopInputSink* desktop) {
         const std::lock_guard lock(mutex_);
         desktop_ = desktop;
     }
@@ -125,7 +125,7 @@ private:
     std::mutex mutex_;
     std::vector<StreamEvent> events_;
     std::optional<InputPacket> motion_;
-    DesktopInput* desktop_{};
+    DesktopInputSink* desktop_{};
     InputReceiveState desktop_input_state_;
 };
 

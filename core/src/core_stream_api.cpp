@@ -1,8 +1,11 @@
 #include "core_api_internal.h"
 #include "direct_signal.h"
 #include "plugin_settings.h"
+#include "tcp_tunnel.h"
 #include "viewer_input.h"
 #include "qpc.h"
+#include "service_worker_api.h"
+#include "win_desktop_capture.h"
 
 #include <commctrl.h>
 #include <objbase.h>
@@ -173,6 +176,7 @@ struct p2p_stream {
     std::deque<PluginUiCommand> ui_commands;
     PluginUiCommand current_ui_command;
     AgentSummary current_agent_summary;
+    std::vector<TunnelRuleSnapshot> tunnel_rules;
 };
 
 namespace {
@@ -345,6 +349,37 @@ int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* opt
 
 int32_t p2p_stream_resize(p2p_stream* stream, int32_t drawable) {
     return Guard([&] { Required(stream).Resize(drawable != 0); });
+}
+
+int32_t p2p_service_capture_console(const wchar_t* channel, int32_t monitor_index) {
+    return Guard([&] {
+        if (!channel || !RunConsoleCapture(channel, monitor_index)) {
+            throw std::runtime_error("无法为当前控制台打开桌面采集通道");
+        }
+    });
+}
+
+int32_t p2p_service_start_console_host(p2p_stream* stream) {
+    return Guard([&] {
+        auto& state = Required(stream);
+        state.session.UseConsoleCapture();
+        state.session.Start(nullptr, nullptr, StreamFrameRate::fps60);
+        state.SyncState();
+    });
+}
+
+int32_t p2p_service_attach_console_capture(p2p_stream* stream, const wchar_t** channel) {
+    bool attached{};
+    const auto result = Guard([&] {
+        auto& destination = Required(channel);
+        destination = Required(stream).session.AttachConsoleCapture();
+        attached = destination != nullptr;
+    });
+    return result == P2P_OK && !attached ? P2P_PENDING : result;
+}
+
+int32_t p2p_service_detach_console_capture(p2p_stream* stream) {
+    return Guard([&] { Required(stream).session.DetachConsoleCapture(); });
 }
 
 int32_t p2p_stream_display_changed(p2p_stream* stream) {
@@ -668,5 +703,69 @@ int32_t p2p_stream_export_csv(p2p_stream* stream, const wchar_t* file) {
     return Guard([&] {
         if (!file || !*file) throw std::invalid_argument("缺少 CSV 文件路径");
         Required(stream).session.ExportCsv(file);
+    });
+}
+
+int32_t p2p_stream_tunnel_supported(const p2p_stream* stream) {
+    return stream && !stream->host && stream->session.TunnelSupported() ? 1 : 0;
+}
+
+uint32_t p2p_stream_tunnel_add(p2p_stream* stream, uint16_t local_port, uint16_t remote_port,
+    const char* label, uint16_t* assigned_local_port) {
+    return p2p_stream_tunnel_add_at(stream, "127.0.0.1", local_port, "127.0.0.1", remote_port, label, assigned_local_port);
+}
+
+uint32_t p2p_stream_tunnel_add_at(p2p_stream* stream, const char* listen_address, uint16_t local_port,
+    const char* target_address, uint16_t remote_port, const char* label, uint16_t* assigned_local_port) {
+    uint32_t id{};
+    const auto status = Guard([&] {
+        auto& state = Required(stream);
+        std::string error;
+        id = state.session.AddTunnelRule(local_port, remote_port, label ? label : "", &error,
+            assigned_local_port, listen_address ? listen_address : "", target_address ? target_address : "");
+        if (!id) throw std::runtime_error(error.empty() ? "添加端口转发规则失败" : error);
+    });
+    return status == P2P_OK ? id : 0;
+}
+
+int32_t p2p_stream_tunnel_remove(p2p_stream* stream, uint32_t rule_id) {
+    return Guard([&] {
+        if (!Required(stream).session.RemoveTunnelRule(rule_id)) {
+            throw std::invalid_argument("未找到指定的端口转发规则");
+        }
+    });
+}
+
+size_t p2p_stream_tunnel_read(p2p_stream* stream) {
+    if (!stream) return 0;
+    stream->tunnel_rules = stream->session.TunnelRules();
+    return stream->tunnel_rules.size();
+}
+
+int32_t p2p_stream_tunnel_addresses(const p2p_stream* stream, size_t index, const char** listen_address,
+    const char** target_address) {
+    if (!stream || index >= stream->tunnel_rules.size() || !listen_address || !target_address) return P2P_ERROR;
+    const auto& rule = stream->tunnel_rules[index];
+    *listen_address = rule.listen_address.c_str();
+    *target_address = rule.target_address.c_str();
+    return P2P_OK;
+}
+
+int32_t p2p_stream_tunnel_item(const p2p_stream* stream, size_t index, p2p_tunnel_rule_v2* item) {
+    return Guard([&] {
+        const auto& state = Required(stream);
+        auto& out = Required(item);
+        if (index >= state.tunnel_rules.size()) throw std::out_of_range("端口转发规则索引越界");
+        const auto& rule = state.tunnel_rules[index];
+        out = {};
+        out.id = rule.id;
+        out.local_port = rule.local_port;
+        out.remote_port = rule.remote_port;
+        out.active_connections = rule.active_connections;
+        out.bytes_sent = rule.bytes_sent;
+        out.bytes_received = rule.bytes_received;
+        out.listening = rule.listening ? 1 : 0;
+        out.label = rule.label.c_str();
+        out.last_error = rule.last_error.c_str();
     });
 }

@@ -1,10 +1,13 @@
+#include "port_forward_policy.h"
 #include "viewer_session.h"
 #include "audio.h"
 
 #include "minirtc_desktop_video.h"
 #include "plugin_host.h"
+#include "tcp_tunnel.h"
 
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/tunnel_protocol.h>
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -54,6 +57,15 @@ constexpr char cursor_stream[] = "cursor";
 constexpr char plugin_stream[] = "plugin";
 constexpr char desktop_audio_stream[] = "desktop_audio";
 constexpr char microphone_stream[] = "mic_audio";
+
+bool hasSdpChannel(const QString& sdp, const char* channel) {
+    const QString suffix = QStringLiteral(" name:") + QString::fromLatin1(channel);
+    for (const auto& entry : sdp.split(u'\n', Qt::SkipEmptyParts)) {
+        const auto line = entry.trimmed();
+        if (line.startsWith(QStringLiteral("a=ssrc:")) && line.endsWith(suffix)) return true;
+    }
+    return false;
+}
 
 QByteArray authenticationMac(const QByteArray& key, const QByteArray& message) {
     return QMessageAuthenticationCode::hash(message, key, QCryptographicHash::Sha256).toHex();
@@ -174,6 +186,39 @@ ViewerSession::~ViewerSession() {
     statusChanged = {};
     clearReconnect();
     stop({});
+    tunnel_.reset();
+}
+
+bool ViewerSession::tunnelSupported() const {
+    return state_ == State::streaming && !diagnostics_ && control_allowed_ && tunnel_channel_ && tunnel_ && tunnel_->Enabled();
+}
+
+std::uint32_t ViewerSession::addTunnelRule(std::uint16_t local_port, std::uint16_t remote_port,
+    const QString& label, QString* error, std::uint16_t* assigned_port,
+    std::string listen_address, std::string target_address) {
+    if (diagnostics_ || !control_allowed_) {
+        if (error) *error = QStringLiteral("当前会话模式不支持端口转发");
+        return 0;
+    }
+    if (!tunnel_channel_ || !tunnel_) {
+        if (error) *error = QStringLiteral("当前远端尚未就绪或不支持原生端口转发");
+        return 0;
+    }
+    std::string err;
+    const auto utf8_label = label.toUtf8();
+    const std::uint32_t id = tunnel_->AddForwardRule(local_port, remote_port,
+        std::string(utf8_label.constData(), utf8_label.size()), assigned_port, &err,
+        std::move(listen_address), std::move(target_address));
+    if (id == 0 && error) *error = QString::fromUtf8(err);
+    return id;
+}
+
+bool ViewerSession::removeTunnelRule(std::uint32_t rule_id) {
+    return tunnel_ && tunnel_->RemoveForwardRule(rule_id);
+}
+
+std::vector<p2premote::TunnelRuleSnapshot> ViewerSession::tunnelRules() const {
+    return tunnel_ ? tunnel_->Rules() : std::vector<p2premote::TunnelRuleSnapshot>{};
 }
 
 void ViewerSession::open(const QString& host, quint16 port, const QString& code) {
@@ -277,6 +322,7 @@ void ViewerSession::clearReconnect() {
 
 void ViewerSession::teardownTransport() {
     ++generation_;
+    tunnel_recv_generation_.store(0, std::memory_order_release);
     timeout_.stop();
     plugin_timer_.stop();
     ws_ping_timer_.stop();
@@ -303,7 +349,7 @@ void ViewerSession::teardownTransport() {
     diagnostics_ = false;
     cloud_.reset();
     cloud_device_.clear();
-    plugin_channel_ = plugin_ready_ = false;
+    plugin_channel_ = plugin_ready_ = tunnel_channel_ = false;
     workspace_attempts_ = 0;
     workspace_retry_.invalidate();
     input_send_.Reset();
@@ -317,6 +363,11 @@ void ViewerSession::teardownTransport() {
     ice_path_ = P2P_ICE_UNKNOWN;
     ice_protocol_.clear();
     srtp_active_ = false;
+    {
+        const std::lock_guard lock(tunnel_send_mutex_);
+        tunnel_send_active_ = false;
+    }
+    if (tunnel_) tunnel_->SetTransport({}, false);
     if (peer_) {
         api_->destroy(&peer_);
         peer_ = nullptr;
@@ -340,6 +391,7 @@ void ViewerSession::stop(const QString& status) {
     lan_key_.clear();
     state_ = State::idle;
     teardownTransport();
+    tunnel_.reset();
     if (statusChanged) statusChanged(status);
 }
 
@@ -535,12 +587,18 @@ bool ViewerSession::startPeer() {
     params.on_receive_audio_buffer = diagnostics_ ? nullptr : receiveAudio;
     params.on_receive_data_buffer = receiveData;
 
+    if (!diagnostics_ && control_allowed_ && !tunnel_) {
+        tunnel_ = std::make_unique<p2premote::TcpTunnelEndpoint>(
+            p2premote::TcpTunnelEndpoint::Mode::viewer, p2premote::TcpTunnelEndpoint::SendFrame{},
+            p2premote::TcpTunnelEndpoint::OnChange{}, p2premote::PortForwardPolicy(false));
+    }
     peer_ = api_->create(&params);
     return peer_ && (diagnostics_ || (api_->add_video(peer_, video_stream) == 0
         && api_->add_data(peer_, control_stream, true) == 0
         && api_->add_data(peer_, pointer_stream, false) == 0
         && api_->add_data(peer_, cursor_stream, true) == 0 && AddAudioStream(peer_, microphone_stream) == 0))
         && (!(control_allowed_ || diagnostics_) || api_->add_data(peer_, plugin_stream, true) == 0)
+        && ((diagnostics_ || !control_allowed_) || api_->add_data(peer_, p2premote::tunnel_channel_name, true) == 0)
         && api_->init(peer_, sendSignal, context_.get()) == 0
         && api_->join(peer_, "host") == 0;
 }
@@ -580,6 +638,7 @@ void ViewerSession::receiveSignal(const QByteArray& data) {
         }
         const auto expires = QDateTime::currentSecsSinceEpoch() + 600;
         plugin_channel_ = (control_allowed_ || diagnostics_) && sdp.contains(QStringLiteral(" name:plugin"));
+        tunnel_channel_ = !diagnostics_ && control_allowed_ && hasSdpChannel(sdp, p2premote::tunnel_channel_name);
         QJsonArray ice;
         if (cloud_) {
             for (const auto& item : cloud_->ice_servers) {
@@ -656,6 +715,18 @@ void ViewerSession::startStreaming() {
             false, overlay_, diagnostics_);
         plugins_->SetConnected(true);
         plugin_timer_.start();
+    }
+    if (tunnel_channel_ && tunnel_ && peer_) {
+        {
+            const std::lock_guard lock(tunnel_send_mutex_);
+            tunnel_send_active_ = true;
+        }
+        tunnel_recv_generation_.store(generation_, std::memory_order_release);
+        tunnel_->SetTransport([this](std::string_view bytes) {
+            const std::lock_guard lock(tunnel_send_mutex_);
+            if (!tunnel_send_active_ || !peer_) return false;
+            return api_->send_reliable(peer_, bytes.data(), bytes.size(), p2premote::tunnel_channel_name) == 0;
+        }, true);
     }
     applyMediaSettings();
     if (canControl()) sendCursorReady();
@@ -784,6 +855,13 @@ void ViewerSession::receiveData(const char* data, size_t size, const char*, size
     if (!data || !source || size > max_frame_bytes || source_size > 32) return;
     auto& peer = *static_cast<PeerContext*>(context);
     const QByteArray label(source, source_size);
+    if (label == p2premote::tunnel_channel_name) {
+        if (peer.session.tunnel_recv_generation_.load(std::memory_order_acquire) == peer.generation &&
+            peer.session.tunnel_) {
+            peer.session.tunnel_->ReceiveFrame(std::string_view(data, size));
+        }
+        return;
+    }
     if (label != control_stream && label != plugin_stream && label != cursor_stream) return;
     if (label == cursor_stream && size > linux_cursor_max_packet) return;
     QMetaObject::invokeMethod(&peer.session, [&session = peer.session, generation = peer.generation,

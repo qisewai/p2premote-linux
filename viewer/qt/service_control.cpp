@@ -1,3 +1,4 @@
+#include "app_settings.h"
 #include "service_control.h"
 
 #include "../../host/service_protocol.h"
@@ -137,7 +138,10 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     case HostConfigUpdate::lan: obj.insert(QStringLiteral("update"), QStringLiteral("lan")); break;
     case HostConfigUpdate::cloud: obj.insert(QStringLiteral("update"), QStringLiteral("cloud")); break;
     case HostConfigUpdate::monitor: obj.insert(QStringLiteral("update"), QStringLiteral("monitor")); break;
-    case HostConfigUpdate::install: break;
+    case HostConfigUpdate::install:
+        obj.insert(QStringLiteral("port_forward_enabled"), AppSettings::portForwardEnabled());
+        break;
+    case HostConfigUpdate::port_forward:
     case HostConfigUpdate::unattended:
     case HostConfigUpdate::upgrade:
         return false;
@@ -197,6 +201,8 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
                        : runElevatedAndWait(serviceExePath(), L"--disable-cloud", error);
     case HostConfigUpdate::unattended:
         return runElevatedAndWait(serviceExePath(), enabled ? L"--enable-unattended" : L"--disable-unattended", error);
+    case HostConfigUpdate::port_forward:
+        return runElevatedAndWait(serviceExePath(), enabled ? L"--enable-port-forward" : L"--disable-port-forward", error);
     case HostConfigUpdate::upgrade:
         return runElevatedAndWait(serviceExePath(), L"--upgrade", error);
     case HostConfigUpdate::lan:

@@ -2,7 +2,6 @@
 param(
     [string]$VcpkgRoot,
     [string]$MiniRtcDir,
-    [string]$GhosttyVtDir,
     [string]$BuildDirectory,
     [string]$OutputDirectory
 )
@@ -106,13 +105,6 @@ try {
         }
     }
 
-    if (!$GhosttyVtDir) { $GhosttyVtDir = $cache['P2PREMOTE_GHOSTTY_VT_DIR'] }
-    if (!$GhosttyVtDir) { $GhosttyVtDir = Join-Path $repo 'out\ghostty-vt\ghostty-vt-1.0.1-x86_64-windows-gnu' }
-    $GhosttyVtDir = Get-FullPath $GhosttyVtDir
-    if (!(Test-Path -LiteralPath (Join-Path $GhosttyVtDir 'lib\cmake\ghostty-vt\ghostty-vt-config.cmake') -PathType Leaf)) {
-        throw "libghostty-vt was not found in $GhosttyVtDir. See README.md or pass -GhosttyVtDir."
-    }
-
     Enter-BuildEnvironment $cache
     $env:VCPKG_ROOT = $vcpkgDirectory
     $cmakeCommand = Get-Command cmake.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -126,11 +118,11 @@ try {
     try {
         Write-Host '[1/3] Configuring and building Windows x64 Release'
         Invoke-CMake @('--preset', 'windows-x64-qt', '-B', $build,
-            "-DP2PREMOTE_MINIRTC_DIR=$MiniRtcDir", "-DP2PREMOTE_GHOSTTY_VT_DIR=$GhosttyVtDir")
+            "-DP2PREMOTE_MINIRTC_DIR=$MiniRtcDir")
         Invoke-CMake @('--build', $build, '--config', 'Release', '--target',
-            'p2premote_qt', 'p2premote', 'p2premote_service', 'p2p_cli', 'p2premote_mcp')
+            'p2premote_qt', 'p2premote_service', 'p2p_cli', 'p2premote_mcp')
 
-        Write-Host '[2/3] Installing the clients and runtime dependencies'
+        Write-Host '[2/3] Installing the client and runtime dependencies'
         [void][IO.Directory]::CreateDirectory($output)
         $output = (Resolve-Path -LiteralPath $output).ProviderPath
         $scratchName = '.p2premote-package-' + [guid]::NewGuid().ToString('N')
@@ -139,10 +131,10 @@ try {
         [void][IO.Directory]::CreateDirectory($stage)
         Invoke-CMake @('--install', $build, '--config', 'Release', '--prefix', $stage)
         foreach ($file in @(
-            'p2premote_qt.exe', 'p2premote.exe', 'p2premote_service.exe', 'p2premote_core.dll', 'p2premote_minirtc.dll', 'p2premote_mcp.exe', 'p2p-cli.exe',
+            'p2premote_qt.exe', 'p2premote_service.exe', 'p2premote_core.dll', 'p2premote_minirtc.dll', 'p2premote_mcp.exe', 'p2p-cli.exe',
             'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll', 'platforms\qwindows.dll',
-            'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'ghostty-vt.dll',
-            'licenses\ghostty-vt.txt', 'lua-notice.html', 'plugins\remote-terminal\main.lua', 'plugins\ai-agent\main.lua'
+            'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
+            'lua-notice.html', 'plugins\port-forward\main.lua'
         )) {
             if (!(Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) {
                 throw "The portable installation is missing $file."

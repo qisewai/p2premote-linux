@@ -19,13 +19,20 @@ namespace p2premote {
 
 class LatencyTrace;
 
-class DesktopInput {
+class DesktopInputSink {
+public:
+    virtual ~DesktopInputSink() = default;
+    virtual void Submit(const InputPacket& packet) = 0;
+    virtual void Submit(InputCommand command) = 0;
+};
+
+class DesktopInput final : public DesktopInputSink {
 public:
     explicit DesktopInput(HMONITOR monitor, LatencyTrace* trace = nullptr);
-    ~DesktopInput();
+    ~DesktopInput() override;
 
-    void Submit(const InputPacket& input);
-    void Submit(InputCommand command);
+    void Submit(const InputPacket& input) override;
+    void Submit(InputCommand command) override;
     bool DragRecentlyActive() const noexcept;
 
 private:

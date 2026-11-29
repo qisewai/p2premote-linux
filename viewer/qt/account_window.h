@@ -19,7 +19,6 @@ class QFrame;
 class QLabel;
 class QLineEdit;
 class QListWidget;
-class QMessageBox;
 class QProgressBar;
 class QPushButton;
 class QStackedWidget;
@@ -29,7 +28,6 @@ class QVBoxLayout;
 class DeviceHeroWidget;
 class SettingsDialog;
 class TitleBar;
-class HostSession;
 class ToggleSwitch;
 class UpdateClient;
 
@@ -69,6 +67,7 @@ private:
     void restore();
     void quit();
     void openSettings();
+    bool port_forward_update_pending_{};
     void setStatus(const QString& text, bool persistent = false);
     void updateControls();
     void updateLocalPage();
@@ -95,9 +94,8 @@ private:
     void editLanAccessCode();
     void copyLanConnectionInfo();
     void openLanConnectDialog();
-    void connectSelectedDevice(bool diagnostics = false);
-    void stopAgentDiagnostics();
-    void openAgentAudit();
+    bool canConnectSelectedDevice() const;
+    void connectSelectedDevice(DeviceAction action = DeviceAction::desktop);
     void refreshServiceStatus();
 #if defined(Q_OS_LINUX)
     void changeLinuxHostService(bool enabled, QString code = {});
@@ -106,6 +104,7 @@ private:
     bool installOrUpdateHostService(HostConfigUpdate update, bool enable_lan, bool enable_cloud, QString* error);
 #endif
     void closeSessions();
+    void closeCloudSessions();
     void initUpdater(QWidget* banner_parent, QVBoxLayout* right_layout);
     void refreshUpdateBanner();
     bool isRemoteSessionBusy() const;
@@ -124,6 +123,8 @@ private:
     std::uint16_t lan_host_port_{P2P_LAN_DEFAULT_PORT};
     bool lan_code_visible_{true};
 
+    DeviceSessions device_sessions_;
+    void showDesktop(DeviceSession* session);
     QPointer<RemoteWindow> viewer_;
     QPointer<SettingsDialog> settings_dialog_;
     TitleBar* title_bar_{};
@@ -179,9 +180,10 @@ private:
 
     // Remote detail page widgets
     QLabel *detail_status_pill_{}, *detail_name_{};
-    QPushButton* detail_more_btn_{};
     DeviceHeroWidget* hero_widget_{};
-    QPushButton *strip_btn_1_{}, *strip_btn_2_{}, *strip_btn_3_{};
+    QPushButton *file_transfer_btn_{}, *port_forward_btn_{}, *remove_device_btn_{};
+    bool file_transfer_enabled_{};
+    bool port_forward_enabled_{};
 
     // Login popup menu widgets
     QFrame* login_popup_{};
@@ -197,17 +199,6 @@ private:
     QAction* tray_lan_allow_{};
 #if defined(Q_OS_WIN)
     QPushButton* upgrade_service_{};
-    void updateForegroundHost(const HostServiceInfo& info);
-    void stopForegroundHost();
-    std::uint32_t clearAgentApproval();
-    void showAgentApproval(std::uint32_t id, int tool, std::uint64_t generation, void* monitor);
-    std::unique_ptr<HostSession> host_;
-    QString host_lease_, foreground_status_;
-    int foreground_state_{};
-    bool foreground_control_{};
-    std::uint64_t host_generation_{};
-    QPointer<QMessageBox> agent_prompt_;
-    std::uint32_t agent_prompt_id_{};
 #else
     QSocketNotifier* client_notifier_{};
     int client_alive_fd_{-1};

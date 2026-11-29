@@ -3,56 +3,80 @@
 #include "app_settings.h"
 #include "frameless_chrome.h"
 
-#include <QHash>
 #include <QJsonValue>
 #include <QVector>
+
+#include <functional>
 
 class QCheckBox;
 class QComboBox;
 class QLabel;
 class QLineEdit;
-class QListWidget;
 class QPushButton;
 class QScrollArea;
 class QStackedWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
+class QVBoxLayout;
 class UpdateClient;
 
 class SettingsDialog final : public FramelessDialog {
     Q_OBJECT
 
 public:
-    explicit SettingsDialog(QWidget* parent = nullptr, UpdateClient* updater = nullptr);
+    using RegistrationResult = std::function<void(QString)>;
+    using RegistrationWriter = std::function<void(const QString&, p2premote::PluginRegistration, RegistrationResult)>;
+    explicit SettingsDialog(QWidget* parent = nullptr, UpdateClient* updater = nullptr, RegistrationWriter writer = {});
 
 private:
     struct PluginFieldBinding {
         PluginSettingField field;
+        QWidget* row{};
         QWidget* widget{};
         QJsonValue initial;
+        bool reset{};
     };
 
     struct PluginCardBinding {
         QString id;
         QWidget* card{};
-        int nav_row{};
+        QScrollArea* plugin_page{};
+        QVBoxLayout* plugin_layout{};
+        QVBoxLayout* contributed_layout{};
         bool host{};
         QVector<PluginFieldBinding> fields;
     };
 
-    QScrollArea* buildAppearancePage();
-    QScrollArea* buildGeneralPage();
-    QScrollArea* buildStreamAudioPage();
-    QScrollArea* buildPluginsOverviewPage(const QVector<PluginSettingSpec>& plugins);
-    void addPluginCard(const PluginSettingSpec& spec, int nav_row);
-    void showPluginConfig(const QString& id);
+    QScrollArea* buildAppearancePage(bool font_page);
+    QScrollArea* buildWindowPage();
+    QScrollArea* buildAccountPage();
+    QScrollArea* buildUpdatePage();
+    QScrollArea* buildPicturePage();
+    QScrollArea* buildAudioPage();
+    QScrollArea* buildOverlayPage();
+    QTreeWidgetItem* ensureNavItem(const QStringList& path);
+    void addPage(const QStringList& path, QScrollArea* page);
+    QScrollArea* addPluginListEntry(QScrollArea* list, const PluginSettingSpec& plugin);
+    void addPluginCard(const PluginSettingSpec& spec, const PluginSettingsEntry& entry, QScrollArea* plugin_page);
+    void showPage(QTreeWidgetItem* item);
+    void showContent(QWidget* page);
+    void showPluginConfig(qsizetype index);
+    void indexNavigation();
+    void filterNavigation(const QString& query);
+    void updatePluginConditions();
     static QJsonValue fieldValue(const PluginFieldBinding& binding);
+    static void setFieldValue(const PluginFieldBinding& binding, const QJsonValue& value);
     void loadAppControls(const AppSettingsData& data);
     AppSettingsData collectAppSettings() const;
     void previewAppearance();
     bool saveAll();
     void resetAll();
 
-    QListWidget* nav_{};
+    QTreeWidget* nav_{};
+    QLineEdit* search_{};
     QStackedWidget* pages_{};
+    QTreeWidgetItem* extensions_{};
+    QLabel* no_results_{};
     QLabel* save_hint_{};
 
     // Appearance controls
@@ -64,9 +88,11 @@ private:
     QCheckBox* close_to_tray_{};
     QCheckBox* auto_receive_{};
     QLineEdit* default_server_{};
+    QString initial_server_;
 
     // Update controls
     UpdateClient* updater_{};
+    RegistrationWriter write_registration_;
     QCheckBox* auto_check_updates_{};
     QCheckBox* auto_download_updates_{};
     QLineEdit* update_mirror_url_{};
@@ -83,7 +109,5 @@ private:
     QCheckBox* mic_fallback_{};
 
     QVector<PluginCardBinding> plugin_cards_;
-    QHash<int, int> nav_to_page_;
     bool loading_{};
-    bool plugin_reset_{};
 };

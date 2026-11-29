@@ -1,7 +1,9 @@
+#include "port_forward_policy.h"
 #include <p2premote/session_policy.h>
 #include <p2premote/stream_session.h>
 
 #include "audio_engine.h"
+#include "capture_pixels.h"
 #include "cursor_shape.h"
 #include "d3d11_preview.h"
 #include "d3d11_video.h"
@@ -11,11 +13,12 @@
 #include "dxgi_capturer.h"
 #include "minirtc_call.h"
 #include "plugin_host.h"
-#include "plugin_settings.h"
 #include "qpc.h"
 #include "signal_socket.h"
 #include "stream_events.h"
+#include "tcp_tunnel.h"
 #include "video_frame.h"
+#include "win_desktop_channel.h"
 
 #include <algorithm>
 #include <cstring>
@@ -24,6 +27,7 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -33,20 +37,6 @@ namespace {
 
 constexpr ULONGLONG close_grace_ms = 1'000;
 constexpr std::int64_t first_frame_timeout_seconds = 8;
-
-bool DiagnosticsEnabled() {
-    try {
-        const auto root = DefaultPluginSettingsDirectory();
-        if (root.empty()) return false;
-        const PluginSettings settings(root / L"ai-agent.host.json");
-        for (const auto* key : {L"allow_host_access", L"allow_screen_snapshot"}) {
-            const auto value = settings.Get(key);
-            if (value && value.ValueType() == winrt::Windows::Data::Json::JsonValueType::Boolean &&
-                value.GetBoolean()) return true;
-        }
-    } catch (...) {}
-    return false;
-}
 
 struct VideoLimits {
     int width;
@@ -78,47 +68,8 @@ bool NeedsCaptureRateLimit(HMONITOR monitor, unsigned target_fps) {
         || mode.dmDisplayFrequency <= 1 || mode.dmDisplayFrequency > target_fps;
 }
 
-std::pair<int, int> ScaledSize(int width, int height, VideoLimits limits) {
-    const auto scale = std::min({1.0, static_cast<double>(limits.width) / width,
-        static_cast<double>(limits.height) / height});
-    return {std::max(2, static_cast<int>(width * scale) & ~1), std::max(2, static_cast<int>(height * scale) & ~1)};
-}
-
 std::uint8_t ClampByte(int value) noexcept {
     return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
-}
-
-void ConvertBgraToNv12Cpu(const std::uint8_t* src, int src_pitch, int src_w, int src_h,
-    std::uint8_t* dst_y, std::uint8_t* dst_uv, int dst_w, int dst_h) noexcept {
-    const auto map_x = [src_w, dst_w](int x) noexcept {
-        return std::min(src_w - 1, static_cast<int>((static_cast<std::int64_t>(x) * src_w) / dst_w));
-    };
-    const auto map_y = [src_h, dst_h](int y) noexcept {
-        return std::min(src_h - 1, static_cast<int>((static_cast<std::int64_t>(y) * src_h) / dst_h));
-    };
-    for (int y = 0; y < dst_h; ++y) {
-        const auto* row = src + static_cast<std::size_t>(map_y(y)) * src_pitch;
-        auto* out_y = dst_y + static_cast<std::size_t>(y) * dst_w;
-        for (int x = 0; x < dst_w; ++x) {
-            const auto* p = row + static_cast<std::size_t>(map_x(x)) * 4;
-            const int b = p[0], g = p[1], r = p[2];
-            out_y[x] = static_cast<std::uint8_t>(std::clamp(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16, 16, 235));
-        }
-    }
-    for (int y = 0; y < dst_h; y += 2) {
-        const auto* row0 = src + static_cast<std::size_t>(map_y(y)) * src_pitch;
-        const auto* row1 = src + static_cast<std::size_t>(map_y(y + 1)) * src_pitch;
-        auto* out_uv = dst_uv + static_cast<std::size_t>(y / 2) * dst_w;
-        for (int x = 0; x < dst_w; x += 2) {
-            const auto sx0 = static_cast<std::size_t>(map_x(x)) * 4;
-            const auto sx1 = static_cast<std::size_t>(map_x(x + 1)) * 4;
-            const int b = (row0[sx0] + row0[sx1] + row1[sx0] + row1[sx1] + 2) >> 2;
-            const int g = (row0[sx0 + 1] + row0[sx1 + 1] + row1[sx0 + 1] + row1[sx1 + 1] + 2) >> 2;
-            const int r = (row0[sx0 + 2] + row0[sx1 + 2] + row1[sx0 + 2] + row1[sx1 + 2] + 2) >> 2;
-            out_uv[x] = static_cast<std::uint8_t>(std::clamp(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128, 16, 240));
-            out_uv[x + 1] = static_cast<std::uint8_t>(std::clamp(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128, 16, 240));
-        }
-    }
 }
 
 void ConvertNv12ToBgraCpu(const DecodedFrame& frame, std::vector<std::uint8_t>& bgra) {
@@ -139,118 +90,19 @@ void ConvertNv12ToBgraCpu(const DecodedFrame& frame, std::vector<std::uint8_t>& 
     }
 }
 
-class CapturePixels {
-public:
-    explicit CapturePixels(ID3D11Device* device) : device_(device) { device->GetImmediateContext(context_.put()); }
-    ~CapturePixels() {
-        staging_ = nullptr;
-        ResetGpuNv12();
-        context_->ClearState();
-        context_->Flush();
-    }
-
-    void ResetGpuNv12() noexcept {
-        gpu_nv12_ = nullptr;
-        staging_nv12_ = nullptr;
-        nv12_width_ = nv12_height_ = 0;
-    }
-
-    std::shared_ptr<Nv12Frame> ConvertNv12OnGpu(const CapturedFrame& frame,
-        D3d11VideoConverter& converter, int output_width, int output_height) {
-        if (nv12_width_ != output_width || nv12_height_ != output_height || !gpu_nv12_ || !staging_nv12_) {
-            ResetGpuNv12();
-            const D3D11_TEXTURE2D_DESC gpu_desc{static_cast<UINT>(output_width), static_cast<UINT>(output_height),
-                1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
-            winrt::check_hresult(device_->CreateTexture2D(&gpu_desc, nullptr, gpu_nv12_.put()));
-            const D3D11_TEXTURE2D_DESC staging_desc{static_cast<UINT>(output_width), static_cast<UINT>(output_height),
-                1, 1, DXGI_FORMAT_NV12, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
-            winrt::check_hresult(device_->CreateTexture2D(&staging_desc, nullptr, staging_nv12_.put()));
-            nv12_width_ = output_width;
-            nv12_height_ = output_height;
-        }
-        const RECT destination{0, 0, output_width, output_height};
-        converter.Blit(frame.texture.get(), 0, frame.metadata.width, frame.metadata.height, gpu_nv12_.get(), destination);
-        context_->CopyResource(staging_nv12_.get(), gpu_nv12_.get());
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        winrt::check_hresult(context_->Map(staging_nv12_.get(), 0, D3D11_MAP_READ, 0, &mapped));
-        auto output = Nv12Frame::Create(output_width, output_height);
-        const auto row_pitch = static_cast<std::size_t>(mapped.RowPitch);
-        const auto width = static_cast<std::size_t>(output_width);
-        const auto height = static_cast<std::size_t>(output_height);
-        const bool valid_pitch = row_pitch >= width;
-        if (valid_pitch) {
-            const auto* src_y = static_cast<const std::uint8_t*>(mapped.pData);
-            const auto* src_uv = src_y + row_pitch * height;
-            if (row_pitch == width) {
-                std::memcpy(output->MutableDataY(), src_y, width * height * 3 / 2);
-            } else {
-                auto* dst_y = output->MutableDataY();
-                for (std::size_t row = 0; row < height; ++row) {
-                    std::memcpy(dst_y + row * width, src_y + row * row_pitch, width);
-                }
-                auto* dst_uv = output->MutableDataUV();
-                for (std::size_t row = 0; row < height / 2; ++row) {
-                    std::memcpy(dst_uv + row * width, src_uv + row * row_pitch, width);
-                }
-            }
-        }
-        context_->Unmap(staging_nv12_.get(), 0);
-        return valid_pitch ? output : nullptr;
-    }
-
-    std::shared_ptr<Nv12Frame> ConvertNv12Cpu(const CapturedFrame& frame, int output_width, int output_height) {
-        EnsureStaging(frame.metadata.width, frame.metadata.height);
-        const D3D11_BOX content{0, 0, 0, frame.metadata.width, frame.metadata.height, 1};
-        context_->CopySubresourceRegion(staging_.get(), 0, 0, 0, 0, frame.texture.get(), 0, &content);
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        winrt::check_hresult(context_->Map(staging_.get(), 0, D3D11_MAP_READ, 0, &mapped));
-        auto output = Nv12Frame::Create(output_width, output_height);
-        ConvertBgraToNv12Cpu(static_cast<const std::uint8_t*>(mapped.pData), static_cast<int>(mapped.RowPitch),
-            static_cast<int>(frame.metadata.width), static_cast<int>(frame.metadata.height),
-            output->MutableDataY(), output->MutableDataUV(), output_width, output_height);
-        context_->Unmap(staging_.get(), 0);
-        return output;
-    }
-
-private:
-    void EnsureStaging(UINT width, UINT height) {
-        if (staging_ && staging_width_ == width && staging_height_ == height) return;
-        D3D11_TEXTURE2D_DESC spec{};
-        spec.Width = width;
-        spec.Height = height;
-        spec.MipLevels = spec.ArraySize = spec.SampleDesc.Count = 1;
-        spec.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        spec.Usage = D3D11_USAGE_STAGING;
-        spec.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        staging_ = nullptr;
-        winrt::check_hresult(device_->CreateTexture2D(&spec, nullptr, staging_.put()));
-        staging_width_ = width;
-        staging_height_ = height;
-    }
-
-    ID3D11Device* device_;
-    winrt::com_ptr<ID3D11DeviceContext> context_;
-    winrt::com_ptr<ID3D11Texture2D> staging_;
-    UINT staging_width_{};
-    UINT staging_height_{};
-    winrt::com_ptr<ID3D11Texture2D> gpu_nv12_;
-    winrt::com_ptr<ID3D11Texture2D> staging_nv12_;
-    int nv12_width_{};
-    int nv12_height_{};
-};
-
 struct ActiveStream {
     explicit ActiveStream(std::shared_ptr<LatencyTrace> trace)
         : events(std::make_shared<StreamEvents>(std::move(trace))) {}
 
     ~ActiveStream() {
+        events->SetDesktopInput(nullptr);
+        if (console_frames) console_frames->Stop();
         if (previous_execution_state) SetThreadExecutionState(ES_CONTINUOUS | previous_execution_state);
         if (audio_capture) audio_capture->Stop();
         audio_capture.reset();
         if (rtc) rtc->SetAudioReceiver({});
         if (audio_player) audio_player->Stop();
         audio_player.reset();
-        events->SetDesktopInput(nullptr);
         DestroyDecodedCursor(remote_cursor);
     }
 
@@ -266,6 +118,7 @@ struct ActiveStream {
     bool remote_mic_enabled{false};
     bool remote_mic_fallback{true};
     std::unique_ptr<DesktopInput> desktop;
+    std::shared_ptr<WinDesktopChannel> console_frames;
     winrt::com_ptr<ID3D11Device> device;
     std::unique_ptr<IVideoCapturer> capture;
     std::unique_ptr<CapturePixels> pixels;
@@ -278,6 +131,7 @@ struct ActiveStream {
     unsigned refinement_left{};
     std::uint64_t idle_repeats{};
     bool dynamic_cadence{};
+    bool console_capture{};
     bool diagnostics{};
     std::unique_ptr<D3d11VideoConverter> converter;
     bool gpu_conversion_failed{};
@@ -365,6 +219,9 @@ struct ActiveStream {
     }
 
     std::wstring SharingStatus() const {
+        if (console_capture) {
+            return last_video ? L"正在共享控制台桌面 · DXGI 桌面复制" : L"等待控制台桌面画面";
+        }
         std::wstring status = L"正在共享所选显示器 · ";
         if (capture) {
             status += L"DXGI 桌面复制";
@@ -453,14 +310,8 @@ struct StreamSession::Impl {
         if (connection.signal_url.empty()) connection.signal_url = L"ws://127.0.0.1:8787/signal";
     }
 
-    ~Impl() {
-        if (attached_desktop) {
-            CloseDesktop(attached_desktop);
-            attached_desktop = nullptr;
-        }
-    }
-
     bool StartCapture(ActiveStream& stream, bool capture_cursor) noexcept {
+        if (stream.console_capture) return false;
         SyncThreadToInputDesktop(attached_desktop, desktop_name);
         if (const auto resolved = ResolveValidMonitor(stream.monitor); resolved && resolved != stream.monitor) {
             stream.monitor = resolved;
@@ -501,12 +352,19 @@ struct StreamSession::Impl {
     }
 
     bool host;
+    bool console_capture{};
     ConnectionOptions connection;
     bool drawable{true};
     StreamState state{StreamState::idle};
     std::wstring detail;
     HDESK attached_desktop{};
     std::wstring desktop_name;
+    struct TunnelBridge {
+        std::mutex mutex;
+        MiniRtcCall* rtc{};
+    };
+    std::shared_ptr<TunnelBridge> tunnel_bridge{std::make_shared<TunnelBridge>()};
+    std::unique_ptr<TcpTunnelEndpoint> tunnel;
     std::unique_ptr<ActiveStream> active;
     std::optional<Reconnect> reconnect;
     StreamStatistics stats;
@@ -519,6 +377,18 @@ struct StreamSession::Impl {
     std::int64_t decoded_frame_wait_ticks{};
     std::deque<StreamStatistics> samples;
     std::deque<PluginUiCommand> pending_ui_commands;
+
+    ~Impl() {
+        if (tunnel_bridge) {
+            const std::lock_guard lock(tunnel_bridge->mutex);
+            tunnel_bridge->rtc = nullptr;
+        }
+        if (tunnel) tunnel->SetTransport({}, false);
+        if (active && active->rtc) active->rtc->SetTunnelReceiver({});
+        active.reset();
+        tunnel.reset();
+        if (attached_desktop) CloseDesktop(attached_desktop);
+    }
 };
 
 StreamSession::StreamSession(bool host, ConnectionOptions connection)
@@ -531,6 +401,58 @@ void StreamSession::Start(HMONITOR monitor, HWND surface, StreamFrameRate frame_
     Open(monitor, surface, frame_rate);
 }
 
+void StreamSession::UseConsoleCapture() {
+    if (!impl_->host || impl_->active) throw std::logic_error("只能在被控会话启动前配置控制台采集");
+    impl_->console_capture = true;
+}
+
+const wchar_t* StreamSession::AttachConsoleCapture() {
+    auto* active = impl_->active.get();
+    if (!active || !active->console_capture || impl_->state != StreamState::streaming ||
+        active->transport_close_deadline) return nullptr;
+    if (active->console_frames) return active->console_frames->Name().c_str();
+    auto frames = WinDesktopChannel::Create();
+    if (!frames) throw std::runtime_error("无法创建控制台桌面采集通道");
+    const auto limits = LimitsFor(active->quality);
+    if (!frames->SetCaptureSize(limits.width, limits.height)) throw std::runtime_error("无法设置控制台采集分辨率");
+    active->console_frames = std::move(frames);
+    active->rtc->SetAudioReceiver([weak = std::weak_ptr(active->console_frames)](
+        std::string_view source, const char* data, std::size_t size) {
+        if (source.empty() || source == "mic_audio") {
+            if (const auto channel = weak.lock()) channel->WriteAudio({data, size});
+        }
+    });
+    UpdateConsoleOptions();
+    active->rtc->SetAudioSendPaused(!active->remote_speaker_enabled);
+    return active->console_frames->Name().c_str();
+}
+
+void StreamSession::DetachConsoleCapture() {
+    if (auto* active = impl_->active.get(); active && active->console_frames) {
+        active->events->SetDesktopInput(nullptr);
+        active->console_frames->Stop();
+        if (active->rtc) {
+            active->rtc->SetAudioReceiver({});
+            active->rtc->SetAudioSendPaused(true);
+        }
+        active->console_frames.reset();
+        active->InvalidateCursorFrame();
+        impl_->detail = active->SharingStatus();
+    }
+}
+
+void StreamSession::UpdateConsoleOptions() {
+    if (!impl_->active || !impl_->active->console_frames) return;
+    auto& active = *impl_->active;
+    const bool input = InputReady() && active.input_mode == StreamInputMode::desktop;
+    if (!input) active.events->SetDesktopInput(nullptr);
+    const bool available = impl_->state == StreamState::streaming && !active.transport_close_deadline;
+    if (active.console_frames->SetOptions({input, available && active.remote_speaker_enabled,
+            input && active.remote_mic_enabled, active.remote_mic_fallback, input && active.cursor_requested}) && input) {
+        active.events->SetDesktopInput(active.console_frames.get());
+    }
+}
+
 void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate) {
     const auto& connection = impl_->connection;
     if (!MiniRtcCall::Available(connection)) {
@@ -540,12 +462,15 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
         : std::make_shared<LatencyTrace>(connection.latency_trace_dir, impl_->host);
     auto active = std::make_unique<ActiveStream>(std::move(trace));
     active->diagnostics = !impl_->host && connection.diagnostics;
-    active->monitor = impl_->host ? ResolveValidMonitor(monitor) : monitor;
+    active->console_capture = impl_->console_capture;
+    active->monitor = impl_->host && !active->console_capture ? ResolveValidMonitor(monitor) : monitor;
     active->surface = surface;
     active->requested_frame_rate = frame_rate;
     active->dynamic_cadence = impl_->host && connection.DynamicCadenceEnabled();
     const auto target_fps = static_cast<unsigned>(frame_rate);
-    active->capture_interval = impl_->host && NeedsCaptureRateLimit(active->monitor, target_fps) ? QpcFrequency() / target_fps : 0;
+    if (impl_->host && !active->console_capture && NeedsCaptureRateLimit(active->monitor, target_fps)) {
+        active->capture_interval = QpcFrequency() / target_fps;
+    }
     const auto target = !impl_->host ? winrt::to_string(connection.remote_device) : std::string{};
     if (connection.lan_direct) {
         if (impl_->host) {
@@ -589,14 +514,14 @@ void StreamSession::Approve(StreamInputMode input) {
         return;
     }
     active.input_mode = input;
-    if (input == StreamInputMode::desktop && !impl_->agent_prompt_input_blocked) {
+    if (input == StreamInputMode::desktop && !active.console_capture && !impl_->agent_prompt_input_blocked) {
         active.desktop = std::make_unique<DesktopInput>(active.monitor, active.events->Trace().get());
     }
     active.negotiation_start = QpcNow();
     impl_->state = StreamState::negotiating;
     impl_->detail = L"已授权，正在建立视频连接";
     const bool allow_input = input == StreamInputMode::desktop;
-    active.device = CreateD3d11Device(true);
+    if (!active.console_capture) active.device = CreateD3d11Device(true);
     active.rtc = std::make_unique<MiniRtcCall>(true, active.events, impl_->connection, allow_input,
         impl_->stats.target_fps, active.device.get());
     active.signal->Send("accept", allow_input ? "control" : "view");
@@ -682,11 +607,18 @@ void StreamSession::Stop(std::wstring status) {
 }
 
 void StreamSession::Close(std::wstring status, bool intentional) {
+    DetachConsoleCapture();
+    if (impl_->tunnel_bridge) {
+        const std::lock_guard lock(impl_->tunnel_bridge->mutex);
+        impl_->tunnel_bridge->rtc = nullptr;
+    }
+    if (impl_->tunnel) impl_->tunnel->SetTransport({}, false);
     if (auto active = std::move(impl_->active)) {
         if (active->audio_capture) active->audio_capture->Stop();
         active->audio_capture.reset();
         if (active->rtc) {
             active->rtc->SetAudioReceiver({});
+            active->rtc->SetTunnelReceiver({});
             active->rtc->SetPluginsConnected(false);
             if (!impl_->host) {
                 if (auto* plugins = active->rtc->Plugins()) {
@@ -707,6 +639,7 @@ void StreamSession::Close(std::wstring status, bool intentional) {
         active->signal.reset();
         active->rtc.reset();
     }
+    if (intentional) impl_->tunnel.reset();
     impl_->state = StreamState::stopped;
     impl_->detail = std::move(status);
 }
@@ -746,7 +679,10 @@ HANDLE StreamSession::Event() const noexcept {
 }
 
 HANDLE StreamSession::CaptureEvent() const noexcept {
-    return impl_->active && impl_->active->capture ? impl_->active->capture->ReadyEvent() : nullptr;
+    const auto* active = impl_->active.get();
+    if (!active) return nullptr;
+    if (active->console_frames) return active->console_frames->Ready();
+    return active->capture ? active->capture->ReadyEvent() : nullptr;
 }
 
 HANDLE StreamSession::PresentEvent() const {
@@ -773,9 +709,18 @@ void StreamSession::ProcessEvents() {
             if (impl_->state == StreamState::streaming) {
                 if (!active.transport_close_deadline) {
                     active.transport_close_deadline = GetTickCount64() + close_grace_ms;
-                    if (active.rtc) active.rtc->SetPluginsConnected(false);
+                    if (active.rtc) {
+                        active.rtc->SetPluginsConnected(false);
+                        active.rtc->SetTunnelReceiver({});
+                    }
+                    if (impl_->tunnel_bridge) {
+                        const std::lock_guard lock(impl_->tunnel_bridge->mutex);
+                        impl_->tunnel_bridge->rtc = nullptr;
+                    }
+                    if (impl_->tunnel) impl_->tunnel->SetTransport({}, false);
                     active.events->SetDesktopInput(nullptr);
                     active.ResetInput();
+                    DetachConsoleCapture();
                     impl_->detail = winrt::to_hstring(event.payload).c_str();
                 }
                 break;
@@ -819,15 +764,13 @@ void StreamSession::ProcessEvents() {
                 if (impl_->connection.auto_control) impl_->detail += L" · 自动允许整桌面控制";
             } else if (impl_->host && impl_->state == StreamState::waiting &&
                 (event.name == "request" || event.name == "request_diagnostics")) {
-                const bool diagnostics = event.name == "request_diagnostics";
-                if (diagnostics && (!impl_->connection.diagnostics || !DiagnosticsEnabled())) {
+                if (event.name == "request_diagnostics") {
                     active.signal->Send("reject", {});
                     break;
                 }
-                active.diagnostics = diagnostics;
+                active.diagnostics = false;
                 impl_->state = StreamState::approval;
-                if (active.diagnostics) Approve(StreamInputMode::view_only);
-                else if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
+                if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
                 else impl_->detail = L"收到同账号设备连接请求，请确认授权";
             } else if (signal == ViewerSignal::waiting) {
                 impl_->detail = L"等待 Host 确认";
@@ -873,17 +816,17 @@ void StreamSession::ProcessEvents() {
                     active.rtc->SetPluginsConnected(true);
                     break;
                 }
-                if (impl_->host) {
+                if (impl_->host) impl_->ApplyVideoSettings(active, active.quality, VideoBitrateLimit(VideoBitratePreset::automatic));
+                if (impl_->host && !active.console_capture) {
                     if (!active.device) active.device = CreateD3d11Device(true);
                     active.pixels = std::make_unique<CapturePixels>(active.device.get());
-                    impl_->ApplyVideoSettings(active, active.quality, VideoBitrateLimit(VideoBitratePreset::automatic));
                     // Reset the display idle timer now, then keep the display on for the session.
                     SetThreadExecutionState(ES_DISPLAY_REQUIRED);
                     active.previous_execution_state = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
                     if (!impl_->StartCapture(active, true)) {
                         DisplayChanged();
                     }
-                } else {
+                } else if (!impl_->host) {
                     active.renderer = std::make_unique<D3d11Preview>(active.surface, active.device);
                     try {
                         active.overlay_plugin = std::make_unique<PluginHost>(false, PluginHost::SendFrame{},
@@ -898,13 +841,15 @@ void StreamSession::ProcessEvents() {
                 impl_->reconnect.reset();
                 if (active.input_ready) active.events->SetDesktopInput(active.desktop.get());
                 impl_->detail = impl_->host ? active.SharingStatus() : L"正在接收视频";
-                if (impl_->host) {
+                if (impl_->host && !active.console_capture) {
                     active.audio_capture = std::make_unique<AudioCapture>(AudioCapture::Mode::desktop_loopback,
                         [rtc = active.rtc.get()](const char* data, std::size_t size) {
                             rtc->SendAudio(data, size, "desktop_audio");
                         });
                     active.audio_capture->SetPaused(!active.remote_speaker_enabled);
-                } else {
+                } else if (impl_->host) {
+                    active.rtc->SetAudioSendPaused(true);
+                } else if (!impl_->host) {
                     active.audio_player = std::make_unique<AudioPlayer>(AudioPlayer::Target::default_speaker);
                     active.rtc->SetAudioReceiver([player = active.audio_player.get()](
                         std::string_view source, const char* data, std::size_t size) {
@@ -913,6 +858,25 @@ void StreamSession::ProcessEvents() {
                     ApplyAudioOptions();
                 }
                 active.rtc->SetPluginsConnected(true);
+                if (!active.diagnostics && active.rtc && active.rtc->TunnelSupported()) {
+                    if (!impl_->tunnel) {
+                        impl_->tunnel = std::make_unique<TcpTunnelEndpoint>(
+                            impl_->host ? TcpTunnelEndpoint::Mode::host : TcpTunnelEndpoint::Mode::viewer,
+                            TcpTunnelEndpoint::SendFrame{}, TcpTunnelEndpoint::OnChange{},
+                            PortForwardPolicy(impl_->host));
+                    }
+                    {
+                        const std::lock_guard lock(impl_->tunnel_bridge->mutex);
+                        impl_->tunnel_bridge->rtc = active.rtc.get();
+                    }
+                    impl_->tunnel->SetTransport([bridge = impl_->tunnel_bridge](std::string_view bytes) {
+                        const std::lock_guard lock(bridge->mutex);
+                        return bridge->rtc && bridge->rtc->SendTunnelFrame(bytes);
+                    }, true);
+                    active.rtc->SetTunnelReceiver([tunnel = impl_->tunnel.get()](std::string_view frame) {
+                        tunnel->ReceiveFrame(frame);
+                    });
+                }
             }
             break;
         case StreamEventType::stats: {
@@ -949,7 +913,7 @@ void StreamSession::ProcessEvents() {
         }
         case StreamEventType::input_ready:
             active.input_ready = active.rtc && active.rtc->InputReady();
-            active.events->SetDesktopInput(InputReady() ? active.desktop.get() : nullptr);
+            if (!active.console_capture) active.events->SetDesktopInput(InputReady() ? active.desktop.get() : nullptr);
             if (!active.input_ready) {
                 active.ResetInput();
                 const bool was_separate = active.cursor_separate;
@@ -963,6 +927,7 @@ void StreamSession::ProcessEvents() {
                 }
                 DestroyDecodedCursor(std::exchange(active.remote_cursor, nullptr));
             }
+            UpdateConsoleOptions();
             break;
         case StreamEventType::cursor:
             if (!impl_->host && active.cursor_requested) {
@@ -1001,6 +966,13 @@ void StreamSession::ProcessEvents() {
             active.remote_speaker_enabled = (flags & audio_flag_speaker) != 0;
             const bool want_mic = (flags & audio_flag_mic) != 0 && active.input_mode == StreamInputMode::desktop;
             const bool want_fallback = (flags & audio_flag_mic_fallback) != 0;
+            if (active.console_capture) {
+                active.remote_mic_enabled = want_mic;
+                active.remote_mic_fallback = want_fallback;
+                UpdateConsoleOptions();
+                active.rtc->SetAudioSendPaused(!active.console_frames || !active.remote_speaker_enabled);
+                break;
+            }
             if (active.audio_capture) active.audio_capture->SetPaused(!active.remote_speaker_enabled);
             if (active.rtc) active.rtc->SetAudioSendPaused(!active.remote_speaker_enabled);
             if (want_mic) {
@@ -1023,7 +995,8 @@ void StreamSession::ProcessEvents() {
             break;
         }
         case StreamEventType::input:
-            if (impl_->host && active.input_mode == StreamInputMode::desktop && event.input.kind == InputKind::cursor_ready) {
+            if (impl_->host && active.input_mode == StreamInputMode::desktop &&
+                    event.input.kind == InputKind::cursor_ready) {
                 active.cursor_requested = true;
                 // A retry also asks for the current shape if the first reply never reached the Viewer.
                 active.cursor_sent = false;
@@ -1077,6 +1050,10 @@ void StreamSession::SetAgentPromptInputBlocked(bool blocked) {
     impl_->agent_prompt_input_blocked = blocked;
     auto* active = impl_->active.get();
     if (!active || active->input_mode != StreamInputMode::desktop) return;
+    if (active->console_capture) {
+        UpdateConsoleOptions();
+        return;
+    }
     if (blocked) {
         active->events->SetDesktopInput(nullptr);
         // Join the input worker before presenting the local approval buttons.
@@ -1184,7 +1161,8 @@ void StreamSession::ProcessPluginActions() {
 
 bool StreamSession::InputReady() const noexcept {
     return impl_->state == StreamState::streaming && impl_->active && impl_->active->input_ready
-        && !impl_->active->transport_close_deadline && !impl_->agent_prompt_input_blocked;
+        && !impl_->active->transport_close_deadline && !impl_->agent_prompt_input_blocked
+        && (!impl_->active->console_capture || impl_->active->console_frames);
 }
 
 bool StreamSession::LocalCursor(HCURSOR& cursor) const noexcept {
@@ -1202,6 +1180,10 @@ void StreamSession::PollCursor() {
         if (!impl_->connection.video_cursor && !active.cursor_requested) {
             active.cursor_requested = SubmitInput({InputKind::cursor_ready});
         }
+        return;
+    }
+    if (active.console_capture) {
+        UpdateConsoleOptions();
         return;
     }
     if (!active.cursor_requested || !active.capture) return;
@@ -1250,6 +1232,28 @@ bool StreamSession::SubmitInput(InputPacket input) {
 
 void StreamSession::Capture() {
     auto& active = *impl_->active;
+    if (active.console_frames) {
+        if (active.transport_close_deadline) return;
+        if (const auto frame = active.console_frames->TakeLatest()) {
+            auto& stats = impl_->stats;
+            ++stats.captured;
+            ++stats.submitted;
+            stats.width = static_cast<unsigned>(frame->pixels->width);
+            stats.height = static_cast<unsigned>(frame->pixels->height);
+            const auto now = QpcNow();
+            impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
+            stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.captured);
+            active.last_video = frame->pixels;
+            active.last_video_quality = active.quality;
+            active.last_submit_qpc = now;
+            impl_->detail = active.SharingStatus();
+            active.rtc->Submit(*frame->pixels);
+        }
+        const auto updates = active.console_frames->TakeUpdates();
+        for (const auto& pcm : updates.speaker) active.rtc->SendAudio(pcm.data(), pcm.size(), "desktop_audio");
+        if (!updates.cursor.empty()) active.rtc->SendCursor(updates.cursor);
+        return;
+    }
     if (!active.capture) return;
     if (active.capture->IsSourceClosed()) {
         active.dxgi_source_error = active.capture->SourceError();
@@ -1305,7 +1309,8 @@ void StreamSession::Capture() {
     if (!active.ShouldSubmit(*frame)) return;
 
     const auto limits = LimitsFor(active.quality);
-    const auto [width, height] = ScaledSize(static_cast<int>(frame->metadata.width), static_cast<int>(frame->metadata.height), limits);
+    const auto [width, height] = ScaledCaptureSize(static_cast<int>(frame->metadata.width),
+        static_cast<int>(frame->metadata.height), limits.width, limits.height);
     auto nv12 = active.ConvertToGpuNv12(*frame, width, height);
     if (!nv12) nv12 = active.ConvertOnGpuToCpuNv12(*frame, width, height);
     const bool gpu_converted = static_cast<bool>(nv12);
@@ -1419,8 +1424,12 @@ void StreamSession::Tick() {
             return;
         }
         if (active.diagnostics) return;
+        if (active.console_frames) {
+            UpdateConsoleOptions();
+            Capture();
+        }
         const auto now = QpcNow();
-        if (impl_->host && now_ms - active.last_desktop_check >= 250) {
+        if (impl_->host && !active.console_capture && now_ms - active.last_desktop_check >= 250) {
             active.last_desktop_check = now_ms;
             if (SyncThreadToInputDesktop(impl_->attached_desktop, impl_->desktop_name)) {
                 active.dxgi_source_error = active.dxgi_open_error = S_OK;
@@ -1438,7 +1447,12 @@ void StreamSession::Tick() {
         }
         if (active.quality_refresh_due && now >= active.quality_refresh_due) {
             active.quality_refresh_due = 0;
-            if (impl_->StartCapture(active, !active.cursor_separate)) {
+            if (active.console_frames) {
+                const auto limits = LimitsFor(active.quality);
+                if (!active.console_frames->SetCaptureSize(limits.width, limits.height)) {
+                    active.quality_refresh_due = now + QpcFrequency() / 4;
+                }
+            } else if (impl_->StartCapture(active, !active.cursor_separate)) {
                 impl_->detail = active.SharingStatus();
             }
         }
@@ -1519,6 +1533,39 @@ void StreamSession::ExportCsv(const std::filesystem::path& path) const {
     for (const auto& row : impl_->samples) write_row(row);
     if (impl_->samples.empty() && impl_->stats.seconds > 0) write_row(impl_->stats);
     if (!csv) throw std::runtime_error("无法写入串流统计 CSV");
+}
+
+bool StreamSession::TunnelSupported() const noexcept {
+    return impl_->state == StreamState::streaming && impl_->active && !impl_->active->diagnostics &&
+        !impl_->active->transport_close_deadline && impl_->active->rtc &&
+        impl_->active->rtc->TunnelSupported() && impl_->tunnel && impl_->tunnel->Enabled();
+}
+
+std::uint32_t StreamSession::AddTunnelRule(std::uint16_t local_port, std::uint16_t remote_port,
+    std::string label, std::string* error, std::uint16_t* assigned_port,
+    std::string listen_address, std::string target_address) {
+    if (impl_->host) {
+        if (error) *error = "仅主控端支持配置端口转发规则";
+        return 0;
+    }
+    if (!impl_->active || impl_->active->diagnostics) {
+        if (error) *error = "当前会话模式不支持端口转发";
+        return 0;
+    }
+    if (!TunnelSupported() || !impl_->tunnel) {
+        if (error) *error = "当前远端尚未就绪或不支持原生端口转发";
+        return 0;
+    }
+    return impl_->tunnel->AddForwardRule(local_port, remote_port, std::move(label), assigned_port, error,
+        std::move(listen_address), std::move(target_address));
+}
+
+bool StreamSession::RemoveTunnelRule(std::uint32_t rule_id) {
+    return !impl_->host && impl_->tunnel && impl_->tunnel->RemoveForwardRule(rule_id);
+}
+
+std::vector<TunnelRuleSnapshot> StreamSession::TunnelRules() const {
+    return (!impl_->host && impl_->tunnel) ? impl_->tunnel->Rules() : std::vector<TunnelRuleSnapshot>{};
 }
 
 } // namespace p2premote

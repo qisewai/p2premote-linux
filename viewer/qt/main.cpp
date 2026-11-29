@@ -26,6 +26,8 @@ int main(int argc, char* argv[]) {
     auto surface_format = QSurfaceFormat::defaultFormat();
     surface_format.setSwapInterval(0);
     QSurfaceFormat::setDefaultFormat(surface_format);
+    // Keep the video surface context when a desktop tab is detached and reopened.
+    QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 #endif
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("P2PRemote"));

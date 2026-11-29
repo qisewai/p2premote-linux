@@ -1,7 +1,7 @@
 #pragma once
 
 #include "plugin_menu.h"
-#include "stream_driver.h"
+#include "device_session.h"
 
 #include <QPointer>
 #include <QTimer>
@@ -10,8 +10,6 @@
 #include <vector>
 #include <memory>
 
-class AgentBroker;
-class FramelessDialog;
 class QFrame;
 class QHBoxLayout;
 class QLabel;
@@ -32,12 +30,14 @@ public:
     explicit RemoteWindow(QWidget* parent = nullptr);
     ~RemoteWindow() override;
 
-    void openSession(p2p_account* account, const QString& device, const QString& name,
-        const LaunchOptions& options, bool diagnostics = false);
-    void openLanSession(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options);
-    void stopAgentSharing();
+    void showSession(DeviceSession* session);
+    void closeCloudTabs();
+
+signals:
+    void closing();
 
 protected:
+    void closeEvent(QCloseEvent* event) override;
     void showEvent(QShowEvent* event) override;
     void changeEvent(QEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -46,7 +46,7 @@ protected:
 private:
     RemoteSessionTab* currentSession() const;
     RemoteSessionTab* sessionAt(int index) const;
-    int findSession(const QString& device, bool diagnostics) const;
+    int findSession(const DeviceSession* connection) const;
     void onTabChanged(int index);
     void onTabMoved(int from, int to);
     void closeTab(int index);
@@ -61,7 +61,6 @@ private:
     void populateDisplayMenu(QMenu& menu, RemoteSessionTab* session);
     void populateAudioMenu(QMenu& menu, RemoteSessionTab* session);
     void populateActionsMenu(QMenu& menu, RemoteSessionTab* session);
-    void shareAgentDiagnostics();
 
     QFrame* shell_{};
     QVBoxLayout* layout_{};
@@ -78,10 +77,6 @@ private:
     QFrame* statusbar_{};
     QLabel* status_text_{};
     QPointer<SettingsDialog> settings_dialog_;
-    QPointer<FramelessDialog> agent_dialog_;
-    QPointer<RemoteSessionTab> agent_target_;
-    std::unique_ptr<AgentBroker> agent_broker_;
-    p2p_account* account_{};
     QTimer hover_;
     bool fullscreen_mode_{};
     bool was_maximized_{};

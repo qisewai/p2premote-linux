@@ -30,6 +30,7 @@ public:
     bool Poll(ULONGLONG now);
     DWORD Wait(ULONGLONG now) const noexcept;
     void CancelWrite() noexcept;
+    void SetMonitoring(bool enabled) noexcept;
 
 private:
     enum class WriteResult { written, retry, aborted };

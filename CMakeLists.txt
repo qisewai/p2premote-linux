@@ -30,6 +30,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
     if(P2PREMOTE_BUILD_LINUX_HOST OR P2PREMOTE_BUILD_LINUX_VIEWER)
         install(FILES "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" DESTINATION "${P2PREMOTE_LINUX_APP_DIR}/lib")
+        add_executable(user_bridge_protocol_test proto/user_bridge_protocol_test.cpp proto/plugin_protocol.cpp)
+        target_compile_features(user_bridge_protocol_test PRIVATE cxx_std_20)
+        target_include_directories(user_bridge_protocol_test PRIVATE proto/include)
+        add_test(NAME user_bridge_protocol_test COMMAND user_bridge_protocol_test)
     endif()
     return()
 endif()
@@ -59,8 +63,13 @@ target_include_directories(plugin_protocol PUBLIC proto/include)
 target_compile_features(plugin_protocol PUBLIC cxx_std_20)
 target_compile_options(plugin_protocol PRIVATE /W4 /permissive- /utf-8)
 
+add_library(tunnel_protocol STATIC proto/tunnel_protocol.cpp)
+target_include_directories(tunnel_protocol PUBLIC proto/include)
+target_compile_features(tunnel_protocol PUBLIC cxx_std_20)
+target_compile_options(tunnel_protocol PRIVATE /W4 /permissive- /utf-8)
+
 include(cmake/lua-target.cmake)
-add_library(plugin_host STATIC core/src/plugin_host.cpp core/src/clipboard_bridge.cpp core/src/file_clipboard.cpp core/src/plugin_settings.cpp core/src/pty_session.cpp core/src/agent_audit.cpp)
+add_library(plugin_host STATIC core/src/plugin_host.cpp core/src/clipboard_bridge.cpp core/src/file_clipboard.cpp core/src/plugin_settings.cpp core/src/agent_audit.cpp)
 target_include_directories(plugin_host PUBLIC core/include)
 target_compile_features(plugin_host PRIVATE cxx_std_20)
 target_compile_definitions(plugin_host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -69,6 +78,7 @@ target_link_libraries(plugin_host PUBLIC input_protocol PRIVATE plugin_protocol 
 
 add_library(core STATIC
     core/src/audio_engine.cpp
+    core/src/capture_pixels.cpp
     core/src/d3d11_preview.cpp
     core/src/d3d11_video.cpp
     core/src/dxgi_capturer.cpp
@@ -81,18 +91,17 @@ add_library(core STATIC
     core/src/latency_trace.cpp
     core/src/connection_options.cpp
     core/src/service_identity.cpp
+    core/src/tcp_tunnel.cpp
     core/src/viewer_input.cpp
+    core/src/win_desktop_capture.cpp
+    core/src/win_desktop_channel.cpp
+    core/src/win_user_plugin_bridge.cpp
 )
 target_include_directories(core PUBLIC core/include PRIVATE "${P2PREMOTE_MINIRTC_DIR}" tools/minirtc_probe)
 target_compile_features(core PUBLIC cxx_std_20)
 target_compile_definitions(core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(core PUBLIC input_protocol PRIVATE plugin_host d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt windowsapp)
-
-add_library(stream_window STATIC viewer/stream_window.cpp viewer/connection_overlay.cpp)
-target_include_directories(stream_window PRIVATE core/src)
-target_link_libraries(stream_window PUBLIC core PRIVATE comdlg32 shell32 uxtheme)
-target_compile_options(stream_window PRIVATE /W4 /permissive- /utf-8)
+target_link_libraries(core PUBLIC input_protocol PRIVATE plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt windowsapp advapi32 userenv wtsapi32)
 
 add_library(account_service STATIC core/src/account_api.cpp)
 target_include_directories(account_service PRIVATE core/include)
@@ -107,33 +116,26 @@ target_compile_definitions(p2premote_core PRIVATE P2PREMOTE_CORE_EXPORTS)
 target_compile_options(p2premote_core PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(p2premote_core PRIVATE core account_service comctl32)
 
-add_executable(p2premote WIN32 viewer/account_main.cpp)
-target_include_directories(p2premote PRIVATE core/src)
-target_link_libraries(p2premote PRIVATE stream_window account_service)
-target_compile_options(p2premote PRIVATE /W4 /permissive- /utf-8)
-target_link_options(p2premote PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest")
-set_property(TARGET p2premote APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest")
-
 add_executable(p2premote_service WIN32 host/service_main.cpp host/desktop_client.cpp)
 target_compile_features(p2premote_service PRIVATE cxx_std_20)
 target_compile_definitions(p2premote_service PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(p2premote_service PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(p2premote_service PRIVATE p2premote_core advapi32 crypt32 delayimp shell32 userenv wtsapi32 windowsapp)
+target_include_directories(p2premote_service PRIVATE core/src)
+target_link_libraries(p2premote_service PRIVATE p2premote_core plugin_host plugin_protocol advapi32 crypt32 delayimp shell32 userenv wtsapi32 windowsapp)
 target_link_options(p2premote_service PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest"
     "/DELAYLOAD:p2premote_core.dll")
 set_property(TARGET p2premote_service APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest")
 
 add_custom_target(p2premote_minirtc_runtime
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll" "$<TARGET_FILE_DIR:p2premote>"
+        "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll" "$<TARGET_FILE_DIR:p2premote_core>"
     VERBATIM)
-add_dependencies(p2premote p2premote_minirtc_runtime)
 
 set(plugin_assets)
-set(P2PREMOTE_BUILTIN_PLUGINS clipboard-sync file-clipboard shortcut-macros keyboard-sync adaptive-quality file-transfer remote-terminal connection-status session-stopwatch ai-agent)
+set(P2PREMOTE_BUILTIN_PLUGINS clipboard-sync file-clipboard shortcut-macros keyboard-sync adaptive-quality file-transfer port-forward connection-status)
 foreach(plugin IN LISTS P2PREMOTE_BUILTIN_PLUGINS)
     set(plugin_dir "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${plugin}")
-    set(plugin_output "$<TARGET_FILE_DIR:p2premote>/plugins/${plugin}")
+    set(plugin_output "$<TARGET_FILE_DIR:p2premote_core>/plugins/${plugin}")
     list(APPEND plugin_assets
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${plugin_output}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -142,9 +144,8 @@ endforeach()
 add_custom_target(p2premote_plugins
     ${plugin_assets}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${P2PREMOTE_LUA_NOTICE}" "$<TARGET_FILE_DIR:p2premote>/lua-notice.html"
+        "${P2PREMOTE_LUA_NOTICE}" "$<TARGET_FILE_DIR:p2premote_core>/lua-notice.html"
     VERBATIM)
-add_dependencies(p2premote p2premote_plugins)
 add_dependencies(p2premote_core p2premote_minirtc_runtime p2premote_plugins)
 
 add_library(agent_snapshot STATIC agent/snapshot.cpp agent/live_client.cpp)
@@ -223,25 +224,53 @@ target_link_libraries(plugin_protocol_test PRIVATE plugin_protocol)
 target_compile_options(plugin_protocol_test PRIVATE /W4 /permissive- /utf-8)
 add_test(NAME plugin_protocol_test COMMAND plugin_protocol_test)
 
+add_executable(user_bridge_protocol_test proto/user_bridge_protocol_test.cpp)
+target_link_libraries(user_bridge_protocol_test PRIVATE plugin_protocol)
+target_compile_options(user_bridge_protocol_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME user_bridge_protocol_test COMMAND user_bridge_protocol_test)
+
+add_executable(win_user_plugin_bridge_test core/src/win_user_plugin_bridge_test.cpp)
+target_link_libraries(win_user_plugin_bridge_test PRIVATE plugin_protocol advapi32)
+target_compile_definitions(win_user_plugin_bridge_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(win_user_plugin_bridge_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+add_test(NAME win_user_plugin_bridge_test COMMAND win_user_plugin_bridge_test)
+set_tests_properties(win_user_plugin_bridge_test PROPERTIES TIMEOUT 10)
+
+add_executable(tunnel_protocol_test proto/tunnel_protocol_test.cpp)
+target_link_libraries(tunnel_protocol_test PRIVATE tunnel_protocol)
+target_compile_features(tunnel_protocol_test PRIVATE cxx_std_20)
+target_compile_options(tunnel_protocol_test PRIVATE /W4 /permissive- /utf-8)
+add_test(NAME tunnel_protocol_test COMMAND tunnel_protocol_test)
+
+add_executable(tcp_tunnel_test core/src/tcp_tunnel_test.cpp core/src/tcp_tunnel.cpp)
+target_include_directories(tcp_tunnel_test PRIVATE core/src)
+target_compile_features(tcp_tunnel_test PRIVATE cxx_std_20)
+target_compile_definitions(tcp_tunnel_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(tcp_tunnel_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+target_link_libraries(tcp_tunnel_test PRIVATE tunnel_protocol ws2_32)
+add_test(NAME tcp_tunnel_test COMMAND tcp_tunnel_test)
+set_tests_properties(tcp_tunnel_test PROPERTIES TIMEOUT 20)
+
 add_executable(plugin_host_test core/src/plugin_host_test.cpp)
 target_link_libraries(plugin_host_test PRIVATE plugin_host plugin_protocol user32)
 target_compile_definitions(plugin_host_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(plugin_host_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_test(NAME plugin_host_test COMMAND plugin_host_test)
+add_test(NAME plugin_host_user_bridge_test COMMAND plugin_host_test --user-bridge "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 add_test(NAME clipboard_plugin_test COMMAND plugin_host_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 add_test(NAME file_clipboard_plugin_test COMMAND plugin_host_test --file-clipboard "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 add_test(NAME office_plugin_test COMMAND plugin_host_test --office "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 add_test(NAME file_transfer_plugin_test COMMAND plugin_host_test --file-transfer "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME remote_terminal_plugin_test COMMAND plugin_host_test --remote-terminal "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 add_test(NAME connection_status_plugin_test COMMAND plugin_host_test --connection-status "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME agent_diagnostics_plugin_test COMMAND plugin_host_test --ai-agent "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
 set_tests_properties(connection_status_plugin_test PROPERTIES TIMEOUT 10)
-set_tests_properties(agent_diagnostics_plugin_test PROPERTIES TIMEOUT 28)
-add_executable(connection_overlay_test viewer/connection_overlay_test.cpp)
-target_link_libraries(connection_overlay_test PRIVATE stream_window comctl32)
+add_executable(connection_overlay_test viewer/connection_overlay_test.cpp viewer/connection_overlay.cpp)
+target_include_directories(connection_overlay_test PRIVATE core/include)
+target_compile_features(connection_overlay_test PRIVATE cxx_std_20)
+target_link_libraries(connection_overlay_test PRIVATE comctl32 gdi32 user32)
+target_compile_definitions(connection_overlay_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(connection_overlay_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_options(connection_overlay_test PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest")
 add_test(NAME connection_overlay_test COMMAND connection_overlay_test)
 set_tests_properties(connection_overlay_test PROPERTIES TIMEOUT 10)
-set_tests_properties(plugin_host_test clipboard_plugin_test file_clipboard_plugin_test office_plugin_test file_transfer_plugin_test remote_terminal_plugin_test PROPERTIES TIMEOUT 20)
+set_tests_properties(plugin_host_test clipboard_plugin_test file_clipboard_plugin_test office_plugin_test file_transfer_plugin_test PROPERTIES TIMEOUT 20)
 set_tests_properties(clipboard_plugin_test file_clipboard_plugin_test PROPERTIES SKIP_RETURN_CODE 77)

@@ -66,7 +66,11 @@ int main(void) {
         p2p_audio_options_v1 audio = {1, 0, 1.0f, 1};
         passed &= check(p2p_stream_poll_ui_command(NULL, &ui_cmd) == P2P_ERROR, "Null stream poll accepted")
             && check(p2p_stream_send_ui_event(NULL, 1, "btn", "click", "{}") == P2P_ERROR, "Null stream UI event accepted")
-            && check(p2p_stream_set_audio(NULL, &audio) == P2P_ERROR, "Null stream audio options accepted");
+            && check(p2p_stream_set_audio(NULL, &audio) == P2P_ERROR, "Null stream audio options accepted")
+            && check(p2p_stream_tunnel_supported(NULL) == 0, "Null stream tunnel supported")
+            && check(p2p_stream_tunnel_add(NULL, 0, 8080, "TCP", NULL) == 0, "Null stream tunnel add accepted")
+            && check(p2p_stream_tunnel_remove(NULL, 1) == P2P_ERROR, "Null stream tunnel remove accepted")
+            && check(p2p_stream_tunnel_read(NULL) == 0, "Null stream tunnel read non-zero");
     }
     {
         p2p_lan_options_v2 bad_lan = {"127.0.0.1", P2P_LAN_DEFAULT_PORT, "123", 1, NULL, NULL};
@@ -97,7 +101,11 @@ int main(void) {
                     "Idle stream poll failed")
                 && check(p2p_stream_stop_v2(stream, "关闭连接 😀") == P2P_OK, "UTF-8 stop failed")
                 && check(p2p_stream_snapshot_v2_read(stream, &snapshot) == P2P_OK &&
-                    strcmp(snapshot.status, "关闭连接 😀") == 0, "UTF-8 status did not round-trip");
+                    strcmp(snapshot.status, "关闭连接 😀") == 0, "UTF-8 status did not round-trip")
+                && check(p2p_stream_tunnel_supported(stream) == 0, "Idle stream reported tunnel supported")
+                && check(p2p_stream_tunnel_read(stream) == 0, "Idle stream had tunnel rules")
+                && check(p2p_stream_tunnel_add_at(stream, "0.0.0.0", 0, "::1", 8080, "TCP", NULL) == 0, "Idle stream allowed tunnel add")
+                && check(p2p_stream_tunnel_remove(stream, 1) == P2P_ERROR, "Idle stream removed missing tunnel");
             p2p_stream_destroy(stream);
         } else {
             passed = 0;

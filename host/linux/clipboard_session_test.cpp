@@ -1,12 +1,17 @@
 #include "clipboard_session.h"
-#include "clipboard_relay.h"
 #include "plugin_host.h"
 #include "plugin_platform.h"
+#include "user_plugin_host_test.h"
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/plugin_registration.h>
+#include <p2premote/user_bridge_protocol.h>
 
 #include <QApplication>
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMimeData>
 #include <QSocketNotifier>
 #include <QTemporaryDir>
@@ -15,6 +20,9 @@
 #include <array>
 #include <future>
 #include <iostream>
+#include <filesystem>
+#include <fstream>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 
@@ -49,34 +57,27 @@ std::future<QByteArray> pasteFile() {
     });
 }
 
-int exercise(bool host, int fd, int argc, char** argv, const QString& temp, int round, std::array<int, 2> helpers = {}) {
-    std::atomic<int> epoch{1};
+int exercise(bool host, int fd, int argc, char** argv, const QString& temp) {
     QApplication app(argc, argv);
     auto* clipboard = QApplication::clipboard();
-    const auto viewerText = [](int n) { return QStringLiteral("来自主控的文字 %1").arg(n); };
-    const auto hostText = [](int n) { return QStringLiteral("来自被控的文字 %1").arg(n); };
+    const auto viewer_text = QStringLiteral("来自主控的文字");
+    const auto host_text = QStringLiteral("来自被控的文字");
     int stage = 0;
     std::future<QByteArray> paste;
     QTimer timer;
     QObject::connect(&timer, &QTimer::timeout, [&] {
-        if (stage == 0 && clipboard->text() == (host ? viewerText(round) : hostText(round))) {
-            if (host) clipboard->setText(hostText(round));
-            else if (!copyFile(temp + "/from viewer.bin", 'V' + round)) { app.exit(1); return; }
+        if (stage == 0 && clipboard->text() == (host ? viewer_text : host_text)) {
+            if (host) clipboard->setText(host_text);
+            else if (!copyFile(temp + "/from viewer.bin", 'V')) { app.exit(1); return; }
             ++stage;
         } else if (stage == 1) {
             paste = pasteFile();
             if (paste.valid()) ++stage;
         } else if (stage == 2 && paste.wait_for(0ms) == std::future_status::ready) {
-            if (paste.get() != contents((host ? 'V' : 'H') + round)) { app.exit(1); return; }
-            if (host && !copyFile(temp + "/来自被控.bin", 'H' + round)) { app.exit(1); return; }
+            if (paste.get() != contents(host ? 'V' : 'H')) { app.exit(1); return; }
+            if (host && !copyFile(temp + "/来自被控.bin", 'H')) { app.exit(1); return; }
             ++stage;
-            if (!host && round == 2) app.quit();
-            if (!host && round == 1) {
-                epoch = 0; // Lock; the relay must close the old helper.
-                ++round;
-                stage = 0;
-                QTimer::singleShot(250, &app, [&] { epoch = 2; });
-            }
+            if (!host) app.quit();
         }
     });
     timer.start(15);
@@ -89,33 +90,138 @@ int exercise(bool host, int fd, int argc, char** argv, const QString& temp, int 
         return rc || stage != 3;
     }
 
-    clipboard->setText(viewerText(1));
+    clipboard->setText(viewer_text);
     initializePluginClipboard();
-    std::unique_ptr<linux_host::ClipboardBridge> bridge;
-    PluginHost viewer(false, [&](std::string_view packet) {
-        bridge->Receive(packet);
-        return true;
+    PluginHost viewer(false, [fd](std::string_view packet) {
+        const auto frame = EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, packet);
+        return send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
     }, {}, {}, {}, false, {}, false, true);
-    bridge = linux_host::CreateClipboardBridge([&]() -> std::optional<linux_host::DesktopTarget> {
-        const auto n = epoch.load();
-        if (!n) return {};
-        return linux_host::DesktopTarget{linux_host::DisplayServer::x11, 1000, "login", 2,
-            temp.toStdString(), static_cast<std::uint64_t>(n), true};
-    }, [&](const linux_host::DesktopTarget& target, std::string_view frame) {
-        if (target.epoch != static_cast<unsigned>(epoch.load())) return false;
-        viewer.Receive(frame);
-        const auto packet = DecodePluginPacket(frame);
-        if (target.epoch == 2 && packet->id == "clipboard-sync" && packet->type == "ready") {
-            QMetaObject::invokeMethod(&app, [&] { clipboard->setText(viewerText(2)); }, Qt::QueuedConnection);
-        }
-        return true;
-    }, [&](const linux_host::DesktopTarget& target) { return std::exchange(helpers.at(target.epoch - 1), -1); });
+    QSocketNotifier readable(fd, QSocketNotifier::Read);
+    QObject::connect(&readable, &QSocketNotifier::activated, [&] {
+        std::array<char, user_bridge_frame_limit> buf;
+        const auto n = recv(fd, buf.data(), buf.size(), MSG_TRUNC);
+        if (n <= 0 || size_t(n) > buf.size()) { app.exit(1); return; }
+        const auto frame = DecodeUserBridgeFrame({buf.data(), size_t(n)});
+        if (!frame) { app.exit(1); return; }
+        if (frame->tag == UserBridgeTag::plugin_frame) viewer.Receive(frame->body);
+    });
+    const auto unlocked = EncodeUserBridgeLock(true);
+    if (send(fd, unlocked.data(), unlocked.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(unlocked.size())) return 1;
     viewer.SetConnected(true);
     const int rc = app.exec();
     viewer.Stop();
-    bridge.reset();
-    for (int helper : helpers) if (helper >= 0) close(helper);
     return rc || stage != 3;
+}
+
+class TransferPeer {
+public:
+    explicit TransferPeer(int fd) : fd_(fd) {}
+    bool Write(std::string_view frame) {
+        pollfd ready{fd_, POLLOUT, 0};
+        return poll(&ready, 1, 1500) > 0 &&
+            send(fd_, frame.data(), frame.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
+    }
+    bool Send(PluginPacket packet) {
+        const auto frame = EncodePluginPacket(packet);
+        return frame && Write(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, *frame));
+    }
+    bool Wait(std::string_view id, std::string_view type) {
+        const auto deadline = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < deadline) {
+            pollfd ready{fd_, POLLIN, 0};
+            if (poll(&ready, 1, 50) <= 0) continue;
+            std::array<char, user_bridge_frame_limit> bytes;
+            const auto size = recv(fd_, bytes.data(), bytes.size(), MSG_TRUNC);
+            if (size <= 0 || static_cast<std::size_t>(size) > bytes.size()) return false;
+            const auto frame = DecodeUserBridgeFrame({bytes.data(), static_cast<std::size_t>(size)});
+            if (!frame) return false;
+            if (frame->tag == UserBridgeTag::agent_ready) {
+                registered = frame->body;
+                if (id == "@agent" && type == registered) return true;
+            } else if (const auto packet = DecodePluginPacket(frame->body)) {
+                if (packet->id == "clipboard-sync" && packet->type == "ready") ++clipboard_ready;
+                if (packet->id == id && packet->type == type) return true;
+                if (packet->type == "up_err") std::cerr << packet->payload << '\n';
+            }
+        }
+        std::cerr << "Timed out waiting for " << id << '/' << type << '\n';
+        return false;
+    }
+    std::string registered;
+    unsigned clipboard_ready{};
+
+private:
+    int fd_;
+};
+
+bool transferWhileLocked(int fd, const QString& temp) {
+    TransferPeer peer(fd);
+    constexpr auto id = "file-transfer";
+    if (!peer.Write(EncodeUserBridgeLock(true)) || !peer.Wait(id, "ready") ||
+        !UserBridgeReadyContains(peer.registered, id) || !UserBridgeReadyContains(peer.registered, "clipboard-sync") ||
+        !peer.Send({"clipboard-sync", "hello", ""}) || !peer.Wait("clipboard-sync", "ready")) return false;
+
+    const auto initial_plugins = peer.registered;
+    const auto temp_dir = std::filesystem::path(temp.toStdString());
+    const auto registration = PluginRegistrationFile(temp_dir / "P2PRemote/plugin-config", id);
+    std::filesystem::create_directories(registration.parent_path());
+    auto clipboard_only = initial_plugins;
+    clipboard_only.erase(clipboard_only.find(",file-transfer"), std::string_view(",file-transfer").size());
+    std::ofstream(registration) << "disabled";
+    if (!peer.Wait("@agent", clipboard_only)) return false;
+    std::filesystem::remove(registration);
+    if (!peer.Wait("@agent", initial_plugins) || !peer.Wait(id, "ready")) return false;
+
+    const auto have_mount = [&] {
+        for (const auto& entry : std::filesystem::directory_iterator(temp_dir)) {
+            if (entry.path().filename().string().starts_with("p2premote-clipboard-")) return true;
+        }
+        return false;
+    };
+    const auto wait_for_mount = [&](bool expected) {
+        const auto until = std::chrono::steady_clock::now() + 1500ms;
+        while (std::chrono::steady_clock::now() < until) {
+            if (have_mount() == expected) return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    const auto publish_clipboard = [&](int offer) {
+        const auto payload = "{\"id\":" + std::to_string(offer) + ",\"files\":[[\"sample.txt\",5,false]]}";
+        return peer.Send({"file-clipboard", "offer", payload}) && wait_for_mount(true);
+    };
+    if (!peer.Send({"file-clipboard", "hello", "2"}) || !peer.Wait("file-clipboard", "ready") || !publish_clipboard(1)) return false;
+
+    constexpr int chunk_size = 48 * 1024;
+    constexpr int chunk_count = 64;
+    QByteArray data;
+    data.reserve(chunk_size * chunk_count);
+    const auto send_open = [&](int job, const QString& name) {
+        const auto json = QJsonDocument(QJsonObject{{"id", job}, {"dir", temp}, {"name", name},
+            {"size", chunk_size * chunk_count}}).toJson(QJsonDocument::Compact);
+        return peer.Send({id, "up_open", {json.constData(), static_cast<std::size_t>(json.size())}}) && peer.Wait(id, "up_ok");
+    };
+    if (!send_open(1, QStringLiteral("completed.bin"))) return false;
+    for (int seq = 0; seq < chunk_count; ++seq) {
+        if (seq == chunk_count / 2 &&
+            (!peer.Write(EncodeUserBridgeLock(false)) || !peer.Send({"clipboard-sync", "hello", ""}) ||
+                !wait_for_mount(false))) return false;
+        std::string payload(8 + chunk_size, '\0');
+        payload[0] = 1;
+        payload[4] = static_cast<char>(seq);
+        for (int i = 0; i < chunk_size; ++i) payload[8 + i] = static_cast<char>((i * 73 + seq) & 0xff);
+        data.append(payload.data() + 8, chunk_size);
+        if (!peer.Send({id, "up_data", payload}) || ((seq + 1) % 8 == 0 && !peer.Wait(id, "up_ack"))) return false;
+    }
+    const auto hash = QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex().toStdString();
+    if (!peer.Send({id, "up_end", "{\"id\":1,\"sha256\":\"" + hash + "\"}"}) ||
+        !peer.Wait(id, "up_done") || peer.clipboard_ready != 1) return false;
+    QFile file(temp + "/completed.bin");
+    if (!file.open(QIODevice::ReadOnly) || file.readAll() != data) return false;
+    if (!peer.Write(EncodeUserBridgeLock(true)) || !peer.Send({"clipboard-sync", "hello", ""}) ||
+        !peer.Wait("clipboard-sync", "ready") || !peer.Send({"file-clipboard", "hello", "2"}) ||
+        !peer.Wait("file-clipboard", "ready") || !publish_clipboard(2)) return false;
+    return send_open(2, QStringLiteral("interrupted.bin"));
 }
 }
 
@@ -124,25 +230,38 @@ int main(int argc, char** argv) {
     if (!tmp.isValid()) return 1;
     qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
     qputenv("XDG_DATA_HOME", tmp.path().toUtf8());
-    std::array<int, 2> helpers{-1, -1};
-    std::array<pid_t, 2> children{};
-    for (int i = 0; i < 2; ++i) {
-        int pair[2];
-        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) return 1;
-        children[i] = fork();
-        if (children[i] < 0) return 1;
-        if (!children[i]) {
-            for (int helper : helpers) if (helper >= 0) close(helper);
-            close(pair[0]);
-            _exit(exercise(true, pair[1], argc, argv, tmp.path(), i + 1));
+    if (argc == 3 && std::string_view(argv[1]) == "--unavailable") {
+        try {
+            QApplication app(argc, argv);
+            TestFileTransferUnavailable(argv[2], std::filesystem::path(tmp.path().toStdString()) / "config");
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 1;
         }
-        close(pair[1]);
-        helpers[i] = pair[0];
     }
-    int rc = exercise(false, -1, argc, argv, tmp.path(), 1, helpers);
-    for (auto child : children) {
-        int status{};
-        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status)) rc = 1;
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) return 1;
+    const auto child = fork();
+    if (child < 0) return 1;
+    if (!child) {
+        close(pair[0]);
+        if (argc == 2 && std::string_view(argv[1]) == "--lock-transfer") {
+            QApplication app(argc, argv);
+            _exit(linux_host::RunHostClipboardSession(app, pair[1]));
+        }
+        _exit(exercise(true, pair[1], argc, argv, tmp.path()));
     }
-    return rc;
+    close(pair[1]);
+    const bool transfer = argc == 2 && std::string_view(argv[1]) == "--lock-transfer";
+    const auto rc = transfer ? !transferWhileLocked(pair[0], tmp.path()) : exercise(false, pair[0], argc, argv, tmp.path());
+    close(pair[0]);
+    int status{};
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) || rc) return 1;
+    if (transfer) {
+        for (const auto& entry : std::filesystem::directory_iterator(tmp.path().toStdString())) {
+            const auto name = entry.path().filename().string();
+            if (name == "interrupted.bin" || name.starts_with(".p2ptmp.")) return 1;
+        }
+    }
 }

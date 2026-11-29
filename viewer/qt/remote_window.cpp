@@ -1,16 +1,15 @@
 #include "remote_window.h"
-#include "agent_broker.h"
 #include "app_settings.h"
 #include "app_theme.h"
 #include "connection_stage_overlay.h"
 #include "frameless_chrome.h"
-#include "plugin_dialog.h"
 #include "settings_dialog.h"
 #include "video_surface_adapter.h"
 
 #include <QAbstractButton>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCloseEvent>
 #include <QCursor>
 #include <QEvent>
 #include <QFileDialog>
@@ -19,17 +18,18 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QShortcut>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTabBar>
@@ -45,6 +45,16 @@
 #include <utility>
 
 namespace {
+
+bool isSessionClock(const p2premote::PluginOverlayItem& item) {
+    return item.id == L"connection-status:clock";
+}
+
+QString overlayVisibilityId(const p2premote::PluginOverlayItem& item) {
+    // Preserve the previous stopwatch visibility preference after merging it into the overlay plugin.
+    return isSessionClock(item) ? QString::fromLatin1(p2premote::retired_stopwatch_plugin)
+        : QString::fromStdWString(item.plugin_id);
+}
 
 constexpr int kTabStripHeight = 40;
 constexpr int kBridgeHeight = 4;
@@ -398,35 +408,19 @@ void setMenuOpen(QPushButton& button, bool open) {
 
 class RemoteSessionTab final : public QWidget {
 public:
-    RemoteSessionTab(p2p_account* account, const QString& device, const QString& name,
-        const LaunchOptions& options, bool diagnostics, std::function<void()> on_fullscreen,
-        std::function<void()> on_share,
-        std::function<void()> on_changed, QWidget* dialog_parent, QWidget* parent,
-        const std::optional<LanConnectOptions>& lan = std::nullopt)
-        : QWidget(parent), device_(device), name_(name), diagnostics_(diagnostics), on_changed_(std::move(on_changed)) {
+    RemoteSessionTab(DeviceSession* session, std::function<void()> on_fullscreen,
+        std::function<void()> on_changed, QWidget* parent)
+        : QWidget(parent), connection_(session), on_changed_(std::move(on_changed)),
+          surface_(session->surface()), driver_(session->driver()) {
+        connect(session, &DeviceSession::fullscreenRequested, this, std::move(on_fullscreen));
         auto* layout = new QVBoxLayout(this);
         layout->setContentsMargins(0, 0, 0, 0);
         layout->setSpacing(0);
-        if (diagnostics_) {
-            layout->addStretch();
-            share_ = new QPushButton(QStringLiteral("共享诊断给本机 Agent…"), this);
-            share_->setEnabled(false);
-            connect(share_, &QPushButton::clicked, this, std::move(on_share));
-            layout->addWidget(share_, 0, Qt::AlignHCenter);
-            layout->addStretch();
-        } else {
-            surface_ = createVideoSurfaceAdapter(std::move(on_fullscreen), this);
-            video_ = surface_->widget();
-            video_->installEventFilter(this);
-            layout->addWidget(video_, 1);
-        }
-
-        const auto render_target = surface_ ? surface_->target() : p2p_render_target_v2{};
-        if (lan) {
-            driver_ = std::make_unique<StreamDriver>(*lan, render_target, options, this);
-        } else {
-            driver_ = std::make_unique<StreamDriver>(account, false, device, render_target, options, this, diagnostics_);
-        }
+        auto* container = session->attachDesktop(this);
+        layout->addWidget(container);
+        container->show();
+        video_ = surface_->widget();
+        video_->installEventFilter(this);
         if (video_) {
             stage_overlay_ = new ConnectionStageOverlay(this);
             stage_overlay_->setGeometry(video_->geometry());
@@ -440,7 +434,7 @@ public:
             });
         }
         if (!driver_->handle()) {
-            status_text_ = QString::fromUtf8(p2p_last_error_utf8());
+            status_text_ = session->error();
             raw_status_text_ = status_text_;
             state_ = P2P_STOPPED;
             updateStageOverlay();
@@ -460,35 +454,34 @@ public:
             if (stage_overlay_) stage_overlay_->refreshTheme();
         });
         connect(&AppSettings::instance(), &AppSettings::pluginConfigChanged, this, [this](const QString& id) {
-            if (overlay_configs_.erase(id.toStdWString())) updateConnectionOverlays();
+            bool changed = overlay_configs_.erase(id) != 0;
+            if (id == QStringLiteral("connection-status")) {
+                changed |= overlay_configs_.erase(QString::fromLatin1(p2premote::retired_stopwatch_plugin)) != 0;
+            }
+            if (changed) updateConnectionOverlays();
         });
 
-        dialogs_ = new PluginDialogManager(dialog_parent, this);
-        connect(driver_.get(), &StreamDriver::changed, this, [this](const p2p_stream_snapshot_v2& snap) {
+        connect(driver_, &StreamDriver::changed, this, [this](const p2p_stream_snapshot_v2& snap) {
             onSnapshot(snap);
-        });
-        connect(driver_.get(), &StreamDriver::uiCommandsReady, this, [this] {
-            if (driver_ && driver_->handle()) dialogs_->poll(driver_->handle());
         });
         updateStageOverlay();
     }
 
     ~RemoteSessionTab() override {
-        if (surface_) surface_->setFirstFrameCallback({});
-        if (dialogs_) dialogs_->closeAll();
+        video_->removeEventFilter(this);
+        disconnect(driver_, nullptr, this, nullptr);
+        connection_->detachDesktop();
     }
 
-    const QString& device() const { return device_; }
-    const QString& name() const { return name_; }
-    bool diagnostics() const { return diagnostics_; }
-    p2p_stream* handle() const { return driver_ ? driver_->handle() : nullptr; }
-    StreamDriver* driver() const { return driver_.get(); }
-    int state() const { return state_; }
+    DeviceSession* connection() const { return connection_; }
+    const QString& name() const { return connection_->name; }
+    p2p_stream* handle() const { return driver_->handle(); }
+    StreamDriver* driver() const { return driver_; }
     bool active() const { return state_ != P2P_IDLE && state_ != P2P_STOPPED; }
     bool playing() const { return state_ == P2P_STREAMING; }
-    bool waitingForVideo() const { return playing() && !diagnostics_ && !width_; }
+    bool waitingForVideo() const { return playing() && !width_; }
     bool hasPluginMenu() const { return has_plugin_menu_; }
-    bool canExport() const { return !diagnostics_ && !active() && seconds_ > 0; }
+    bool canExport() const { return !active() && seconds_ > 0; }
     int qualityIndex() const { return quality_index_; }
     int bitrateIndex() const { return bitrate_index_; }
     std::uint32_t confirmedBitrate() const { return confirmed_bitrate_; }
@@ -522,11 +515,10 @@ public:
     const auto& overlayItems() const { return overlay_items_; }
 
     QString tabTitle() const {
-        if (diagnostics_) return QStringLiteral("%1 · 诊断").arg(name_);
         if (playing() && width_ && height_) {
-            return QStringLiteral("%1 · 屏幕1").arg(name_);
+            return QStringLiteral("%1 · 屏幕1").arg(name());
         }
-        return name_;
+        return name();
     }
 
     QIcon tabIcon() const {
@@ -545,8 +537,7 @@ public:
                 first_frame_received_ = false;
             }
             syncVideo();
-            driver_->update(p2p_stream_start(driver_->handle(), nullptr, 60));
-            if (diagnostics_) return;
+            connection_->start();
             setQuality(quality_index_);
             setBitrate(bitrate_index_);
             pushAudioOptions();
@@ -555,7 +546,7 @@ public:
 
     void stop() {
         if (driver_ && driver_->handle()) {
-            driver_->update(p2p_stream_stop_v2(driver_->handle(), nullptr));
+            connection_->stop();
         }
     }
 
@@ -598,7 +589,7 @@ public:
     }
 
     void pushAudioOptions() {
-        if (diagnostics_ || !driver_ || !driver_->handle()) return;
+        if (!driver_ || !driver_->handle()) return;
         const p2p_audio_options_v1 opt{
             (speaker_enabled_ && tab_focused_) ? 1 : 0,
             (mic_enabled_ && tab_focused_) ? 1 : 0,
@@ -657,18 +648,20 @@ private:
         if (!overlay_dirty_ && !force) return;
         auto items = overlay_items_;
         for (auto& item : items) {
-            const auto [it, added] = overlay_configs_.try_emplace(item.plugin_id);
+            const auto visibility_id = overlayVisibilityId(item);
+            const auto [it, added] = overlay_configs_.try_emplace(visibility_id);
             if (added) {
-                const auto id = QString::fromStdWString(item.plugin_id);
-                it->second = {AppSettings::loadPluginConfig(id), AppSettings::overlayVisibility(id)};
+                it->second = {AppSettings::loadPluginConfig(QString::fromStdWString(item.plugin_id)),
+                    AppSettings::overlayVisibility(visibility_id)};
             }
             const auto& [settings, enabled] = it->second;
             item.visible = item.visible && enabled.value_or(item.default_visible);
-            if (const auto anchor = p2premote::ParseOverlayAnchor(settings.value(QStringLiteral("anchor")).toString().toStdString())) {
+            const auto prefix = isSessionClock(item) ? QStringLiteral("clock_") : QString{};
+            if (const auto anchor = p2premote::ParseOverlayAnchor(settings.value(prefix + QStringLiteral("anchor")).toString().toStdString())) {
                 item.anchor = *anchor;
             }
-            item.font_size = std::clamp(settings.value(QStringLiteral("font_size")).toInt(item.font_size), 9, 20);
-            item.opacity = static_cast<std::uint8_t>(std::clamp(settings.value(QStringLiteral("opacity")).toInt(item.opacity), 0, 255));
+            item.font_size = std::clamp(settings.value(prefix + QStringLiteral("font_size")).toInt(item.font_size), 9, 20);
+            item.opacity = static_cast<std::uint8_t>(std::clamp(settings.value(prefix + QStringLiteral("opacity")).toInt(item.opacity), 0, 255));
         }
         surface_->renderOverlays(width_, height_, std::move(items));
         overlay_dirty_ = false;
@@ -677,17 +670,11 @@ private:
     void onSnapshot(const p2p_stream_snapshot_v2& snapshot) {
         state_ = snapshot.state;
         if (!active() || state_ == P2P_RECONNECTING) first_frame_received_ = false;
-        if (share_) share_->setEnabled(playing());
         seconds_ = snapshot.seconds;
         width_ = snapshot.width;
         height_ = snapshot.height;
         confirmed_bitrate_ = snapshot.bitrate_limit_bps;
         has_plugin_menu_ = snapshot.has_plugin_menu != 0;
-
-        if (dialogs_) {
-            if (driver_ && driver_->handle()) dialogs_->poll(driver_->handle());
-            if (!active()) dialogs_->closeAll();
-        }
 
         raw_status_text_ = snapshot.status ? QString::fromUtf8(snapshot.status) : QString{};
         status_text_ = raw_status_text_;
@@ -699,17 +686,13 @@ private:
         if (on_changed_) on_changed_();
     }
 
-    QString device_;
-    QString name_;
-    bool diagnostics_{};
+    DeviceSession* connection_;
     std::function<void()> on_changed_;
-    QPushButton* share_{};
-    std::unique_ptr<VideoSurfaceAdapter> surface_;
+    VideoSurfaceAdapter* surface_;
     QWidget* video_{};
     ConnectionStageOverlay* stage_overlay_{};
     bool first_frame_received_{};
-    std::unique_ptr<StreamDriver> driver_;
-    PluginDialogManager* dialogs_{};
+    StreamDriver* driver_;
     int state_{P2P_IDLE};
     double seconds_{};
     uint32_t width_{}, height_{};
@@ -729,7 +712,7 @@ private:
     std::uint64_t overlay_revision_{};
     bool overlay_dirty_{};
     std::vector<p2premote::PluginOverlayItem> overlay_items_;
-    std::map<std::wstring, std::pair<QJsonObject, std::optional<bool>>> overlay_configs_;
+    std::map<QString, std::pair<QJsonObject, std::optional<bool>>> overlay_configs_;
 };
 
 RemoteWindow::RemoteWindow(QWidget* parent)
@@ -873,70 +856,42 @@ RemoteWindow::RemoteWindow(QWidget* parent)
 
 RemoteWindow::~RemoteWindow() = default;
 
-void RemoteWindow::openSession(p2p_account* account, const QString& device, const QString& name,
-    const LaunchOptions& options, bool diagnostics) {
-    account_ = account;
-    if (const int existing = findSession(device, diagnostics); existing >= 0) {
-        tabs_->setCurrentIndex(existing);
-        if (auto* session = sessionAt(existing); session && !session->active()) {
-            session->start();
-        }
-        show();
-        raise();
-        activateWindow();
-        return;
+void RemoteWindow::showSession(DeviceSession* connection) {
+    auto* tab = sessionAt(findSession(connection));
+    if (!tab) {
+        tab = new RemoteSessionTab(connection, [this] { toggleFullscreen(); },
+            [this] { refreshChrome(); }, stack_);
+        sessions_.push_back(tab);
+        stack_->addWidget(tab);
+        const int idx = tabs_->addTab(tab->tabIcon(), tab->tabTitle());
+        tabs_->setTabToolTip(idx, connection->name);
+        tabs_->setCurrentIndex(idx);
+    } else {
+        tabs_->setCurrentIndex(findSession(connection));
     }
-
-    auto* session = new RemoteSessionTab(
-        account, device, name, options, diagnostics,
-        [this] { toggleFullscreen(); },
-        [this] { shareAgentDiagnostics(); },
-        [this] { refreshChrome(); },
-        this, stack_);
-    sessions_.push_back(session);
-    stack_->addWidget(session);
-    const int idx = tabs_->addTab(session->tabIcon(), session->tabTitle());
-    tabs_->setTabToolTip(idx, name);
-    tabs_->setCurrentIndex(idx);
-    refreshChrome();
     show();
     raise();
     activateWindow();
-    session->start();
+    if (!tab->active()) tab->start();
 }
 
-void RemoteWindow::openLanSession(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options) {
-    const auto key = QStringLiteral("lan:%1:%2").arg(QString::fromStdWString(lan.host)).arg(lan.port);
-    if (const int existing = findSession(key, false); existing >= 0) {
-        tabs_->setCurrentIndex(existing);
-        if (auto* session = sessionAt(existing); session && !session->active()) {
-            session->start();
-        }
-        show();
-        raise();
-        activateWindow();
-        return;
+void RemoteWindow::closeCloudTabs() {
+    for (int i = static_cast<int>(sessions_.size()) - 1; i >= 0; --i) {
+        if (!sessions_[i]->connection()->lan) closeTab(i);
     }
+}
 
-    const auto title = name.isEmpty()
-        ? QStringLiteral("%1:%2").arg(QString::fromStdWString(lan.host)).arg(lan.port)
-        : name;
-    auto* session = new RemoteSessionTab(
-        nullptr, key, title, options, false,
-        [this] { toggleFullscreen(); },
-        [this] { shareAgentDiagnostics(); },
-        [this] { refreshChrome(); },
-        this, stack_, lan);
-    sessions_.push_back(session);
-    stack_->addWidget(session);
-    const int idx = tabs_->addTab(session->tabIcon(), session->tabTitle());
-    tabs_->setTabToolTip(idx, QStringLiteral("%1 (%2:%3)").arg(title, QString::fromStdWString(lan.host)).arg(lan.port));
-    tabs_->setCurrentIndex(idx);
-    refreshChrome();
-    show();
-    raise();
-    activateWindow();
-    session->start();
+void RemoteWindow::closeEvent(QCloseEvent* event) {
+    QWidget::closeEvent(event);
+    if (!event->isAccepted()) return;
+    const QSignalBlocker block(tabs_);
+    while (!sessions_.empty()) {
+        auto* tab = sessions_.back();
+        sessions_.pop_back();
+        tabs_->removeTab(tabs_->count() - 1);
+        delete tab;
+    }
+    emit closing();
 }
 
 void RemoteWindow::showEvent(QShowEvent* event) {
@@ -1007,10 +962,10 @@ RemoteSessionTab* RemoteWindow::sessionAt(int index) const {
     return sessions_[static_cast<size_t>(index)];
 }
 
-int RemoteWindow::findSession(const QString& device, bool diagnostics) const {
+int RemoteWindow::findSession(const DeviceSession* connection) const {
     for (int i = 0; i < static_cast<int>(sessions_.size()); ++i) {
         const auto* session = sessions_[static_cast<size_t>(i)];
-        if (session->device() == device && session->diagnostics() == diagnostics) return i;
+        if (session->connection() == connection) return i;
     }
     return -1;
 }
@@ -1040,7 +995,6 @@ void RemoteWindow::onTabMoved(int from, int to) {
 void RemoteWindow::closeTab(int index) {
     auto* session = sessionAt(index);
     if (!session) return;
-    if (agent_target_ == session) stopAgentSharing();
     sessions_.erase(sessions_.begin() + index);
     tabs_->removeTab(index);
     stack_->removeWidget(session);
@@ -1075,10 +1029,9 @@ void RemoteWindow::refreshChrome() {
     }
 
     setWindowTitle(QStringLiteral("%1 · P2P Remote").arg(current->name()));
-    const bool has_handle = current->handle() != nullptr;
     control_center_->setEnabled(true);
 
-    const bool mic_live = has_handle && current->playing() && current->micEnabled();
+    const bool mic_live = current->playing() && current->micEnabled();
     const auto center_label = mic_live ? QStringLiteral("控制中心 · 麦开 ▾") : QStringLiteral("控制中心 ▾");
     if (control_center_->text() != center_label) control_center_->setText(center_label);
     if (control_center_->property("micLive").toBool() != mic_live) {
@@ -1091,13 +1044,10 @@ void RemoteWindow::refreshChrome() {
     if (!current->noticeText().isEmpty()) {
         left += QStringLiteral("  ·  ") + current->noticeText();
     }
-    const bool agent_shared = agent_broker_ && agent_broker_->active();
-    if (!agent_shared && agent_dialog_) agent_dialog_->close();
-    if (agent_shared) left += QStringLiteral("  ·  正在共享 Agent 只读诊断");
     if (status_text_->text() != left) status_text_->setText(left);
 
     const bool need_statusbar = !current->noticeText().isEmpty() || current->waitingForVideo()
-        || (!fullscreen_mode_ && (!current->playing() || current->diagnostics() || agent_shared));
+        || (!fullscreen_mode_ && !current->playing());
     statusbar_->setVisible(need_statusbar);
 }
 
@@ -1185,27 +1135,25 @@ void RemoteWindow::showControlCenterMenu() {
     auto* menu = new QMenu(control_center_);
     const auto invoke = pluginMenuInvoker(session);
     const bool has_handle = session->handle() != nullptr;
-    const bool can_stream_ui = has_handle && !session->diagnostics();
 
     // Quick fullscreen toggle at top
     auto* fs = menu->addAction(fullscreen_mode_ ? QStringLiteral("退出全屏 (F11)") : QStringLiteral("全屏显示 (F11)"));
-    fs->setEnabled(fullscreen_mode_ || !session->diagnostics());
     connect(fs, &QAction::triggered, this, &RemoteWindow::toggleFullscreen);
 
     menu->addSeparator();
 
     // 1. 画面设置
     auto* display_sub = menu->addMenu(QStringLiteral("画面设置"));
-    display_sub->setEnabled(can_stream_ui);
-    if (can_stream_ui) populateDisplayMenu(*display_sub, session);
+    display_sub->setEnabled(has_handle);
+    if (has_handle) populateDisplayMenu(*display_sub, session);
 
     // 2. 声音设置
     const bool mic_live = has_handle && session->playing() && session->micEnabled();
     const auto audio_title = mic_live ? QStringLiteral("声音设置（麦开）")
         : (!session->speakerEnabled() ? QStringLiteral("声音设置（静音）") : QStringLiteral("声音设置"));
     auto* audio_sub = menu->addMenu(audio_title);
-    audio_sub->setEnabled(can_stream_ui);
-    if (can_stream_ui) populateAudioMenu(*audio_sub, session);
+    audio_sub->setEnabled(has_handle);
+    if (has_handle) populateAudioMenu(*audio_sub, session);
 
     // 3. 输入与快捷键 (plugins in "input" slot)
     if (plugin_menu_.hasItems(QStringLiteral("input"))) {
@@ -1213,7 +1161,6 @@ void RemoteWindow::showControlCenterMenu() {
         plugin_menu_.append(*input_sub, QStringLiteral("input"), invoke);
     }
 
-    // 4. 远程工具 (plugins in "tools" slot)
     if (plugin_menu_.hasItems(QStringLiteral("tools"))) {
         auto* tools_sub = menu->addMenu(QStringLiteral("远程工具"));
         plugin_menu_.append(*tools_sub, QStringLiteral("tools"), invoke);
@@ -1305,12 +1252,13 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
         settings.save(next);
     });
     session->refreshOverlayItems();
-    std::map<std::wstring, const p2premote::PluginOverlayItem*> plugins;
-    for (const auto& item : session->overlayItems()) plugins.try_emplace(item.plugin_id, &item);
+    std::map<QString, const p2premote::PluginOverlayItem*> plugins;
+    for (const auto& item : session->overlayItems()) plugins.try_emplace(overlayVisibilityId(item), &item);
     if (!plugins.empty()) overlays->addSeparator();
-    for (const auto& [plugin, item] : plugins) {
-        const auto id = QString::fromStdWString(plugin);
-        auto* toggle = overlays->addAction(QString::fromStdWString(item->title));
+    for (const auto& [id, item] : plugins) {
+        const auto title = isSessionClock(*item) ? QStringLiteral("会话秒表")
+            : item->id == L"connection-status:default" ? QStringLiteral("连接状态") : QString::fromStdWString(item->title);
+        auto* toggle = overlays->addAction(title);
         toggle->setCheckable(true);
         toggle->setChecked(AppSettings::overlayVisibility(id).value_or(item->default_visible));
         connect(toggle, &QAction::toggled, this, [id](bool checked) {
@@ -1400,59 +1348,5 @@ void RemoteWindow::populateActionsMenu(QMenu& menu, RemoteSessionTab* session) {
         }
     });
 
-    const bool shared = agent_broker_ && agent_broker_->active();
-    auto* share = menu.addAction(shared ? QStringLiteral("停止本机 Agent 共享")
-        : QStringLiteral("共享诊断给本机 Agent…"));
-    share->setEnabled(shared || (session->playing() && account_ != nullptr));
-    connect(share, &QAction::triggered, this, [this, shared] {
-        if (shared) stopAgentSharing();
-        else shareAgentDiagnostics();
-    });
-
     plugin_menu_.append(menu, QStringLiteral("actions"), pluginMenuInvoker(session));
-}
-
-void RemoteWindow::shareAgentDiagnostics() {
-    auto* session = currentSession();
-    if (!session || !session->playing() || !account_) return;
-    if (agent_dialog_) agent_dialog_->close();
-    if (!agent_broker_) agent_broker_ = std::make_unique<AgentBroker>(this);
-    const QPointer<RemoteSessionTab> target(session);
-    QMap<QString, QStringList> reports;
-    for (const auto& plugin : AppSettings::discoverPlugins()) {
-        reports.insert(plugin.agent_reports);
-    }
-    if (!agent_broker_->start(account_, session->device(), [target] {
-        return target && target->playing() ? target->handle() : nullptr;
-    }, session->diagnostics(), std::move(reports))) {
-        QMessageBox::warning(this, QStringLiteral("AI Agent 诊断"), QStringLiteral("无法启动本机诊断共享。"));
-        return;
-    }
-    agent_target_ = session;
-    refreshChrome();
-
-    auto* dialog = new FramelessDialog(QStringLiteral("本机 Agent 诊断共享"), false, this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    agent_dialog_ = dialog;
-    dialog->resize(470, 215);
-    auto* summary = new QLabel(QStringLiteral("已选择 %1。每次查询仍须被控端批准。").arg(session->name()), dialog);
-    summary->setTextFormat(Qt::PlainText);
-    summary->setWordWrap(true);
-    dialog->contentLayout()->addWidget(summary);
-    auto* token = new QLineEdit(agent_broker_->token(), dialog);
-    token->setReadOnly(true);
-    token->setAccessibleName(QStringLiteral("本机接入码"));
-    dialog->contentLayout()->addWidget(token);
-    auto* stop = new QPushButton(QStringLiteral("停止共享"), dialog);
-    connect(stop, &QPushButton::clicked, this, &RemoteWindow::stopAgentSharing);
-    dialog->contentLayout()->addWidget(stop);
-    dialog->show();
-    token->selectAll();
-}
-
-void RemoteWindow::stopAgentSharing() {
-    if (agent_broker_) agent_broker_->stop();
-    agent_target_.clear();
-    if (agent_dialog_) agent_dialog_->close();
-    refreshChrome();
 }
