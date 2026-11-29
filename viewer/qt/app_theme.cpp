@@ -1067,6 +1067,184 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     width: 0;
     background: transparent;
 }
+QFrame#filePaneCard {
+    background: %SURFACE%;
+    border: 1px solid %BORDER%;
+    border-radius: 10px;
+}
+QFrame#filePaneCard[dropTarget="true"] {
+    border: 1.5px solid %ACCENT%;
+    background: %ACCENT_SOFT%;
+}
+QFrame#ftPathBar {
+    background: %INPUT_BG%;
+    border: 1px solid %BORDER%;
+    border-radius: 7px;
+    min-height: 30px;
+    max-height: 30px;
+}
+QFrame#ftPathBar:hover {
+    border-color: %BORDER_STRONG%;
+}
+QFrame#ftPathBar[editing="true"] {
+    border-color: %ACCENT%;
+}
+QPushButton#ftCrumbBtn {
+    background: transparent;
+    color: %TEXT_SEC%;
+    border: 0;
+    border-radius: 4px;
+    padding: 2px 6px;
+    min-height: 20px;
+    font-size: %FONT_SM%px;
+}
+QPushButton#ftCrumbBtn:hover {
+    background: %SURF_HOVER%;
+    color: %TEXT%;
+}
+QPushButton#ftCrumbBtn[current="true"] {
+    color: %TEXT%;
+    font-weight: 600;
+}
+QLabel#ftCrumbSep {
+    color: %TEXT_MUTED%;
+    font-size: %FONT_SM%px;
+    padding: 0px 1px;
+}
+QLineEdit#ftPathEdit {
+    background: transparent;
+    color: %TEXT%;
+    border: 0;
+    padding: 0px 4px;
+    min-height: 24px;
+}
+QToolButton#ftIconBtn, QToolButton#ftPathIconBtn {
+    background: transparent;
+    color: %TEXT_SEC%;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0px;
+}
+QToolButton#ftIconBtn:hover, QToolButton#ftPathIconBtn:hover {
+    background: %SURF_HOVER%;
+    color: %TEXT%;
+}
+QToolButton#ftIconBtn:pressed, QToolButton#ftPathIconBtn:pressed {
+    background: %SURF_PRESS%;
+}
+QToolButton#ftIconBtn:checked {
+    background: %ACCENT_SOFT%;
+    border-color: %ACCENT%;
+    color: %TEXT%;
+}
+QToolButton#ftIconBtn:disabled, QToolButton#ftPathIconBtn:disabled {
+    color: %TEXT_MUTED%;
+}
+QLineEdit#ftFilterEdit {
+    min-height: 26px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: %FONT_SM%px;
+}
+QTreeWidget#ftFileTree {
+    background: transparent;
+    color: %TEXT%;
+    border: 0;
+    border-top: 1px solid %BORDER%;
+    border-bottom: 1px solid %BORDER%;
+    border-radius: 0;
+    alternate-background-color: %SURFACE_ALT%;
+    outline: 0;
+}
+QTreeWidget#ftFileTree::item {
+    padding: 4px 8px;
+    min-height: 26px;
+}
+QTreeWidget#ftFileTree::item:hover {
+    background: %SURF_HOVER%;
+}
+QTreeWidget#ftFileTree::item:selected {
+    background: %ACCENT_SOFT%;
+    color: %TEXT%;
+}
+QTreeWidget#ftFileTree QHeaderView::section {
+    background: %SURFACE_ALT%;
+    color: %TEXT_SEC%;
+    border: 0;
+    border-bottom: 1px solid %BORDER%;
+    padding: 5px 8px;
+    font-size: %FONT_SM%px;
+    font-weight: 600;
+}
+QFrame#ftTransferDock {
+    background: %SURFACE%;
+    border: 1px solid %BORDER%;
+    border-radius: 10px;
+}
+QFrame#ftQueueDrawer {
+    background: %SURFACE_ALT%;
+    border: 0;
+    border-bottom: 1px solid %BORDER%;
+    border-top-left-radius: 9px;
+    border-top-right-radius: 9px;
+}
+QTreeWidget#ftQueueTree {
+    background: transparent;
+    color: %TEXT%;
+    border: 0;
+    outline: 0;
+}
+QTreeWidget#ftQueueTree::item {
+    padding: 4px 6px;
+    min-height: 28px;
+}
+QTreeWidget#ftQueueTree QPushButton#miniGhostBtn {
+    padding: 2px 6px;
+    min-height: 22px;
+    font-size: 12px;
+}
+QProgressBar#ftProgressBar {
+    background: %SURFACE_ALT%;
+    border: 0;
+    border-radius: 4px;
+    min-height: 8px;
+    max-height: 8px;
+    text-align: center;
+}
+QProgressBar#ftProgressBar::chunk {
+    background: %ACCENT%;
+    border-radius: 4px;
+}
+QLabel#ftBadge {
+    background: %ACCENT_SOFT%;
+    color: %ACCENT%;
+    border-radius: 5px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QMenu#ftPathMenu {
+    background: %SURFACE%;
+    color: %TEXT%;
+    border: 1px solid %BORDER_STRONG%;
+    border-radius: 9px;
+    min-width: 280px;
+    padding: 5px;
+    font-size: %FONT_SM%px;
+}
+QMenu#ftPathMenu::item {
+    padding: 6px 14px;
+    border-radius: 5px;
+}
+QMenu#ftPathMenu::item:selected:enabled {
+    background: %ACCENT_SOFT%;
+    color: %TEXT%;
+}
+QMenu#ftPathMenu::separator {
+    height: 1px;
+    background: %BORDER%;
+    margin: 4px 8px;
+}
 QMessageBox {
     background: %BG%;
 }

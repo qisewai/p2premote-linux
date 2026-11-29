@@ -82,23 +82,57 @@ local function build_quick_items(home, roots)
     local items = {}
     if type(home) == "table" then
         if home.desktop and home.desktop ~= "" then
-            table.insert(items, { value = home.desktop, label = "桌面" })
+            table.insert(items, { value = home.desktop, label = "桌面", kind = "desktop" })
         end
         if home.downloads and home.downloads ~= "" then
-            table.insert(items, { value = home.downloads, label = "下载" })
+            table.insert(items, { value = home.downloads, label = "下载", kind = "downloads" })
         end
         if home.home and home.home ~= "" then
-            table.insert(items, { value = home.home, label = "主目录" })
+            table.insert(items, { value = home.home, label = "主目录", kind = "home" })
         end
     end
     if type(roots) == "table" then
         for _, r in ipairs(roots) do
             if type(r) == "table" and r.path and r.path ~= "" then
-                table.insert(items, { value = r.path, label = "磁盘 " .. (r.name or r.path) })
+                table.insert(items, { value = r.path, label = "磁盘 " .. (r.name or r.path), kind = "drive" })
             end
         end
     end
     return items
+end
+
+-- Pure string.byte/sub path helpers (Lua sandbox disables pattern helpers).
+local function join_remote_path(dir, name)
+    if type(dir) ~= "string" or dir == "" or type(name) ~= "string" or name == "" then return nil end
+    local sep = string.byte(dir, 1) == 47 and "/" or "\\"
+    local last = string.byte(dir, #dir)
+    if last == 47 or last == 92 then
+        return dir .. name
+    end
+    return dir .. sep .. name
+end
+
+local function basename_of(path)
+    if type(path) ~= "string" or path == "" then return "" end
+    local end_idx = #path
+    while end_idx > 1 do
+        local b = string.byte(path, end_idx)
+        if b == 47 or b == 92 then
+            end_idx = end_idx - 1
+        else
+            break
+        end
+    end
+    local sep_idx = 0
+    for i = end_idx, 1, -1 do
+        local b = string.byte(path, i)
+        if b == 47 or b == 92 then
+            sep_idx = i
+            break
+        end
+    end
+    if sep_idx == end_idx then return "" end
+    return string.sub(path, sep_idx + 1, end_idx)
 end
 
 -- ============================================================================
@@ -292,7 +326,16 @@ if role == "host" then
                 return
             end
             local ok, err = p2p.fs.mkdir(joined)
-            send_json("mkdir_res", { req = msg.req, ok = ok == true, err = err or "" })
+            if ok then
+                send_json("mkdir_res", { req = msg.req, ok = true, path = joined })
+            else
+                local st = p2p.fs.stat(joined)
+                if st and st.exists and st.is_dir then
+                    send_json("mkdir_res", { req = msg.req, ok = true, existed = true, path = joined })
+                else
+                    send_json("mkdir_res", { req = msg.req, ok = false, err = err or "无法创建目录" })
+                end
+            end
         elseif kind == "up_open" then
             local id = msg.id
             if type(id) ~= "number" then return end
@@ -423,8 +466,26 @@ local remote_entries = {}
 local remote_quick_items = {}
 local browse_request = nil
 
+local MAX_RECURSION_DEPTH = 16
+local MAX_BATCH_FILES = 2000
+local MAX_HISTORY_ITEMS = 20
+local MAX_UI_QUEUE_ITEMS = 200
+
+local queue_item_seq = 0
 local queue = {}
-local active = nil -- { id, dir="upload"|"download", name, local_path, remote_dir, fh, total, done, start_ms, last_ui_ms, next_seq, acked_seq, eof, pending_seq, pending_chunk, retry_timer, accepted, sha256, pace_bps, last_token_ms, tokens }
+local history = {}
+local scan_queue = {}
+local scan_request = nil
+local scan_budget = { files = 0, truncated = false }
+local mkdir_request = nil
+local mkdir_verify_request = nil
+local active = nil -- { id, qid, dir="upload"|"download", name, display_name, local_path, remote_dir, fh, total, done, start_ms, last_ui_ms, next_seq, acked_seq, eof, pending_seq, pending_chunk, retry_timer, accepted, sha256, pace_bps, last_token_ms, tokens }
+local need_local_refresh = false
+local need_remote_refresh = false
+local last_state_ui_ms = 0
+local last_batch_ok = 0
+local last_batch_fail = 0
+local last_summary_text = ""
 
 -- Automatic video-loss-aware AIMD controller (keeps video loss < VIDEO_LOSS_THRESHOLD).
 local dyn_win = MAX_WINDOW
@@ -436,14 +497,115 @@ local sample_prev_ms = 0
 local sample_job_id = 0
 local recent_bps = 0
 
+local function next_qid()
+    queue_item_seq = queue_item_seq + 1
+    return queue_item_seq
+end
+
+local function starts_with_path(path, prefix)
+    if type(path) ~= "string" or type(prefix) ~= "string" or #path < #prefix then return false end
+    if string.sub(path, 1, #prefix) ~= prefix then return false end
+    if #path == #prefix then return true end
+    local sep = string.byte(path, #prefix + 1)
+    return sep == 47 or sep == 92
+end
+
 local function update_ui(patch)
     if dialog_id then
         p2p.ui.update_dialog(dialog_id, patch)
     end
 end
 
+local function is_transfer_busy()
+    return active ~= nil or mkdir_request ~= nil or mkdir_verify_request ~= nil
+        or scan_request ~= nil or #scan_queue > 0 or #queue > 0
+end
+
+local function build_transfer_state()
+    local active_info = false
+    if active then
+        local elapsed_s = math.max(0.05, (p2p.timer.now_ms() - active.start_ms) / 1000.0)
+        local avg_bps = active.done / elapsed_s
+        local rate_bps = recent_bps > 0 and recent_bps or avg_bps
+        local eta_sec = -1
+        if active.total > 0 and active.total >= active.done and rate_bps > 1024 then
+            eta_sec = math.ceil((active.total - active.done) / rate_bps)
+        end
+        local pct = 100
+        if active.total > 0 then
+            pct = clamp(math.floor((active.done * 100) / active.total), 0, 100)
+        end
+        active_info = {
+            id = active.id,
+            qid = active.qid,
+            dir = active.dir,
+            name = active.display_name or active.name,
+            done = active.done,
+            total = active.total,
+            percent = pct,
+            bps = math.floor(rate_bps),
+            eta_sec = eta_sec
+        }
+    elseif mkdir_request then
+        active_info = {
+            id = 0,
+            qid = mkdir_request.item.qid,
+            dir = "upload",
+            name = "创建目录 " .. (mkdir_request.item.display_name or mkdir_request.item.name),
+            done = 0,
+            total = 0,
+            percent = 0,
+            bps = 0,
+            eta_sec = -1
+        }
+    end
+
+    local q_out = {}
+    local limit = math.min(#queue, MAX_UI_QUEUE_ITEMS)
+    for i = 1, limit do
+        local it = queue[i]
+        table.insert(q_out, {
+            id = it.qid,
+            kind = it.kind or "transfer",
+            dir = it.dir or "upload",
+            name = it.display_name or it.name,
+            size = it.size or 0
+        })
+    end
+
+    local h_out = {}
+    for i = 1, #history do
+        h_out[i] = history[i]
+    end
+
+    return {
+        busy = is_transfer_busy(),
+        scanning = scan_request ~= nil or #scan_queue > 0,
+        pacing = dyn_pace_bps > 0,
+        active = active_info,
+        queue = q_out,
+        queue_total = #queue,
+        history = h_out
+    }
+end
+
+local function emit_transfer_state(force)
+    local now = p2p.timer.now_ms()
+    if not force and (now - last_state_ui_ms) < 100 then return end
+    last_state_ui_ms = now
+    update_ui({ transfer_state = build_transfer_state() })
+end
+
+local function push_history(entry)
+    table.insert(history, 1, entry)
+    while #history > MAX_HISTORY_ITEMS do
+        table.remove(history)
+    end
+end
+
 local function set_status(text)
-    update_ui({ status_label = { text = text } })
+    last_summary_text = text or ""
+    update_ui({ status_label = { text = last_summary_text } })
 end
 
 local function entries_to_rows(entries)
@@ -452,6 +614,9 @@ local function entries_to_rows(entries)
         table.insert(rows, {
             id = e.name,
             icon = e.is_dir and "dir" or "file",
+            is_dir = e.is_dir == true,
+            size = e.size or 0,
+            mtime = e.mtime or 0,
             cells = {
                 e.name,
                 e.is_dir and "文件夹" or format_size(e.size),
@@ -467,7 +632,17 @@ local function refresh_local(target_path)
     if not path or path == "" then return end
     local listing, err = p2p.fs.list(path)
     if not listing then
-        set_status("本机目录读取失败：" .. (err or "未知错误"))
+        local msg = "本机目录读取失败：" .. (err or "未知错误")
+        update_ui({
+            local_pane = {
+                path = local_dir,
+                parent = local_parent,
+                loading = false,
+                error = msg
+            },
+            local_info = { text = msg },
+            status_label = { text = msg }
+        })
         return
     end
     local_dir = listing.path
@@ -478,7 +653,14 @@ local function refresh_local(target_path)
         local_path = { text = local_dir },
         local_up = { enabled = local_parent ~= "" },
         local_table = { rows = entries_to_rows(local_entries) },
-        local_info = { text = info }
+        local_info = { text = info },
+        local_pane = {
+            path = local_dir,
+            parent = local_parent,
+            truncated = listing.truncated == true,
+            loading = false,
+            error = ""
+        }
     })
 end
 
@@ -494,13 +676,32 @@ local function start_browse_request(kind, payload, loading, timeout, req)
     stop_browse_request()
     local request = { kind = kind, req = req }
     browse_request = request
-    update_ui({ remote_info = { text = loading } })
+    update_ui({
+        remote_info = { text = loading },
+        remote_pane = {
+            path = remote_dir,
+            parent = remote_parent,
+            loading = true,
+            error = "",
+            ready = peer_ready
+        }
+    })
     local attempts = 0
     local function send_or_timeout()
         if browse_request ~= request then return end
         if attempts == 3 then
             browse_request = nil
-            update_ui({ remote_info = { text = timeout .. "。点击“刷新”重试。" } })
+            local msg = timeout .. "。点击“刷新”重试。"
+            update_ui({
+                remote_info = { text = msg },
+                remote_pane = {
+                    path = remote_dir,
+                    parent = remote_parent,
+                    loading = false,
+                    error = msg,
+                    ready = peer_ready
+                }
+            })
             return
         end
         attempts = attempts + 1
@@ -534,9 +735,10 @@ local function refresh_remote()
 end
 
 local function set_transfer_buttons(busy)
+    local ready = peer_ready and remote_dir ~= ""
     update_ui({
-        upload_btn = { enabled = (not busy) and peer_ready and remote_dir ~= "" },
-        download_btn = { enabled = (not busy) and peer_ready and remote_dir ~= "" },
+        upload_btn = { enabled = ready },
+        download_btn = { enabled = ready },
         cancel_btn = { enabled = busy }
     })
 end
@@ -552,54 +754,132 @@ local function update_progress(force)
         if pct > 100 then pct = 100 end
     end
     local elapsed_s = math.max(0.05, (now - active.start_ms) / 1000.0)
-    local speed = format_speed(active.done / elapsed_s)
+    local rate_bps = recent_bps > 0 and recent_bps or (active.done / elapsed_s)
+    local speed = format_speed(rate_bps)
     local verb = active.dir == "upload" and "上传" or "下载"
-    local rem = #queue > 0 and string.format("（剩余 %d 个）", #queue) or ""
+    local display = active.display_name or active.name
+    local rem = #queue > 0 and string.format("（剩余 %d 项）", #queue) or ""
     local pacing_tag = dyn_pace_bps > 0 and " · 自动保画质" or ""
-    local bar_text = string.format("%s %s · %d%% · %s%s", verb, active.name, pct, speed, pacing_tag)
+    local bar_text = string.format("%s %s · %d%% · %s%s", verb, display, pct, speed, pacing_tag)
     local detail = string.format("%s：%s / %s · %s %s",
         bar_text, format_size(active.done), format_size(active.total), speed, rem)
+    last_state_ui_ms = now
     update_ui({
         transfer_progress = { value = pct, text = bar_text },
-        status_label = { text = detail }
+        status_label = { text = detail },
+        transfer_state = build_transfer_state()
     })
 end
 
 local start_next_transfer
+local pump_remote_scan
 
-local function finish_active(ok, message)
+local function stop_background_requests()
+    if scan_request and scan_request.timer then p2p.timer.cancel(scan_request.timer) end
+    scan_request = nil
+    if mkdir_request and mkdir_request.timer then p2p.timer.cancel(mkdir_request.timer) end
+    mkdir_request = nil
+    if mkdir_verify_request and mkdir_verify_request.timer then p2p.timer.cancel(mkdir_verify_request.timer) end
+    mkdir_verify_request = nil
+end
+
+local function flush_pending_dir_refreshes()
+    if need_remote_refresh and peer_ready and remote_dir ~= "" then
+        need_remote_refresh = false
+        request_remote_list(remote_dir)
+    end
+    if need_local_refresh and local_dir ~= "" then
+        need_local_refresh = false
+        refresh_local(local_dir)
+    end
+end
+
+local function drop_queued_subtree(failed_dir)
+    local kept = {}
+    for _, item in ipairs(queue) do
+        local item_dir = item.kind == "mkdir_remote" and item.dir or item.remote_dir
+        if not starts_with_path(item_dir, failed_dir) then
+            table.insert(kept, item)
+        end
+    end
+    queue = kept
+end
+
+local function finish_active(ok, message, abort_batch)
     local job = active
     active = nil
     if job then
         if job.retry_timer then p2p.timer.cancel(job.retry_timer) end
         if job.fh then p2p.fs.close(job.fh) end
+        push_history({
+            id = job.qid or job.id,
+            dir = job.dir,
+            name = job.display_name or job.name,
+            size = ok and (job.done or job.total or 0) or (job.total or 0),
+            ok = ok == true,
+            message = message or (ok and "完成" or "失败")
+        })
+        if ok then
+            last_batch_ok = last_batch_ok + 1
+            if job.dir == "upload" and job.remote_dir == remote_dir then
+                need_remote_refresh = true
+            elseif job.dir == "download" and job.local_dir == local_dir then
+                need_local_refresh = true
+            end
+        else
+            last_batch_fail = last_batch_fail + 1
+        end
     end
-    if not ok then
+
+    if abort_batch then
+        stop_background_requests()
+        scan_queue = {}
         queue = {}
+        flush_pending_dir_refreshes()
         set_transfer_buttons(false)
+        last_batch_ok = 0
+        last_batch_fail = 0
         update_ui({
             transfer_progress = { value = 0, text = "已停止" },
-            status_label = { text = message or "传输失败" }
+            status_label = { text = message or "已取消传输" },
+            transfer_state = build_transfer_state()
         })
         return
     end
 
-    if job and job.dir == "upload" and remote_dir ~= "" then
-        request_remote_list(remote_dir)
-    elseif job and job.dir == "download" and local_dir ~= "" then
-        refresh_local(local_dir)
+    if #queue > 0 then
+        set_transfer_buttons(true)
+        emit_transfer_state(true)
+        start_next_transfer()
+        return
     end
 
-    if #queue > 0 then
-        start_next_transfer()
-    else
-        set_transfer_buttons(false)
-        update_ui({
-            transfer_progress = { value = 100, text = "传输完成" },
-            status_label = { text = message or "所有文件传输完成" }
-        })
-        if dialog_id then p2p.ui.notify(message or "文件传输完成") end
+    if is_transfer_busy() then
+        set_transfer_buttons(true)
+        emit_transfer_state(true)
+        return
     end
+
+    flush_pending_dir_refreshes()
+    set_transfer_buttons(false)
+    local summary = message or "所有文件传输完成"
+    if (last_batch_ok + last_batch_fail) > 1 then
+        if last_batch_fail > 0 then
+            summary = string.format("批量传输结束：成功 %d 个，失败 %d 个", last_batch_ok, last_batch_fail)
+        else
+            summary = string.format("全部传输完成：共 %d 个文件", last_batch_ok)
+        end
+    end
+    local final_pct = last_batch_fail > 0 and last_batch_ok == 0 and 0 or 100
+    local bar_label = last_batch_fail > 0 and last_batch_ok == 0 and "传输失败" or "传输完成"
+    last_batch_ok = 0
+    last_batch_fail = 0
+    update_ui({
+        transfer_progress = { value = final_pct, text = bar_label },
+        status_label = { text = summary },
+        transfer_state = build_transfer_state()
+    })
+    if dialog_id then p2p.ui.notify(summary) end
 end
 
 local function pump_upload()
@@ -764,9 +1044,92 @@ local function adapt_transfer_rate()
     end
 end
 
+local function start_mkdir_verify(item, err_text)
+    req_seq = req_seq + 1
+    local req_id = req_seq
+    local request = { req = req_id, item = item, err = err_text }
+    mkdir_verify_request = request
+    local function on_timeout()
+        if mkdir_verify_request ~= request then return end
+        mkdir_verify_request = nil
+        drop_queued_subtree(item.expected_path)
+        push_history({
+            id = item.qid,
+            dir = "upload",
+            name = item.display_name or item.name,
+            size = 0,
+            ok = false,
+            message = err_text or "创建远端目录超时"
+        })
+        last_batch_fail = last_batch_fail + 1
+        emit_transfer_state(true)
+        start_next_transfer()
+    end
+    request.timer = p2p.timer.after(4000, on_timeout)
+    send_json("list_req", { req = req_id, path = item.expected_path })
+end
+
 start_next_transfer = function()
-    if active or #queue == 0 then return end
+    if active or mkdir_request or mkdir_verify_request then return end
+    if #queue == 0 then
+        if not is_transfer_busy() then
+            flush_pending_dir_refreshes()
+            set_transfer_buttons(false)
+            if last_batch_ok > 0 or last_batch_fail > 0 then
+                local summary = last_batch_fail > 0
+                    and string.format("批量传输结束：成功 %d 个，失败 %d 个", last_batch_ok, last_batch_fail)
+                    or string.format("全部传输完成：共 %d 个", last_batch_ok)
+                last_batch_ok = 0
+                last_batch_fail = 0
+                update_ui({
+                    transfer_progress = { value = 100, text = "传输完成" },
+                    status_label = { text = summary },
+                    transfer_state = build_transfer_state()
+                })
+                if dialog_id then p2p.ui.notify(summary) end
+            else
+                emit_transfer_state(true)
+            end
+        end
+        return
+    end
+
     local item = table.remove(queue, 1)
+    if item.kind == "mkdir_remote" then
+        req_seq = req_seq + 1
+        local req_id = req_seq
+        local request = { req = req_id, item = item }
+        mkdir_request = request
+        set_transfer_buttons(true)
+        update_ui({
+            transfer_progress = { value = 0, text = "创建远端目录 " .. (item.display_name or item.name) },
+            status_label = { text = "正在创建远端文件夹：" .. (item.display_name or item.name) },
+            transfer_state = build_transfer_state()
+        })
+        local function on_timeout()
+            if mkdir_request ~= request then return end
+            mkdir_request = nil
+            drop_queued_subtree(item.expected_path)
+            push_history({
+                id = item.qid,
+                dir = "upload",
+                name = item.display_name or item.name,
+                size = 0,
+                ok = false,
+                message = "创建远端目录超时"
+            })
+            last_batch_fail = last_batch_fail + 1
+            emit_transfer_state(true)
+            start_next_transfer()
+        end
+        request.timer = p2p.timer.after(8000, on_timeout)
+        if not send_json("mkdir_req", { req = req_id, dir = item.dir, name = item.name }) then
+            if request.timer then p2p.timer.cancel(request.timer) end
+            on_timeout()
+        end
+        return
+    end
+
     transfer_seq = transfer_seq + 1
     local tid = transfer_seq
     local now = p2p.timer.now_ms()
@@ -774,13 +1137,24 @@ start_next_transfer = function()
     if item.dir == "upload" then
         local fh, size_or_err = p2p.fs.open_read(item.local_path)
         if not fh then
+            push_history({
+                id = item.qid or tid,
+                dir = "upload",
+                name = item.display_name or item.name,
+                size = item.size or 0,
+                ok = false,
+                message = "无法打开本机文件：" .. (size_or_err or "未知错误")
+            })
+            last_batch_fail = last_batch_fail + 1
             finish_active(false, "无法打开本机文件：" .. (size_or_err or "未知错误"))
             return
         end
         active = {
             id = tid,
+            qid = item.qid,
             dir = "upload",
             name = item.name,
+            display_name = item.display_name or item.name,
             local_path = item.local_path,
             remote_dir = item.remote_dir,
             fh = fh,
@@ -814,9 +1188,12 @@ start_next_transfer = function()
         end
         active = {
             id = tid,
+            qid = item.qid,
             dir = "download",
             name = item.name,
+            display_name = item.display_name or item.name,
             local_path = local_target,
+            local_dir = item.local_dir,
             remote_dir = item.remote_dir,
             fh = fh,
             total = item.size or 0,
@@ -833,13 +1210,115 @@ start_next_transfer = function()
     end
 end
 
+pump_remote_scan = function()
+    if scan_request then return end
+    if #scan_queue == 0 then
+        if not active and not mkdir_request and not mkdir_verify_request then
+            start_next_transfer()
+        else
+            emit_transfer_state(true)
+        end
+        return
+    end
+    local task = table.remove(scan_queue, 1)
+    req_seq = req_seq + 1
+    local req_id = req_seq
+    local request = { req = req_id, task = task, attempts = 0 }
+    scan_request = request
+    set_transfer_buttons(true)
+    update_ui({
+        status_label = { text = "正在扫描远端文件夹：" .. task.display_prefix },
+        transfer_state = build_transfer_state()
+    })
+    local function send_scan()
+        if scan_request ~= request then return end
+        if request.attempts == 3 then
+            scan_request = nil
+            push_history({
+                id = next_qid(),
+                dir = "download",
+                name = task.display_prefix,
+                size = 0,
+                ok = false,
+                message = "扫描远端文件夹超时"
+            })
+            last_batch_fail = last_batch_fail + 1
+            pump_remote_scan()
+            return
+        end
+        request.attempts = request.attempts + 1
+        request.timer = p2p.timer.after(4000, send_scan)
+        p2p.channel.send("list_req", p2p.json.encode({ req = req_id, path = task.remote_dir }))
+    end
+    send_scan()
+end
+
+local function enqueue_local_upload(local_path, name, target_remote_dir, display_prefix, depth, budget)
+    local st = p2p.fs.stat(local_path)
+    if not st or not st.exists or st.reparse then
+        return false
+    end
+    if not st.is_dir then
+        if budget.files >= MAX_BATCH_FILES then
+            budget.truncated = true
+            return false
+        end
+        budget.files = budget.files + 1
+        table.insert(queue, {
+            qid = next_qid(),
+            kind = "transfer",
+            dir = "upload",
+            name = name,
+            display_name = display_prefix .. name,
+            local_path = local_path,
+            remote_dir = target_remote_dir,
+            size = st.size or 0
+        })
+        return true
+    end
+
+    local sub_remote_dir = join_remote_path(target_remote_dir, name)
+    if not sub_remote_dir then return false end
+    table.insert(queue, {
+        qid = next_qid(),
+        kind = "mkdir_remote",
+        dir = target_remote_dir,
+        name = name,
+        display_name = display_prefix .. name .. "/",
+        expected_path = sub_remote_dir
+    })
+    need_remote_refresh = true
+    if depth >= MAX_RECURSION_DEPTH then
+        budget.truncated = true
+        return true
+    end
+    local listing = p2p.fs.list(local_path)
+    if not listing or type(listing.entries) ~= "table" then
+        return true
+    end
+    local child_prefix = display_prefix .. name .. "/"
+    for _, e in ipairs(listing.entries) do
+        if budget.files >= MAX_BATCH_FILES then
+            budget.truncated = true
+            break
+        end
+        local child_local = p2p.fs.join(local_path, e.name)
+        if child_local then
+            enqueue_local_upload(child_local, e.name, sub_remote_dir, child_prefix, depth + 1, budget)
+        end
+    end
+    return true
+end
+
 local function cancel_transfer(reason)
     if active then
         local id = active.id
         local dir = active.dir
         if dir == "upload" then send_json("up_cancel", { id = id })
         else send_json("dn_cancel", { id = id }) end
-        finish_active(false, reason or "已取消传输")
+        finish_active(false, reason or "已取消传输", true)
+    elseif is_transfer_busy() then
+        finish_active(false, reason or "已取消传输", true)
     end
 end
 
@@ -919,77 +1398,159 @@ local function handle_dialog_event(ev)
             request_remote_list(remote_dir, entry.name)
         end
     elseif ctrl == "upload_btn" and ev.event == "click" then
-        if active then return end
         if not peer_ready or remote_dir == "" then
             set_status("远端目录尚未就绪")
             return
         end
         local selected = values.local_table
         if type(selected) ~= "table" or #selected == 0 then
-            set_status("请先在左侧选择要上传的文件")
+            set_status("请先在左侧选择要上传的文件或文件夹")
             return
         end
-        local added = 0
-        local skipped_dirs = 0
+        local before_count = #queue
+        local budget = { files = 0, truncated = false }
         for _, name in ipairs(selected) do
             local entry = find_entry(local_entries, name)
             if entry then
-                if entry.is_dir then
-                    skipped_dirs = skipped_dirs + 1
-                else
-                    local joined = p2p.fs.join(local_dir, entry.name)
-                    if joined then
-                        table.insert(queue, {
-                            dir = "upload",
-                            name = entry.name,
-                            local_path = joined,
-                            remote_dir = remote_dir
-                        })
-                        added = added + 1
-                    end
+                local joined = p2p.fs.join(local_dir, entry.name)
+                if joined then
+                    enqueue_local_upload(joined, entry.name, remote_dir, "", 1, budget)
                 end
             end
         end
+        local added = #queue - before_count
         if added == 0 then
-            set_status(skipped_dirs > 0 and "暂不支持直接传输整个文件夹，请进入文件夹后选择文件" or "未选中可上传的文件")
+            set_status(budget.truncated and "所选文件夹超出单批文件数上限" or "未选中可上传的项目")
             return
         end
+        if active or mkdir_request or mkdir_verify_request then
+            set_status(string.format("已追加 %d 个项目到传输队列", added))
+        end
+        if budget.truncated then
+            set_status("部分深层目录或超出上限的文件已跳过，仅加入前 2000 个文件")
+        end
+        emit_transfer_state(true)
+        start_next_transfer()
+    elseif ctrl == "upload_paths" and ev.event == "drop" then
+        if not peer_ready or remote_dir == "" then
+            set_status("远端目录尚未就绪")
+            return
+        end
+        local paths = type(ev.paths) == "table" and ev.paths or {}
+        if #paths == 0 then return end
+        local before_count = #queue
+        local budget = { files = 0, truncated = false }
+        for _, p in ipairs(paths) do
+            local name = basename_of(p)
+            if name ~= "" then
+                enqueue_local_upload(p, name, remote_dir, "", 1, budget)
+            end
+        end
+        local added = #queue - before_count
+        if added == 0 then
+            set_status("拖入的文件无法访问或不可上传")
+            return
+        end
+        set_status(string.format("已加入 %d 个拖放项目到上传队列", added))
+        emit_transfer_state(true)
         start_next_transfer()
     elseif ctrl == "download_btn" and ev.event == "click" then
-        if active then return end
         if not peer_ready or local_dir == "" or remote_dir == "" then
             set_status("目录尚未就绪")
             return
         end
         local selected = values.remote_table
         if type(selected) ~= "table" or #selected == 0 then
-            set_status("请先在右侧选择要下载的文件")
+            set_status("请先在右侧选择要下载的文件或文件夹")
             return
         end
-        local added = 0
-        local skipped_dirs = 0
+        local before_queue = #queue
+        local before_scan = #scan_queue
+        if not scan_request and #scan_queue == 0 then
+            scan_budget = { files = 0, truncated = false }
+        end
         for _, name in ipairs(selected) do
             local entry = find_entry(remote_entries, name)
             if entry then
                 if entry.is_dir then
-                    skipped_dirs = skipped_dirs + 1
+                    local target_local = p2p.fs.join(local_dir, entry.name)
+                    local sub_remote = join_remote_path(remote_dir, entry.name)
+                    if target_local and sub_remote then
+                        local ok = p2p.fs.mkdir(target_local)
+                        local st = not ok and p2p.fs.stat(target_local) or nil
+                        if ok or (st and st.exists and st.is_dir) then
+                            need_local_refresh = true
+                            table.insert(scan_queue, {
+                                remote_dir = sub_remote,
+                                local_dir = target_local,
+                                display_prefix = entry.name .. "/",
+                                depth = 1
+                            })
+                        else
+                            push_history({
+                                id = next_qid(),
+                                dir = "download",
+                                name = entry.name .. "/",
+                                size = 0,
+                                ok = false,
+                                message = "无法创建本机文件夹：" .. entry.name
+                            })
+                            last_batch_fail = last_batch_fail + 1
+                        end
+                    end
                 else
                     table.insert(queue, {
+                        qid = next_qid(),
+                        kind = "transfer",
                         dir = "download",
                         name = entry.name,
+                        display_name = entry.name,
                         remote_dir = remote_dir,
                         local_dir = local_dir,
                         size = entry.size or 0
                     })
-                    added = added + 1
                 end
             end
         end
-        if added == 0 then
-            set_status(skipped_dirs > 0 and "暂不支持直接传输整个文件夹，请进入文件夹后选择文件" or "未选中可下载的文件")
+        local added_files = #queue - before_queue
+        local added_dirs = #scan_queue - before_scan
+        if added_files == 0 and added_dirs == 0 then
+            emit_transfer_state(true)
+            set_status("未选中可下载的项目")
             return
         end
-        start_next_transfer()
+        if active or mkdir_request then
+            set_status(string.format("已追加 %d 个下载任务到队列", added_files + added_dirs))
+        end
+        if added_dirs > 0 then
+            pump_remote_scan()
+        else
+            emit_transfer_state(true)
+            start_next_transfer()
+        end
+    elseif ctrl == "queue_remove" and ev.event == "click" then
+        local target_id = tonumber(ev.id)
+        if not target_id then return end
+        local removed_prefix = nil
+        for i = 1, #queue do
+            if queue[i].qid == target_id then
+                if queue[i].kind == "mkdir_remote" then
+                    removed_prefix = queue[i].expected_path
+                end
+                table.remove(queue, i)
+                break
+            end
+        end
+        if removed_prefix then
+            drop_queued_subtree(removed_prefix)
+        end
+        emit_transfer_state(true)
+        if not is_transfer_busy() then
+            set_transfer_buttons(false)
+        end
+    elseif ctrl == "history_clear" and ev.event == "click" then
+        history = {}
+        emit_transfer_state(true)
     elseif ctrl == "cancel_btn" and ev.event == "click" then
         cancel_transfer("已手动取消传输")
     end
@@ -1011,10 +1572,14 @@ local function open_transfer_dialog()
     local spec = {
         file_transfer = true,
         title = "文件传输 · P2P Remote",
-        width = 1020,
-        height = 640,
+        local_quick = local_quick_items,
+        remote_quick = remote_quick_items,
+        local_dir = initial_local,
+        remote_dir = remote_dir,
+        width = 1120,
+        height = 700,
         min_width = 760,
-        min_height = 460,
+        min_height = 500,
         body = {
             type = "vbox",
             spacing = 10,
@@ -1146,6 +1711,10 @@ p2p.timer.every(500, adapt_transfer_rate)
 
 p2p.session.on("disconnected", function()
     stop_browse_request()
+    stop_background_requests()
+    scan_queue = {}
+    need_local_refresh = false
+    need_remote_refresh = false
     peer_ready = false
     cancel_transfer("连接已断开")
     dialog_id = nil
@@ -1173,7 +1742,7 @@ p2p.channel.on_message(function(kind, payload)
             or "远端未加载文件传输插件，请检查插件是否已安装并启用。"
         peer_ready = false
         remote_dir, remote_parent, remote_entries, remote_quick_items = "", "", {}, {}
-        if active then finish_active(false, reason) end
+        if active or is_transfer_busy() then finish_active(false, reason, true) end
         set_transfer_buttons(false)
         update_ui({
             file_transfer_error = reason,
@@ -1181,7 +1750,14 @@ p2p.channel.on_message(function(kind, payload)
             remote_path = { text = "" },
             remote_up = { enabled = false },
             remote_quick = { items = remote_quick_items, selected = "" },
-            remote_table = { rows = {} }
+            remote_table = { rows = {} },
+            remote_pane = {
+                path = "",
+                parent = "",
+                loading = false,
+                error = reason,
+                ready = false
+            }
         })
         return
     end
@@ -1224,32 +1800,170 @@ p2p.channel.on_message(function(kind, payload)
             initial_remote = msg.home.home
         end
         update_ui({
-            remote_quick = { items = remote_quick_items, selected = initial_remote }
+            remote_quick = { items = remote_quick_items, selected = initial_remote },
+            remote_pane = {
+                path = remote_dir,
+                parent = remote_parent,
+                loading = false,
+                error = "",
+                ready = peer_ready
+            }
         })
         if initial_remote ~= "" then
             request_remote_list(initial_remote)
         else
-            update_ui({ remote_info = { text = "远端没有返回可浏览的位置，可输入路径或点击“刷新”。" } })
+            update_ui({
+                remote_info = { text = "远端没有返回可浏览的位置，可输入路径或点击“刷新”。" },
+                remote_pane = {
+                    path = "",
+                    parent = "",
+                    loading = false,
+                    error = "远端没有返回可浏览的位置，可输入路径或点击“刷新”。",
+                    ready = peer_ready
+                }
+            })
         end
     elseif kind == "list_res" then
+        if scan_request and msg.req == scan_request.req then
+            if scan_request.timer then p2p.timer.cancel(scan_request.timer) end
+            local task = scan_request.task
+            scan_request = nil
+            if msg.ok and type(msg.entries) == "table" then
+                for _, e in ipairs(msg.entries) do
+                    if e.is_dir then
+                        if task.depth < MAX_RECURSION_DEPTH then
+                            local child_local = p2p.fs.join(task.local_dir, e.name)
+                            local child_remote = join_remote_path(task.remote_dir, e.name)
+                            if child_local and child_remote then
+                                local ok = p2p.fs.mkdir(child_local)
+                                local st = not ok and p2p.fs.stat(child_local) or nil
+                                if ok or (st and st.exists and st.is_dir) then
+                                    table.insert(scan_queue, {
+                                        remote_dir = child_remote,
+                                        local_dir = child_local,
+                                        display_prefix = task.display_prefix .. e.name .. "/",
+                                        depth = task.depth + 1
+                                    })
+                                else
+                                    push_history({
+                                        id = next_qid(),
+                                        dir = "download",
+                                        name = task.display_prefix .. e.name .. "/",
+                                        size = 0,
+                                        ok = false,
+                                        message = "无法创建本机子目录：" .. e.name
+                                    })
+                                    last_batch_fail = last_batch_fail + 1
+                                end
+                            end
+                        else
+                            scan_budget.truncated = true
+                        end
+                    elseif scan_budget.files < MAX_BATCH_FILES then
+                        scan_budget.files = scan_budget.files + 1
+                        table.insert(queue, {
+                            qid = next_qid(),
+                            kind = "transfer",
+                            dir = "download",
+                            name = e.name,
+                            display_name = task.display_prefix .. e.name,
+                            remote_dir = task.remote_dir,
+                            local_dir = task.local_dir,
+                            size = e.size or 0
+                        })
+                    else
+                        scan_budget.truncated = true
+                    end
+                end
+            else
+                push_history({
+                    id = next_qid(),
+                    dir = "download",
+                    name = task.display_prefix,
+                    size = 0,
+                    ok = false,
+                    message = "读取远端目录失败：" .. (msg.err or "未知错误")
+                })
+                last_batch_fail = last_batch_fail + 1
+            end
+            pump_remote_scan()
+            if not active and not mkdir_request and not mkdir_verify_request and #queue > 0 then
+                start_next_transfer()
+            else
+                emit_transfer_state(true)
+            end
+            return
+        end
+
+        if mkdir_verify_request and msg.req == mkdir_verify_request.req then
+            if mkdir_verify_request.timer then p2p.timer.cancel(mkdir_verify_request.timer) end
+            local req_info = mkdir_verify_request
+            mkdir_verify_request = nil
+            if not msg.ok then
+                drop_queued_subtree(req_info.item.expected_path)
+                push_history({
+                    id = req_info.item.qid,
+                    dir = "upload",
+                    name = req_info.item.display_name or req_info.item.name,
+                    size = 0,
+                    ok = false,
+                    message = "新建远端目录失败：" .. (req_info.err or msg.err or "未知错误")
+                })
+                last_batch_fail = last_batch_fail + 1
+            end
+            emit_transfer_state(true)
+            start_next_transfer()
+            return
+        end
+
         if not browse_request or browse_request.kind ~= "list_req" or msg.req ~= browse_request.req then return end
         stop_browse_request()
         if not msg.ok then
-            update_ui({ remote_info = { text = "远端目录读取失败：" .. (msg.err or "未知错误") } })
+            local err_msg = "远端目录读取失败：" .. (msg.err or "未知错误")
+            update_ui({
+                remote_info = { text = err_msg },
+                remote_pane = {
+                    path = remote_dir,
+                    parent = remote_parent,
+                    loading = false,
+                    error = err_msg,
+                    ready = peer_ready
+                }
+            })
             return
         end
         remote_dir = msg.path or ""
         remote_parent = msg.parent or ""
         remote_entries = msg.entries or {}
-        set_transfer_buttons(active ~= nil)
+        set_transfer_buttons(is_transfer_busy())
         local info = string.format("远端：%d 项%s", #remote_entries, msg.truncated and "（已截断）" or "")
         update_ui({
             remote_path = { text = remote_dir },
             remote_up = { enabled = remote_parent ~= "" },
             remote_table = { rows = entries_to_rows(remote_entries) },
-            remote_info = { text = info }
+            remote_info = { text = info },
+            remote_pane = {
+                path = remote_dir,
+                parent = remote_parent,
+                truncated = msg.truncated == true,
+                loading = false,
+                error = "",
+                ready = peer_ready
+            }
         })
     elseif kind == "mkdir_res" then
+        if mkdir_request and msg.req == mkdir_request.req then
+            if mkdir_request.timer then p2p.timer.cancel(mkdir_request.timer) end
+            local item = mkdir_request.item
+            mkdir_request = nil
+            if msg.ok then
+                emit_transfer_state(true)
+                start_next_transfer()
+            else
+                start_mkdir_verify(item, msg.err)
+            end
+            return
+        end
         if msg.ok then
             set_status("已创建远端文件夹")
             if remote_dir ~= "" then request_remote_list(remote_dir) end
@@ -1270,7 +1984,8 @@ p2p.channel.on_message(function(kind, payload)
         end
     elseif kind == "up_done" then
         if active and active.dir == "upload" and active.id == msg.id then
-            finish_active(true, "已上传：" .. active.name)
+            local shown = active.display_name or active.name
+            finish_active(true, "已上传：" .. shown)
         end
     elseif kind == "up_err" then
         if active and active.dir == "upload" and active.id == msg.id then
@@ -1301,7 +2016,8 @@ p2p.channel.on_message(function(kind, payload)
                 finish_active(false, "保存本机文件失败：" .. (err or "未知错误"))
                 return
             end
-            finish_active(true, "已下载：" .. active.name)
+            local shown = active.display_name or active.name
+            finish_active(true, "已下载：" .. shown)
         end
     elseif kind == "dn_err" then
         if active and active.dir == "download" and active.id == msg.id then

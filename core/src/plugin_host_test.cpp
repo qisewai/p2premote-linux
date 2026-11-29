@@ -856,6 +856,70 @@ void TestFileTransfer(const std::filesystem::path& root) {
     }), "Download of binary file failed");
     Check(ReadBinaryFile(local_dir / "sample_down.bin") == down_bytes, "Downloaded binary content mismatch");
 
+    // 6b. Recursive folder upload, external path drop, and recursive folder download.
+    const auto up_folder = local_dir / "up_folder";
+    std::filesystem::create_directories(up_folder / "sub");
+    const std::string folder_up_bytes = "folder-upload-nested-payload-0123456789";
+    {
+        std::ofstream out(up_folder / "sub" / "nested.bin", std::ios::binary | std::ios::trunc);
+        Check(static_cast<bool>(out.write(folder_up_bytes.data(), static_cast<std::streamsize>(folder_up_bytes.size()))),
+            "Could not create nested upload test file");
+    }
+    const auto down_folder = remote_dir / "down_folder";
+    std::filesystem::create_directories(down_folder / "inner");
+    const std::string folder_down_bytes = "folder-download-nested-payload-987654";
+    {
+        std::ofstream out(down_folder / "inner" / "got.bin", std::ios::binary | std::ios::trunc);
+        Check(static_cast<bool>(out.write(folder_down_bytes.data(), static_cast<std::streamsize>(folder_down_bytes.size()))),
+            "Could not create nested download test file");
+    }
+    viewer->SendUiEvent({ft_dlg, "local_refresh", "click", "{}"});
+    viewer->SendUiEvent({ft_dlg, "remote_refresh", "click", "{}"});
+    viewer->SendUiEvent({ft_dlg, "upload_btn", "click",
+        R"({"values":{"local_path":)" + JsonEscape(local_dir.string()) +
+        R"(,"remote_path":)" + JsonEscape(remote_dir.string()) +
+        R"(,"local_table":["up_folder"],"remote_table":[]}})"});
+    Check(wait(8s, [&] {
+        drain_ui();
+        return std::filesystem::is_regular_file(remote_dir / "up_folder" / "sub" / "nested.bin") &&
+            std::filesystem::file_size(remote_dir / "up_folder" / "sub" / "nested.bin") == folder_up_bytes.size();
+    }), "Recursive folder upload failed");
+    Check(ReadBinaryFile(remote_dir / "up_folder" / "sub" / "nested.bin") == folder_up_bytes,
+        "Uploaded nested folder file content mismatch");
+
+    const auto dropped_dir = local_dir / "dropped_dir";
+    std::filesystem::create_directories(dropped_dir);
+    const std::string drop_bytes = "dropped-dir-payload-abcdef";
+    {
+        std::ofstream out(dropped_dir / "drop.bin", std::ios::binary | std::ios::trunc);
+        Check(static_cast<bool>(out.write(drop_bytes.data(), static_cast<std::streamsize>(drop_bytes.size()))),
+            "Could not create external drop test file");
+    }
+    viewer->SendUiEvent({ft_dlg, "upload_paths", "drop",
+        R"({"paths":[)" + JsonEscape(dropped_dir.string()) +
+        R"(],"values":{"local_path":)" + JsonEscape(local_dir.string()) +
+        R"(,"remote_path":)" + JsonEscape(remote_dir.string()) +
+        R"(,"local_table":[],"remote_table":[]}})"});
+    Check(wait(8s, [&] {
+        drain_ui();
+        return std::filesystem::is_regular_file(remote_dir / "dropped_dir" / "drop.bin") &&
+            std::filesystem::file_size(remote_dir / "dropped_dir" / "drop.bin") == drop_bytes.size();
+    }), "External drop folder upload failed");
+    Check(ReadBinaryFile(remote_dir / "dropped_dir" / "drop.bin") == drop_bytes,
+        "External drop file content mismatch");
+
+    viewer->SendUiEvent({ft_dlg, "download_btn", "click",
+        R"({"values":{"local_path":)" + JsonEscape(local_dir.string()) +
+        R"(,"remote_path":)" + JsonEscape(remote_dir.string()) +
+        R"(,"local_table":[],"remote_table":["down_folder"]}})"});
+    Check(wait(8s, [&] {
+        drain_ui();
+        return std::filesystem::is_regular_file(local_dir / "down_folder" / "inner" / "got.bin") &&
+            std::filesystem::file_size(local_dir / "down_folder" / "inner" / "got.bin") == folder_down_bytes.size();
+    }), "Recursive folder download failed");
+    Check(ReadBinaryFile(local_dir / "down_folder" / "inner" / "got.bin") == folder_down_bytes,
+        "Downloaded nested folder file content mismatch");
+
     // 7. End the locked session after writing part of another upload.
     Deliver(*host, {"file-transfer", "up_open",
         "{\"id\":127,\"dir\":" + JsonEscape(remote_str) + ",\"name\":\"interrupted.bin\",\"size\":65536}"});

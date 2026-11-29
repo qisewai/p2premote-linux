@@ -1,4 +1,5 @@
 #include "plugin_dialog.h"
+#include "file_transfer_dialog.h"
 #include "frameless_chrome.h"
 
 #include <QAbstractItemView>
@@ -630,8 +631,8 @@ void PluginDialogManager::closeAll() {
     current_stream_ = nullptr;
     auto copy = std::move(dialogs_);
     dialogs_.clear();
-    for (auto& [id, dialog] : copy) {
-        if (dialog) dialog->closeProgrammatically();
+    for (auto& [id, entry] : copy) {
+        if (entry.dialog && entry.close_programmatically) entry.close_programmatically();
     }
 }
 
@@ -643,9 +644,9 @@ void PluginDialogManager::applyCommand(const p2p_ui_command& command) {
     }
     if (kind == QStringLiteral("close")) {
         if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end()) {
-            auto* dialog = it->second;
+            auto entry = std::move(it->second);
             dialogs_.erase(it);
-            if (dialog) dialog->closeProgrammatically();
+            if (entry.dialog && entry.close_programmatically) entry.close_programmatically();
         }
         return;
     }
@@ -656,33 +657,48 @@ void PluginDialogManager::applyCommand(const p2p_ui_command& command) {
 
     if (kind == QStringLiteral("open")) {
         if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end()) {
-            auto* old = it->second;
+            auto old = std::move(it->second);
             dialogs_.erase(it);
-            if (old) old->closeProgrammatically();
+            if (old.dialog && old.close_programmatically) old.close_programmatically();
         }
-        auto* dialog = new PluginDialog(
-            command.dialog_id,
-            obj,
-            [this](uint32_t dialog_id, const QString& control, const QString& event, const QByteArray& payload) {
-                if (current_stream_) sendEvent(current_stream_, dialog_id, control, event, payload);
-            },
-            [this](uint32_t dialog_id, bool programmatic) {
-                dialogs_.erase(dialog_id);
-                emit dialogsChanged();
-                if (!programmatic && current_stream_) {
-                    sendEvent(current_stream_, dialog_id, QString{}, QStringLiteral("close"), QByteArrayLiteral("{}"));
-                }
-            },
-            parent_window_);
-        dialogs_[command.dialog_id] = dialog;
-        if (dialog->property("fileTransferDialog").toBool()) emit fileTransferPresented();
-        dialog->show();
-        dialog->raise();
-        dialog->activateWindow();
+        auto on_event = [this](uint32_t dialog_id, const QString& control, const QString& event, const QByteArray& payload) {
+            if (current_stream_) sendEvent(current_stream_, dialog_id, control, event, payload);
+        };
+        auto on_closed = [this](uint32_t dialog_id, bool programmatic) {
+            dialogs_.erase(dialog_id);
+            emit dialogsChanged();
+            if (!programmatic && current_stream_) {
+                sendEvent(current_stream_, dialog_id, QString{}, QStringLiteral("close"), QByteArrayLiteral("{}"));
+            }
+        };
+
+        ManagedDialog entry;
+        if (obj.value(QStringLiteral("file_transfer")).toBool()) {
+            auto* dialog = new FileTransferDialog(command.dialog_id, obj, remote_device_name_,
+                std::move(on_event), std::move(on_closed), parent_window_);
+            entry.dialog = dialog;
+            entry.is_file_transfer = true;
+            entry.apply_patch = [dialog](const QJsonObject& patch) { dialog->applyPatch(patch); };
+            entry.close_programmatically = [dialog] { dialog->closeProgrammatically(); };
+        } else {
+            auto* dialog = new PluginDialog(command.dialog_id, obj,
+                std::move(on_event), std::move(on_closed), parent_window_);
+            entry.dialog = dialog;
+            entry.is_file_transfer = false;
+            entry.apply_patch = [dialog](const QJsonObject& patch) { dialog->applyPatch(patch); };
+            entry.close_programmatically = [dialog] { dialog->closeProgrammatically(); };
+        }
+        auto* raw_dialog = entry.dialog.data();
+        const bool is_ft = entry.is_file_transfer;
+        dialogs_[command.dialog_id] = std::move(entry);
+        if (is_ft) emit fileTransferPresented();
+        raw_dialog->show();
+        raw_dialog->raise();
+        raw_dialog->activateWindow();
     } else if (kind == QStringLiteral("update")) {
-        if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end() && it->second) {
-            it->second->applyPatch(obj);
-            if (it->second->property("fileTransferDialog").toBool()) {
+        if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end() && it->second.dialog) {
+            it->second.apply_patch(obj);
+            if (it->second.is_file_transfer) {
                 const auto error = obj.value(QStringLiteral("file_transfer_error")).toString();
                 if (!error.isEmpty()) emit fileTransferUnavailable(error);
                 if (obj.value(QStringLiteral("activate")).toBool()) emit fileTransferPresented();

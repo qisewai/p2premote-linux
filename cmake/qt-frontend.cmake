@@ -16,6 +16,8 @@ add_executable(p2premote_qt WIN32
     viewer/qt/frameless_chrome.h
     viewer/qt/plugin_dialog.cpp
     viewer/qt/plugin_dialog.h
+    viewer/qt/file_transfer_dialog.cpp
+    viewer/qt/file_transfer_dialog.h
     viewer/qt/plugin_menu.cpp
     viewer/qt/plugin_menu.h
     viewer/qt/tool_connection_progress.cpp
@@ -87,6 +89,24 @@ target_include_directories(connection_stage_overlay_test PRIVATE core/include)
 target_link_libraries(connection_stage_overlay_test PRIVATE Qt6::Widgets)
 add_test(NAME connection_stage_overlay_test COMMAND connection_stage_overlay_test)
 set_tests_properties(connection_stage_overlay_test PROPERTIES TIMEOUT 10)
+
+add_executable(file_transfer_dialog_test
+    viewer/qt/file_transfer_dialog_test.cpp
+    viewer/qt/file_transfer_dialog.cpp
+    viewer/qt/file_transfer_dialog.h
+    viewer/qt/frameless_chrome.cpp
+    viewer/qt/frameless_chrome.h
+    viewer/qt/app_theme.cpp
+    viewer/qt/spin_icons.qrc
+    viewer/qt/app_theme.h)
+set_target_properties(file_transfer_dialog_test PROPERTIES AUTORCC ON AUTOMOC ON MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+target_compile_features(file_transfer_dialog_test PRIVATE cxx_std_20)
+target_compile_definitions(file_transfer_dialog_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(file_transfer_dialog_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+target_include_directories(file_transfer_dialog_test PRIVATE core/include viewer/qt)
+target_link_libraries(file_transfer_dialog_test PRIVATE Qt6::Widgets advapi32 dwmapi shell32 user32)
+add_test(NAME file_transfer_dialog_test COMMAND file_transfer_dialog_test)
+set_tests_properties(file_transfer_dialog_test PROPERTIES TIMEOUT 15)
 
 install(TARGETS p2premote_qt p2premote_service p2premote_core p2premote_mcp p2p_cli RUNTIME DESTINATION .)
 install(FILES "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll" DESTINATION .)

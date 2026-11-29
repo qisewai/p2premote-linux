@@ -59,6 +59,8 @@ qt6_add_executable(p2premote_linux_viewer
     viewer/qt/connection_stage_overlay.h
     viewer/qt/frameless_chrome.cpp
     viewer/qt/plugin_dialog.cpp
+    viewer/qt/file_transfer_dialog.cpp
+    viewer/qt/file_transfer_dialog.h
     viewer/qt/plugin_menu.cpp
     viewer/qt/tool_connection_progress.cpp
     viewer/qt/port_forward_dialog.cpp
@@ -217,3 +219,20 @@ target_include_directories(connection_stage_overlay_test PRIVATE core/include)
 target_link_libraries(connection_stage_overlay_test PRIVATE Qt6::Widgets)
 add_test(NAME connection_stage_overlay_test COMMAND connection_stage_overlay_test)
 set_tests_properties(connection_stage_overlay_test PROPERTIES TIMEOUT 10 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+add_executable(file_transfer_dialog_test
+    viewer/qt/file_transfer_dialog_test.cpp
+    viewer/qt/file_transfer_dialog.cpp
+    viewer/qt/file_transfer_dialog.h
+    viewer/qt/frameless_chrome.cpp
+    viewer/qt/frameless_chrome.h
+    viewer/qt/app_theme.cpp
+    viewer/qt/spin_icons.qrc
+    viewer/qt/app_theme.h)
+set_target_properties(file_transfer_dialog_test PROPERTIES AUTORCC ON AUTOMOC ON)
+target_compile_features(file_transfer_dialog_test PRIVATE cxx_std_20)
+target_compile_options(file_transfer_dialog_test PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(file_transfer_dialog_test PRIVATE core/include viewer/qt)
+target_link_libraries(file_transfer_dialog_test PRIVATE Qt6::Widgets)
+add_test(NAME file_transfer_dialog_test COMMAND file_transfer_dialog_test)
+set_tests_properties(file_transfer_dialog_test PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
