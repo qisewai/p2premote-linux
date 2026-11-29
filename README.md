@@ -4,19 +4,22 @@
 
 ## 一体化客户端与公网账号服务
 
-`p2premote_qt.exe`（Qt）和 `p2premote.exe`（原生 Windows 界面）均可作为主控和被控端。客户端默认填写 `https://111.170.34.243:8443`，也可选择自己的账号服务。登录后，选中账号下的在线设备并点击「连接设备」即可远控。Qt 客户端在「本机」打开「允许远程控制本机」后可配置局域网接收，登录并添加本机后可启用云端接收。原生 Windows 界面仍通过「开始接收」接入。选中设备并点击「移除设备」可撤销该设备的接收资格，正在进行的入站会话也会结束。
+`p2premote_qt.exe` 可以作为主控和被控端。客户端默认填写 `https://111.170.34.243:8443`，也可选择自己的账号服务。登录后，选中账号下的在线设备并点击「连接设备」即可远控。Qt 客户端在「本机」打开「允许远程控制本机」后可配置局域网接收，登录并添加本机后可启用云端接收。选中设备并点击「移除设备」可撤销该设备的接收资格，正在进行的入站会话也会结束。
 
 武汉入口使用应用内配置的服务器公钥校验 HTTPS 和 WSS。续签时沿用服务端公钥和签发 CA，更换公钥或 CA 时需要重新构建并更新客户端。
 
 Windows Qt 客户端默认在退出或被强制结束时断开入站会话，服务进入休眠。打开「无人值守」后，客户端退出仍可接收连接。关闭被控总开关会卸载服务。移动或更新客户端后，若「本机」提示「更新被控服务」，点击更新可保留现有通道和凭据。退出账号会先关闭云端接收，取消管理员授权会保留登录状态。
 
-在 Windows Qt 客户端登录已绑定的账号，并开启 AI Agent 诊断权限后，云端接收可交给当前桌面客户端逐次显示审批。此时云端会话使用客户端进程的权限。客户端退出后，后台服务按无人值守设置决定是否继续接收，后台不批准诊断请求。
+设备详情提供「文件传输」和「端口转发」快捷入口。文件传输在打开时连接设备。端口转发可以先配置监听地址和目标地址，点击「启动转发」后才连接。两种工具等待连接时都会显示动画和当前阶段。工具窗口和远控标签页共用设备连接，可以按任意顺序打开。关闭远控标签页后，已打开的工具和正在监听的端口转发规则可以继续使用；最后一个窗口关闭且转发规则清空后，客户端释放连接。当前独立打开工具仍使用现有远控协议，可能产生音视频流量。
 
 两端安装内置 `clipboard-sync` 插件后，已授权的远控会话支持双向复制粘贴文本。连接时会先同步主控端现有的文本，随后同步两端新复制的文本，每条最多 60 KiB。可将程序旁 `plugins/clipboard-sync/plugin.json` 的 `enabled` 改为 `false`，下次连接时关闭同步。插件接口见 [Lua 插件设计](lua-plugin-design.md)。
 
 两端更新客户端后，可用 `Ctrl+C` 复制文件或文件夹，在另一端的文件管理器中按 `Ctrl+V` 粘贴。两端均采用虚拟文件按需传输，仅在粘贴时读取文件内容。一次复制最多 512 项，含子文件和子目录，清单上限为 60 KiB。请保持会话连接和源文件可读。若要关闭文件剪贴板，把程序旁 `plugins/file-clipboard/plugin.json` 的 `enabled` 改为 `false` 并重新连接。
 
-Qt 主控的「输入」菜单提供快捷键、文本模板和键盘状态同步，「工具」菜单提供文件传输和远程终端，「画面」菜单提供智能画质和浮层开关。设置中的「输入与控制」「画面与音频」「画面浮层」提供对应配置。键盘同步和智能画质首次使用默认关闭。智能画质在「自动」档切换码率，分辨率独立设置。快捷输入和键盘同步需两端更新客户端。
+Qt 主控的「输入」菜单提供快捷键、文本模板和键盘状态同步，「远程工具」菜单提供文件传输和原生 TCP 端口转发，「画面」菜单提供智能画质和浮层开关。设置中的「输入与控制」「画面与音频」「画面浮层」提供对应配置。键盘同步和智能画质首次使用默认关闭。智能画质在「自动」档切换码率，分辨率独立设置。快捷输入和键盘同步需两端更新客户端。
+
+「端口转发」是默认启用的内置插件。在「设置 → 插件与扩展」中可以停用或移除。主控端停用后会释放监听端口，被控端停用后会关闭已有转发连接并拒绝新连接。已安装系统被控服务的电脑会请求系统授权，以便同步服务的开关。重新启用后，再次展开当前控制会话的「远程工具」即可打开「端口转发」。在「新增转发」中配置规则后，点击「启动转发」，通道就绪后开始监听。
+
 
 远控窗口顶部可分别选择 720p、1080p 或 1440p 的传输分辨率，以及省流、自动或清晰画质。默认使用 1080p、自动。三个画质档的视频码率预算上限分别为 2、8、16 Mbps，画面菜单显示被控端确认的值。浮层显示解码分辨率和 RTP 收发带宽，包含音频、数据、重传、填充和 SRTP 开销。会话两端都需要支持当前控制协议。
 
@@ -28,11 +31,11 @@ Viewer 的「连接状态」浮层默认位于画面右下角，显示会话时�
 
 公网 NAT 直连和 TURN 中继都启用动态帧率。画面变化时立即提交新帧，静止时约每秒刷新一次。断开后可导出 CSV，查看 ICE 统计中双方的公网映射候选、UDP 直连探测请求和回应的采样峰值。CSV 不包含候选地址。
 
-排查公网直连时，两台电脑都用诊断包里的 `Start-ICE-Diagnostics.cmd` 启动客户端，再连接一次并保持约 20 秒。脚本会在程序旁创建 `ice-logs`。每次建连最多记录首分钟的 ICE 候选地址、端口、路径选择和逐对探测收发计数。主控端日志为 `viewer-ice-*.log`，被控端为 `host-ice-*.log`。请私下分享日志中的网络地址。从源码构建时，可将 `tools/Start-ICE-Diagnostics.cmd` 复制到 `p2premote.exe` 旁使用，也可运行 `p2premote.exe --ice-trace "日志目录"`。
+排查公网直连时，两台电脑都用诊断包里的 `Start-ICE-Diagnostics.cmd` 启动客户端，再连接一次并保持约 20 秒。脚本会在程序旁创建 `ice-logs`。每次建连最多记录首分钟的 ICE 候选地址、端口、路径选择和逐对探测收发计数。主控端日志为 `viewer-ice-*.log`，被控端为 `host-ice-*.log`。请私下分享日志中的网络地址。从源码构建时，可将 `tools/Start-ICE-Diagnostics.cmd` 复制到 `p2premote_qt.exe` 旁使用，也可运行 `p2premote_qt.exe --ice-trace "日志目录"`。
 
-日志中的 `event=ice_connection`、`event=peer_connection` 和 `event=selected_pair` 记录 ICE 状态、整体连接状态和选路变化的时间。两端可用 `p2premote.exe --stun stun:103.236.93.69:23969 --stun-only --ice-trace ice-logs` 对照仅直连模式。该模式用于诊断，连接失败时会直接显示错误。日常启动会保留服务配置的 TURN 兜底。
+日志中的 `event=ice_connection`、`event=peer_connection` 和 `event=selected_pair` 记录 ICE 状态、整体连接状态和选路变化的时间。两端可用 `p2premote_qt.exe --stun stun:103.236.93.69:23969 --stun-only --ice-trace ice-logs` 对照仅直连模式。该模式用于诊断，连接失败时会直接显示错误。日常启动会保留服务配置的 TURN 兜底。
 
-两端都用 `p2premote.exe --relay-only` 启动并连线，可强制通过账号服务提供的 TURN 中继。
+两端都用 `p2premote_qt.exe --relay-only` 启动并连线，可强制通过账号服务提供的 TURN 中继。
 
 账号和设备保存在服务端的数据库文件中。同一 Windows 用户再次登录会沿用本机的设备标识。服务使用 HTTPS/WSS，TURN 使用与登录会话绑定的临时凭据。WebRTC 按 ICE 候选建立连接，可直连时优先直连，也可通过同一服务的 TURN 转发加密视频与键鼠数据。Viewer 面板显示「直连」或「TURN 中继」。
 
@@ -53,11 +56,11 @@ PUBLIC_IPV4='203.0.113.10'
 
 使用 Nginx 提供标准 HTTPS 443 时，可给同一个 Go 服务增加 `-proxy-socket /run/p2premote-web/nginx.sock -proxy-gid <Nginx 的组 ID>`。让 Nginx 通过该 Unix socket 转发 HTTP 和 `/signal` 的 WebSocket，并将 `X-P2PRemote-Client-IP` 覆盖为 Nginx 看到的客户端地址。客户端填写 `https://remote.example.com`。限制 socket 目录和组权限，并为 STUN/TURN 保留各自的监听端口。
 
-如果 Windows 客户端登录超时，可以用 `p2premote.exe --compat-account` 启动兼容登录。兼容模式通过 libcurl 和 Windows 证书库处理账号请求，服务地址仍填写 HTTPS 根地址。
+如果 Windows 客户端登录超时，可以用 `p2premote_qt.exe --compat-account` 启动兼容登录。兼容模式通过 libcurl 和 Windows 证书库处理账号请求，服务地址仍填写 HTTPS 根地址。
 
 ### 本机运行
 
-在 Windows 解压目录中运行以下命令，然后启动同目录的 `p2premote.exe`，服务地址填写 `http://127.0.0.1:8788`。
+在 Windows 解压目录中运行以下命令，然后启动同目录的 `p2premote_qt.exe`，服务地址填写 `http://127.0.0.1:8788`。
 
 ```powershell
 .\p2premote_service.exe -bind 127.0.0.1 -port 8788 -managed-db .\accounts.db -turn-ip 127.0.0.1
@@ -67,7 +70,7 @@ PUBLIC_IPV4='203.0.113.10'
 
 ## 构建与运行
 
-目标运行环境为 Windows 11 x64 的 SDR 桌面，显卡需支持 D3D11。构建需要 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载、Windows SDK 10.0.22621.0 或更新版本，以及 CMake 3.23 或更新版本。Win32 预设无需 vcpkg 依赖，Qt 6 客户端使用独立预设。
+目标运行环境为 Windows 11 x64 的 SDR 桌面，显卡需支持 D3D11。构建需要 Visual Studio 2022 的「使用 C++ 的桌面开发」工作负载、Windows SDK 10.0.22621.0 或更新版本，以及 CMake 3.23 或更新版本。Windows 采集实验使用 `windows-x64` 预设，Qt 6 客户端使用 `windows-x64-qt` 预设。
 
 在 Visual Studio Developer PowerShell 中构建并启动预览。
 
@@ -325,12 +328,12 @@ out\minirtc-probe\p2premote_minirtc_probe.exe viewer wss://127.0.0.1:47000/signa
 
 ### 账号模式使用 MiniRTC
 
-使用 x64 Visual Studio 开发终端构建库和正式客户端。把 `p2premote.exe`、`p2premote_minirtc.dll`、`plugins/` 及 `lua-notice.html` 一起放到两台电脑，并保持相对路径。
+使用 x64 Visual Studio 开发终端构建库和正式客户端。将完整安装目录复制到两台电脑，并保持相对路径。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools/minirtc_probe/Build.ps1
-cmake --preset windows-x64-webrtc -DP2PREMOTE_MINIRTC_DIR=out/minirtc
-cmake --build --preset windows-x64-webrtc-release --target p2premote
+cmake --preset windows-x64-qt -DP2PREMOTE_MINIRTC_DIR=out/minirtc
+cmake --build --preset windows-x64-qt-release
 ```
 
 账号服务使用当前 `signaling` 源码构建，沿用现有数据库、已登记设备、HTTPS 和 TURN 配置。手动设备管理使用 `/api/v2`，需要一起升级账号服务和客户端。两端使用 MiniRTC 建立会话，符合配置时同时尝试公网直连和 TURN 中继。可用 `-stun-urls stun:103.236.93.69:23969` 指定西安 STUN。
@@ -339,24 +342,22 @@ cmake --build --preset windows-x64-webrtc-release --target p2premote
 
 MiniRTC 主控端直接上传解码后的 NV12 两个平面，由 D3D11 执行 BT.709 转色。使用该路径时状态区显示「GPU 转换」。显卡无法初始化 NV12 纹理或着色器时，客户端使用原有的 CPU 转色路径。
 
-用 `p2premote.exe --latency-trace <目录>` 启动两端，正常断开后会写出延迟 CSV。按输入序号对齐移动、左键和滚轮事件。被控端按帧号记录采集及提交，主控端按本机帧标识对齐 `minirtc_frame_assembled`、`minirtc_decoder_complete`、`minirtc_frame_queued` 与 `frame_present_begin`、`frame_present_submitted`。这些时间戳适合计算各自主机内的耗时。跨机输入时间需对齐时钟，端到端回显也可用变色测试图在主控端计时。
+用 `p2premote_qt.exe --latency-trace <目录>` 启动两端，正常断开后会写出延迟 CSV。按输入序号对齐移动、左键和滚轮事件。被控端按帧号记录采集及提交，主控端按本机帧标识对齐 `minirtc_frame_assembled`、`minirtc_decoder_complete`、`minirtc_frame_queued` 与 `frame_present_begin`、`frame_present_submitted`。这些时间戳适合计算各自主机内的耗时。跨机输入时间需对齐时钟，端到端回显也可用变色测试图在主控端计时。
 
 `minirtc_send_queue_interval` 统计该报告周期内成功发送的普通视频 RTP 包。`id` 为样本数，`aux` 为累计队列等待微秒数，`flags` 为第 95 百分位的毫秒分桶。最高桶包含 100 ms 及以上。`frame_present_called` 和 `frame_present_submitted` 分别记录 DXGI `Present` 调用前和返回时的时间，与面板实际显示分开测量。
 
 ### Qt 6 客户端
 
-Qt Widgets 客户端使用 `p2premote_core.dll` 的 [C ABI](core/include/p2premote/core_api.h) 访问账号、会话、D3D11 视频和 Lua 插件。两者在 Windows x64 上分别使用动态与静态 MSVC 运行库。Qt 界面通过 Windows 等待句柄驱动采集和呈现。Win32 客户端 `p2premote.exe` 仍可单独构建和部署。
+Qt Widgets 客户端使用 `p2premote_core.dll` 的 [C ABI](core/include/p2premote/core_api.h) 访问账号、会话、D3D11 视频和 Lua 插件。两者在 Windows x64 上分别使用动态与静态 MSVC 运行库。Qt 界面通过 Windows 等待句柄驱动采集和呈现。
 
-在 x64 Visual Studio 开发终端中设置 `VCPKG_ROOT`，指向已完成 `bootstrap-vcpkg.bat` 的 vcpkg 仓库。以下预设通过 vcpkg 的 `qt-ui` 特性安装 Qt 6，再构建和安装两个客户端。当前验证使用 Qt 6.11.3 和 vcpkg 提交 `277978ad2eddc3b05ecf288dcd33071968cd2f79`。
-
-Qt 远程终端需要 [libghostty-vt 1.0.1 Windows x64 预编译包](https://release.files.ghostty.org/libghostty-vt/1.0.1/ghostty-vt-1.0.1-x86_64-windows-gnu.zip)。按 [Ghostty 官方说明](https://lib.ghostty.org/vt/installing.html#windows) 验证后解压到 `out/ghostty-vt`，让 `out/ghostty-vt/ghostty-vt-1.0.1-x86_64-windows-gnu` 直接包含 `bin/`、`include/` 和 `lib/`。如果解压到其他位置，在首次配置时加上 `-DP2PREMOTE_GHOSTTY_VT_DIR="C:/path/to/ghostty-vt-1.0.1-x86_64-windows-gnu"`。
+在 x64 Visual Studio 开发终端中设置 `VCPKG_ROOT`，指向已完成 `bootstrap-vcpkg.bat` 的 vcpkg 仓库。以下预设通过 vcpkg 的 `qt-ui` 特性安装 Qt 6，再构建和安装 Qt 客户端。当前验证使用 Qt 6.11.3 和 vcpkg 提交 `277978ad2eddc3b05ecf288dcd33071968cd2f79`。
 
 Windows 发布产物统一放在仓库根目录的 `dist/` 下。
 
 - `dist/app/` 存放最新 Release 程序、运行库和插件。直接运行其中的 `p2premote_qt.exe`。
 - `dist/packages/` 存放带时间戳的便携 ZIP。把 ZIP 拷到目标电脑，完整解压后运行 `p2premote_qt.exe`。
 
-准备好构建依赖后，双击仓库根目录的 [Package-Windows.cmd](Package-Windows.cmd) 即可更新程序并生成 ZIP。依赖放在自定义目录时，可用 `.\Package-Windows.cmd -VcpkgRoot <路径> -MiniRtcDir <路径> -GhosttyVtDir <路径>`，也可加 `-OutputDirectory <路径>` 指定 ZIP 输出位置。
+准备好构建依赖后，双击仓库根目录的 [Package-Windows.cmd](Package-Windows.cmd) 即可更新程序并生成 ZIP。依赖放在自定义目录时，可用 `.\Package-Windows.cmd -VcpkgRoot <路径> -MiniRtcDir <路径>`，也可加 `-OutputDirectory <路径>` 指定 ZIP 输出位置。
 
 也可以手动配置、编译和部署：
 
@@ -368,11 +369,13 @@ ctest --preset windows-x64-qt-release
 
 在安装目录运行 `p2premote_qt.exe`。选择「记住密码并自动登录」后，成功登录的凭据按服务地址写入 Windows 凭据管理器。下次启动时，客户端用上次成功登录的服务地址和已保存的凭据自动登录。主动「退出账号」会暂停自动登录，重新手动登录并保存凭据后恢复。主窗口关闭可收起到系统托盘，托盘菜单可停止接收或退出程序。远控时 F11 切换全屏，鼠标移到窗口顶边可打开工具栏。点击画面接管键鼠后，按 F12 释放。
 
-启用系统服务时，安装程序会把被控端组件和加密的账号配置部署到 `Program Files\P2PRemoteHost`。旧版系统服务需要先卸载，再从新版客户端启用并重新绑定。文件传输、文件剪贴板和远程终端适用于登录用户进程中的普通接收模式。
+启用系统服务时，安装程序会把被控端组件和加密的账号配置部署到 `Program Files\P2PRemoteHost`。旧版系统服务需要先卸载，再从新版客户端启用并重新绑定。后台服务在已授权会话连接时按需启动控制台用户的插件代理。文件传输在锁屏时继续，文本剪贴板、文件剪贴板和键盘状态同步暂停到解锁，注销会中止用户态插件操作。原生 TCP 端口转发在已授权控制的后台服务和普通接收会话中均可用，主控端可指定监听 IP 和端口，并将连接转发至被控端可访问的目标 IP 和 TCP 端口。两端支持 IPv4 和 IPv6。监听端口填 0 时自动分配，监听地址填 `0.0.0.0` 或 `::` 时覆盖相应地址族的所有接口。
 
 远控画面获得键鼠焦点时，主控端暂时使用直接键盘输入。按 F12、切换标签页或离开画面会恢复原输入法。
 
-在 Qt 远控窗口的「画面 → 画面浮层」可以分别开关各插件，也可以一键隐藏全部。选择会保存，关闭总开关后保留各插件的选择。「连接状态」默认显示在右下角，「会话秒表」默认隐藏，启用后显示在右上角。字号、位置和不透明度可以在设置中心的对应插件页调整，保存后立即应用。
+Qt 远控窗口的「画面 → 画面浮层」可分别开关连接状态和会话秒表，也可一键隐藏全部。连接状态默认位于右下角，秒表默认隐藏，启用后位于右上角。两者由同一个「画面浮层」插件提供，字号、位置和不透明度可在设置中心的「远控与媒体 → 画面浮层」分别调整。
+
+Windows 和 Linux 的设置中心共用两级导航，搜索框可以按页面、卡片、选项和说明查找设置。「插件与扩展」在右侧集中列出已注册的插件。可以启用、停用、移除插件，有配置项的插件提供「配置」按钮。插件也可在清单中声明其他设置入口。参见 [插件设置页声明](lua-plugin-design.md#qt-设置页位置)。
 
 便携目录的 `licenses/` 包含 vcpkg 提供的 Qt 与其依赖许可。Qt Base 的对应源码归档可在 [Qt 下载站](https://download.qt.io/archive/qt/6.11/6.11.3/submodules/) 获取，构建补丁来自 [vcpkg qtbase port](https://github.com/microsoft/vcpkg/tree/277978ad2eddc3b05ecf288dcd33071968cd2f79/ports/qtbase)。
 
@@ -390,9 +393,9 @@ ctest --preset windows-x64-qt-release
 
 Linux x86-64 主控端与 Windows 共享 Qt 主窗口、设置、会话标签和控制中心。可在「局域网直连」中选择发现的被控端，或输入地址、端口与验证码。登录账号后可在「我的设备」中连接在线设备。点击远程画面接管键鼠，F11 切换全屏，F12 释放键鼠。支持播放远端声音和从当前会话发送麦克风声音。
 
-两端使用相同的 Lua 脚本和插件协议。Linux 支持文本剪贴板、文件剪贴板、文件传输窗口、远程终端、快捷宏、键盘锁定状态、自动码率、连接状态、会话秒表和只读诊断。账号和局域网凭据使用桌面的 Secret Service 密钥环，已保存的账号可在客户端启动时自动登录。
+两端使用相同的 Lua 脚本和插件协议。Linux 支持文本剪贴板、文件剪贴板、文件传输窗口、原生 TCP 端口转发、快捷宏、键盘锁定状态、自动码率、连接状态和会话秒表。账号和局域网凭据使用桌面的 Secret Service 密钥环，已保存的账号可在客户端启动时自动登录。
 
-Linux 作为被控端时，局域网和云端连接均支持双向文本和文件剪贴板。桌面辅助进程以当前登录用户身份运行，只在已授权会话连接到已解锁的本地 X11 桌面时接入剪贴板。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏、注销或切换到另一用户的桌面会断开剪贴板共享，返回桌面后重新连接远控会话即可恢复。
+Linux 作为被控端时，局域网和云端连接均支持文件传输及双向文本和文件剪贴板。桌面辅助进程以当前登录用户身份为每条已授权会话运行独立插件。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏时文件传输继续，剪贴板和键盘状态同步暂停，解锁后恢复。注销或切换用户会关闭原用户的插件并中止正在进行的文件传输。
 
 Linux 文件管理器和 Windows 资源管理器可以双向复制粘贴文件或文件夹。两侧均通过虚拟文件在粘贴时按需读取内容：Linux 接收时通过用户态 FUSE3 挂载只读虚拟目录（需要 `/dev/fuse` 与 `fusermount3`），复制时不提前下载文件内容，也不占用本地临时目录空间。
 
@@ -404,7 +407,7 @@ Linux 被控端默认以最高 30 fps 检查桌面变化。局域网和云端会
 
 Qt 客户端使用 [C ABI v2](core/include/p2premote/core_api_v2.h) 的 UTF-8 登录和会话入口、类型化渲染目标以及通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动，原有 [C ABI](core/include/p2premote/core_api.h) 继续可用。
 
-构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包，以及 [libghostty-vt 1.0.1](https://lib.ghostty.org/vt/installing.html#build-from-source)。Linux 上从源码构建 libghostty-vt，可安装到 `~/.local/share/p2premote/ghostty-vt`，也可在配置时用 `CMAKE_PREFIX_PATH` 指定其前缀。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。
+构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。
 
 Ubuntu 上还需安装 `libavcodec-dev libavutil-dev` 来构建 MiniRTC，安装 `zlib1g-dev libbz2-dev` 来构建更新模块，以及安装 `libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxau-dev libsystemd-dev libpulse-dev` 来构建被控服务。
 

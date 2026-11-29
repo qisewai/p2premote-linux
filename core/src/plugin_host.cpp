@@ -1,5 +1,5 @@
 #include "plugin_host.h"
-#include "pty_session.h"
+#include "port_forward_policy.h"
 #if defined(_WIN32)
 #include "agent_audit.h"
 #include "winrt_apartment.h"
@@ -11,6 +11,12 @@
 #endif
 
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/plugin_registration.h>
+#include <p2premote/user_bridge_protocol.h>
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include <lua.hpp>
 
@@ -118,7 +124,6 @@ struct Manifest {
     bool config{};
     bool video{};
     bool fs{};
-    bool pty{};
     bool overlay{};
     bool sys{};
     PluginOverlayItem overlay_defaults;
@@ -232,7 +237,6 @@ std::optional<Manifest> ReadManifest(
         else if (name == "config") manifest.config = true;
         else if (name == "video") manifest.video = true;
         else if (name == "fs") manifest.fs = true;
-        else if (name == "pty") manifest.pty = true;
         else if (name == "overlay") manifest.overlay = true;
         else if (name == "sys") manifest.sys = true;
         else throw std::runtime_error("Unknown plugin permission");
@@ -1083,13 +1087,25 @@ private:
 class PluginRuntime {
 public:
     PluginRuntime(bool host, const PluginHost::SendFrame& send, const std::atomic_bool& connected,
+        const std::atomic_bool& desktop_unlocked,
         Workspace& workspace, std::filesystem::path config_root, PluginWake& wake, bool local_overlay,
-        PluginOverlays& overlays, bool diagnostics_only)
-        : host(host), local_overlay(local_overlay), diagnostics_only(diagnostics_only),
+        PluginOverlays& overlays, bool diagnostics_only, bool user_session_only)
+        : host(host), local_overlay(local_overlay), diagnostics_only(diagnostics_only), user_session_only(user_session_only),
           workspace(workspace), config_root(std::move(config_root)),
-          wake(wake), overlays(overlays), send_(send), connected_(connected) {}
+          wake(wake), overlays(overlays), send_(send), connected_(connected), desktop_unlocked_(desktop_unlocked) {}
 
     bool Connected() const noexcept { return connected_.load(); }
+    bool DesktopUnlocked() const noexcept { return !host || desktop_unlocked_.load(); }
+
+    void EnableFileClipboard() {
+        if (file_clipboard || !clipboard || !clipboard->Available()) return;
+        clipboard->WatchFiles();
+#if defined(_WIN32)
+        file_clipboard.emplace(wake.Native());
+#else
+        file_clipboard.emplace([&wake = wake] { wake.Signal(); });
+#endif
+    }
 
     bool Send(PluginPacket packet) noexcept {
         if (!Connected()) return false;
@@ -1112,6 +1128,7 @@ public:
     const bool host;
     const bool local_overlay;
     const bool diagnostics_only;
+    const bool user_session_only;
     Workspace& workspace;
     const std::filesystem::path config_root;
     PluginWake& wake;
@@ -1123,6 +1140,7 @@ public:
 private:
     const PluginHost::SendFrame& send_;
     const std::atomic_bool& connected_;
+    const std::atomic_bool& desktop_unlocked_;
     Tick send_period_end_{};
     std::size_t send_bytes_left_{};
     unsigned send_frames_left_{};
@@ -1142,21 +1160,33 @@ public:
         ClearMenu();
         ClearDialogs();
         ClearFiles();
-        ClearPtys();
         lua_close(state_);
     }
     LuaPlugin(const LuaPlugin&) = delete;
     LuaPlugin& operator=(const LuaPlugin&) = delete;
 
-    bool Load(std::string_view script) { return Run(Initialize, &script); }
+    bool Load(std::string_view script) {
+        loading_ = !runtime_.user_session_only;
+        const auto loaded = Run(Initialize, &script);
+        loading_ = false;
+        return loaded;
+    }
     const Manifest& Info() const noexcept { return manifest_; }
+    bool RequiresUnlocked() const noexcept {
+        return runtime_.host && (manifest_.clipboard || manifest_.file_clipboard || manifest_.input);
+    }
+    bool Active() const noexcept {
+        return (active_ || loading_) && runtime_.Connected() && (!RequiresUnlocked() || runtime_.DesktopUnlocked());
+    }
 
     void ConnectionChanged(bool connected) {
+        if (active_ == connected) return;
+        active_ = connected;
         Call(connected ? callbacks_.connected : callbacks_.disconnected);
         if (!connected) {
+            CaptureLockKeys(false);
             ClearDialogs();
             ClearFiles();
-            ClearPtys();
         }
     }
 
@@ -1304,11 +1334,6 @@ private:
 #else
     using FileSlot = LinuxPluginFile;
 #endif
-
-    struct PtySlot {
-        std::uint32_t id{};
-        std::unique_ptr<PtySession> session;
-    };
     void ClearMenu() noexcept {
         for (auto& item : menu_) {
             if (item.id) {
@@ -1338,9 +1363,6 @@ private:
             CloseHandle(slot.handle);
             slot.handle = INVALID_HANDLE_VALUE;
         }
-        if (slot.writable && !slot.temp_path.empty()) {
-            DeleteFileW(slot.temp_path.c_str());
-        }
         slot = {};
     }
 
@@ -1351,15 +1373,6 @@ private:
     void ClearFiles() noexcept {
         for (auto& slot : files_) {
             if (slot.id) CloseFileSlot(slot);
-        }
-    }
-
-    void ClearPtys() noexcept {
-        for (auto& slot : ptys_) {
-            if (slot.session) {
-                try { slot.session->Close(); } catch (...) {}
-            }
-            slot = {};
         }
     }
     void CaptureLockKeys(bool capture) noexcept {
@@ -1418,7 +1431,6 @@ private:
         ClearMenu();
         ClearDialogs();
         ClearFiles();
-        ClearPtys();
         return false;
     }
 
@@ -1467,7 +1479,7 @@ private:
         auto& self = Self(state);
         const auto type = CheckString(state, 1);
         const auto payload = CheckString(state, 2);
-        lua_pushboolean(state, self.runtime_.Send({self.manifest_.id, type, payload}));
+        lua_pushboolean(state, self.Active() && self.runtime_.Send({self.manifest_.id, type, payload}));
         return 1;
     }
 
@@ -1482,7 +1494,7 @@ private:
         auto& runtime = Self(state).runtime_;
         const auto text = CheckString(state, 1);
         bool queued{};
-        try { queued = runtime.Connected() && runtime.clipboard && runtime.clipboard->SetText(text); }
+        try { queued = Self(state).Active() && runtime.clipboard && runtime.clipboard->SetText(text); }
         catch (...) {}
         lua_pushboolean(state, queued);
         return 1;
@@ -1532,7 +1544,7 @@ private:
 #endif
         try {
             std::vector<ClipboardFile> files;
-            if (runtime.Connected() && runtime.file_clipboard && ReadFileDescriptors(state, files)) {
+            if (self.Active() && runtime.file_clipboard && ReadFileDescriptors(state, files)) {
 #if defined(_WIN32)
                 published = runtime.file_clipboard->Publish(offer, files);
 #else
@@ -2151,11 +2163,27 @@ private:
             return FsError(state, "目标路径不可写入");
         }
         const auto next_id = ++self.next_file_;
-        const auto temp_name = L".p2ptmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(next_id);
+        std::array<UCHAR, 12> random{};
+        if (BCryptGenRandom(nullptr, random.data(), static_cast<ULONG>(random.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+            return FsError(state, "无法生成临时文件名");
+        }
+        std::wstring temp_name = L".p2ptmp.";
+        constexpr wchar_t hex[] = L"0123456789abcdef";
+        for (const auto byte : random) {
+            temp_name += hex[byte >> 4];
+            temp_name += hex[byte & 0xf];
+        }
         const auto temp_path = path->parent_path() / temp_name;
-        HANDLE file = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        HANDLE file = CreateFileW(temp_path.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
             FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (file == INVALID_HANDLE_VALUE) return FsError(state, Win32ErrorUtf8(GetLastError()));
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            const auto error = GetLastError();
+            CloseHandle(file);
+            DeleteFileW(temp_path.c_str());
+            return FsError(state, Win32ErrorUtf8(error));
+        }
         slot->id = next_id;
         slot->handle = file;
         slot->writable = true;
@@ -2208,6 +2236,13 @@ private:
         if (slot->hash) {
             BCryptDestroyHash(slot->hash);
             slot->hash = nullptr;
+        }
+        FILE_DISPOSITION_INFO disposition{FALSE};
+        if (!FlushFileBuffers(slot->handle) ||
+            !SetFileInformationByHandle(slot->handle, FileDispositionInfo, &disposition, sizeof(disposition))) {
+            const auto error = GetLastError();
+            self.CloseFileSlot(*slot);
+            return FsBoolError(state, Win32ErrorUtf8(error));
         }
         CloseHandle(slot->handle);
         slot->handle = INVALID_HANDLE_VALUE;
@@ -2340,7 +2375,7 @@ private:
         luaL_checktype(state, 2, LUA_TBOOLEAN);
         const auto& runtime = Self(state).runtime_;
         const auto vk = key == "caps_lock" ? VK_CAPITAL : key == "num_lock" ? VK_NUMLOCK : 0;
-        lua_pushboolean(state, vk && runtime.host && runtime.Connected() && SetLockKey(static_cast<WORD>(vk), lua_toboolean(state, 2) != 0));
+        lua_pushboolean(state, vk && runtime.host && Self(state).Active() && SetLockKey(static_cast<WORD>(vk), lua_toboolean(state, 2) != 0));
         return 1;
     }
 
@@ -2349,7 +2384,7 @@ private:
         const auto key = CheckString(state, 1);
         luaL_checktype(state, 2, LUA_TBOOLEAN);
         const auto& runtime = Self(state).runtime_;
-        lua_pushboolean(state, runtime.host && runtime.Connected() && setHostLockKey(key, lua_toboolean(state, 2) != 0));
+        lua_pushboolean(state, runtime.host && Self(state).Active() && setHostLockKey(key, lua_toboolean(state, 2) != 0));
         return 1;
     }
 
@@ -2357,7 +2392,7 @@ private:
     static int SetIme(lua_State* state) {
         luaL_checktype(state, 1, LUA_TBOOLEAN);
         const auto& runtime = Self(state).runtime_;
-        lua_pushboolean(state, runtime.host && runtime.Connected() && ForegroundIme(lua_toboolean(state, 1) != 0).has_value());
+        lua_pushboolean(state, runtime.host && Self(state).Active() && ForegroundIme(lua_toboolean(state, 1) != 0).has_value());
         return 1;
     }
 
@@ -2402,6 +2437,7 @@ private:
         std::optional<int> priority, font_size, opacity;
         std::uint32_t background{overlay_default_color}, foreground{overlay_default_color};
         bool monospace{}, visible{true};
+        std::optional<bool> default_visible;
     };
 
     static std::uint32_t OverlayColor(std::string_view value) {
@@ -2426,6 +2462,7 @@ private:
             item.text_rgb = options.foreground;
             item.bg_rgb = options.background;
             item.visible = options.visible;
+            item.default_visible = options.default_visible.value_or(item.default_visible);
             item.monospace = options.monospace;
             return runtime_.overlays.Set(std::move(item));
         } catch (...) {
@@ -2468,9 +2505,13 @@ private:
             return value;
         };
         const auto text = string("text");
+        field("default_visible");
+        const auto default_visible = lua_isboolean(state, -1)
+            ? std::optional<bool>(lua_toboolean(state, -1) != 0) : std::nullopt;
+        lua_pop(state, 1);
         const OverlayOptions options{ParseOverlayAnchor(string("anchor")), integer("priority", -1000, 1000),
             integer("font_size", 9, 20), integer("opacity", 0, 255), OverlayColor(string("bg_color")),
-            OverlayColor(string("text_color")), boolean("monospace", false), boolean("visible", true)};
+            OverlayColor(string("text_color")), boolean("monospace", false), boolean("visible", true), default_visible};
         lua_pushboolean(state, Self(state).PublishOverlay(slot, text, options));
         return 1;
     }
@@ -2835,101 +2876,6 @@ private:
         PushString(state, *decoded);
         return 1;
     }
-
-    static int PtyOpen(lua_State* state) {
-        auto& self = Self(state);
-        if (!self.runtime_.host || !self.runtime_.Connected()) {
-            lua_pushnil(state);
-            lua_pushstring(state, "pty is only available on connected host");
-            return 2;
-        }
-        const std::string_view shell = lua_isnoneornil(state, 1) ? std::string_view("powershell") : CheckString(state, 1);
-        const auto cols = std::clamp<lua_Integer>(luaL_optinteger(state, 2, 100), 20, 400);
-        const auto rows = std::clamp<lua_Integer>(luaL_optinteger(state, 3, 30), 5, 200);
-        const auto slot = std::ranges::find_if(self.ptys_, [](const auto& item) { return item.id == 0; });
-        if (slot == self.ptys_.end()) {
-            lua_pushnil(state);
-            lua_pushstring(state, "too many open pty sessions");
-            return 2;
-        }
-        const auto pty_id = ++self.next_pty_;
-        try {
-            auto session = std::make_unique<PtySession>(shell, static_cast<std::uint16_t>(cols),
-                static_cast<std::uint16_t>(rows));
-            if (!session->Valid()) {
-                lua_pushnil(state);
-                PushString(state, session->Error());
-                return 2;
-            }
-            *slot = {pty_id, std::move(session)};
-        } catch (...) {
-            lua_pushnil(state);
-            lua_pushliteral(state, "无法初始化终端输入输出");
-            return 2;
-        }
-        lua_pushinteger(state, static_cast<lua_Integer>(pty_id));
-        return 1;
-    }
-
-    static int PtyWrite(lua_State* state) {
-        auto& self = Self(state);
-        const auto id = static_cast<std::uint32_t>(luaL_checkinteger(state, 1));
-        const auto data = CheckString(state, 2);
-        const auto slot = std::ranges::find_if(self.ptys_, [id](const auto& item) { return item.id == id && item.session; });
-        bool queued{};
-        try { queued = slot != self.ptys_.end() && slot->session->Write(data); } catch (...) {}
-        lua_pushboolean(state, queued);
-        return 1;
-    }
-
-    static int PtyRead(lua_State* state) {
-        auto& self = Self(state);
-        const auto id = static_cast<std::uint32_t>(luaL_checkinteger(state, 1));
-        const auto slot = std::ranges::find_if(self.ptys_, [id](const auto& item) { return item.id == id && item.session; });
-        if (slot == self.ptys_.end()) return 0;
-        PtySession::Output output;
-        try { output = slot->session->Read(); }
-        catch (...) {
-#if defined(_WIN32)
-            output.exit_code = ERROR_NOT_ENOUGH_MEMORY;
-#else
-            output.exit_code = ENOMEM;
-#endif
-        }
-        if (!output.bytes.empty()) {
-            PushString(state, output.bytes);
-            return 1;
-        }
-        if (!output.exit_code) return 0;
-        lua_pushnil(state);
-        lua_pushinteger(state, *output.exit_code);
-        return 2;
-    }
-
-    static int PtyResize(lua_State* state) {
-        auto& self = Self(state);
-        const auto id = static_cast<std::uint32_t>(luaL_checkinteger(state, 1));
-        const auto cols = std::clamp<lua_Integer>(luaL_checkinteger(state, 2), 20, 400);
-        const auto rows = std::clamp<lua_Integer>(luaL_checkinteger(state, 3), 5, 200);
-        const auto slot = std::ranges::find_if(self.ptys_, [id](const auto& item) { return item.id == id && item.session; });
-        lua_pushboolean(state, slot != self.ptys_.end() &&
-            slot->session->Resize(static_cast<std::uint16_t>(cols), static_cast<std::uint16_t>(rows)));
-        return 1;
-    }
-
-    static int PtyClose(lua_State* state) {
-        auto& self = Self(state);
-        const auto id = static_cast<std::uint32_t>(luaL_checkinteger(state, 1));
-        const auto slot = std::ranges::find_if(self.ptys_, [id](const auto& item) { return item.id == id; });
-        if (slot == self.ptys_.end()) {
-            lua_pushboolean(state, false);
-            return 1;
-        }
-        if (slot->session) slot->session->Close();
-        *slot = {};
-        lua_pushboolean(state, true);
-        return 1;
-    }
     static int AddTimer(lua_State* state, bool repeating) {
         auto& self = Self(state);
         const auto ms = luaL_checkinteger(state, 1);
@@ -3023,10 +2969,6 @@ private:
         static const luaL_Reg base64[] = {
             {"encode", Base64EncodeLua}, {"decode", Base64DecodeLua}, {nullptr, nullptr}
         };
-        static const luaL_Reg pty[] = {
-            {"open", PtyOpen}, {"read", PtyRead}, {"write", PtyWrite}, {"resize", PtyResize}, {"close", PtyClose},
-            {nullptr, nullptr}
-        };
         static const luaL_Reg log[] = {
             {"info", [](lua_State* l) { Log(Self(l).manifest_.id, "info", CheckString(l, 1)); return 0; }},
             {"warn", [](lua_State* l) { Log(Self(l).manifest_.id, "warn", CheckString(l, 1)); return 0; }},
@@ -3066,12 +3008,19 @@ private:
         if (manifest_.file_clipboard) Namespace(state, "file_clipboard", file_clipboard);
         if (manifest_.log) Namespace(state, "log", log);
         if (manifest_.ui) Namespace(state, "ui", ui);
+        if (manifest_.ui && manifest_.id == "port-forward" && !runtime_.host && !runtime_.diagnostics_only) {
+            static const luaL_Reg port_forward[] = {{"open", [](lua_State* l) {
+                auto& runtime = Self(l).runtime_;
+                if (runtime.Connected()) runtime.workspace.PushUiCommand({0, "port_forward", "{}"});
+                return 0;
+            }}, {nullptr, nullptr}};
+            Namespace(state, "port_forward", port_forward);
+        }
         if (manifest_.input) Namespace(state, "input", input);
         if (manifest_.config) Namespace(state, "config", config);
         if (manifest_.sys && runtime_.host && manifest_.id == "ai-agent") Namespace(state, "sys", sys);
         if (manifest_.video) Namespace(state, "video", video);
         if (manifest_.fs) Namespace(state, "fs", fs);
-        if (manifest_.pty) Namespace(state, "pty", pty);
         if (manifest_.overlay && !runtime_.host) Namespace(state, "overlay", overlay);
         ReadOnly(state);
         lua_setglobal(state, "p2p");
@@ -3134,35 +3083,48 @@ private:
     std::array<MenuCallback, 8> menu_{};
     std::array<DialogCallback, 4> dialogs_{};
     std::array<FileSlot, 4> files_{};
-    std::array<PtySlot, 2> ptys_{};
     std::optional<PluginSettings> settings_;
     std::string config_result_;
+    bool active_{}, loading_{};
     lua_Integer next_timer_{};
     lua_Integer next_file_{};
-    std::uint32_t next_pty_{};
 };
 
-void LoadPlugins(const std::filesystem::path& root, PluginRuntime& runtime,
-    std::vector<std::unique_ptr<LuaPlugin>>& plugins, bool diagnostics_only, bool clipboard_only) {
-    if (!IsPlainPath(root, true)) return;
+} // namespace
+
+bool RestrictedHostAccount() noexcept {
 #if defined(_WIN32)
-    const bool restricted_host = runtime.host && [] {
-        HANDLE opened{};
-        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &opened)) return true;
-        const winrt::handle token{opened};
-        alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
-        DWORD size{};
-        return !GetTokenInformation(token.get(), TokenUser, storage, sizeof(storage), &size)
-            || IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(storage)->User.Sid, WinLocalSystemSid);
-    }();
+    winrt::handle token;
+    alignas(TOKEN_USER) BYTE storage[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.put()) ||
+        !GetTokenInformation(token.get(), TokenUser, storage, static_cast<DWORD>(sizeof(storage)), &size)) {
+        return true;
+    }
+    return IsWellKnownSid(reinterpret_cast<const TOKEN_USER*>(storage)->User.Sid, WinLocalSystemSid) != FALSE;
+#else
+    return geteuid() == 0;
+#endif
+}
+
+namespace {
+
+void LoadPlugins(const std::filesystem::path& root, PluginRuntime& runtime,
+    std::vector<std::unique_ptr<LuaPlugin>>& plugins, bool restricted_host, bool diagnostics_only, bool clipboard_only,
+    bool user_session_only, std::string_view only_id = {}) {
+    if ((user_session_only && runtime.config_root.empty()) || !IsPlainPath(root, true)) return;
+#if defined(_WIN32)
     // Keep the activation factory scoped to this worker's COM apartment.
     const auto json_factory = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
     if (!json_factory) throw std::runtime_error("Could not activate plugin manifest parser");
 #endif
     for (const auto& directory : std::filesystem::directory_iterator(root)) {
         if (!runtime.Connected() || plugins.size() == max_plugins) break;
-        if (clipboard_only && directory.path().filename() != "clipboard-sync" &&
-            directory.path().filename() != "file-clipboard") continue;
+        const auto id = directory.path().filename().string();
+        if (!only_id.empty() && id != only_id) continue;
+        if ((user_session_only && !IsUserSessionPlugin(id)) || (restricted_host && IsUserSessionPlugin(id))) continue;
+        if (ReadPluginRegistration(runtime.config_root, id) == PluginRegistration::removed) continue;
+        if (clipboard_only && id != "clipboard-sync" && id != "file-clipboard") continue;
         if (!IsPlainPath(directory.path(), true)) continue;
         try {
             std::filesystem::path entry;
@@ -3172,29 +3134,21 @@ void LoadPlugins(const std::filesystem::path& root, PluginRuntime& runtime,
 #endif
                 directory.path(), runtime.host, entry);
             if (!manifest || (clipboard_only && manifest->id != "clipboard-sync" && manifest->id != "file-clipboard")) continue;
+            if ((user_session_only && manifest->id != id) ||
+                (restricted_host && IsUserSessionPlugin(manifest->id))) continue;
+            if (ReadPluginRegistration(runtime.config_root, manifest->id) != PluginRegistration::installed) continue;
             if (diagnostics_only && (manifest->id != "ai-agent" || manifest->input || manifest->video ||
-                manifest->fs || manifest->pty || manifest->clipboard || manifest->file_clipboard)) continue;
+                manifest->fs || manifest->clipboard || manifest->file_clipboard)) continue;
             const bool local_overlay = manifest->overlay && !manifest->channel;
             if (local_overlay != runtime.local_overlay) continue;
             if (local_overlay && (runtime.host || manifest->clipboard || manifest->file_clipboard
-                    || manifest->ui || manifest->input || manifest->video || manifest->fs || manifest->pty)) continue;
-#if defined(_WIN32)
-            if (restricted_host && (manifest->pty || manifest->fs || manifest->file_clipboard)) continue;
-#endif
+                    || manifest->ui || manifest->input || manifest->video || manifest->fs)) continue;
+            if (restricted_host && (manifest->fs || manifest->clipboard || manifest->file_clipboard || manifest->input)) continue;
             const auto script = ReadFile(entry, 128 * 1024);
             if (manifest->clipboard || manifest->file_clipboard) {
                 if (!runtime.clipboard) runtime.clipboard.emplace();
-                if (manifest->file_clipboard && !runtime.file_clipboard) {
-                    runtime.clipboard->WatchFiles();
-                    if (runtime.clipboard->Available()) {
-#if defined(_WIN32)
-                        runtime.file_clipboard.emplace(runtime.wake.Native());
-#else
-                        runtime.file_clipboard.emplace([&wake = runtime.wake] { wake.Signal(); });
-#endif
-                    }
-                }
-                runtime.clipboard->Poll(TickMilliseconds());
+                if (manifest->file_clipboard) runtime.EnableFileClipboard();
+                if (runtime.DesktopUnlocked()) runtime.clipboard->Poll(TickMilliseconds());
             }
             auto plugin = std::make_unique<LuaPlugin>(std::move(*manifest), runtime);
             if (plugin->Load(script)) plugins.push_back(std::move(plugin));
@@ -3210,10 +3164,41 @@ void LoadPlugins(const std::filesystem::path& root, PluginRuntime& runtime,
 
 } // namespace
 
+#if defined(_WIN32)
+std::function<bool()> PortForwardPolicy(bool host, bool) {
+    try {
+        const auto directory = PluginDirectory() / L"port-forward";
+        const auto factory = winrt::try_get_activation_factory<JsonObject, IJsonObjectStatics>();
+        std::filesystem::path script;
+        if (!factory || !IsPlainPath(directory, true) || !ReadManifest(factory, directory, host, script) ||
+            !IsPlainPath(script, false)) return [] { return false; };
+        if (host && RestrictedHostAccount()) {
+            return [] {
+                DWORD disabled{}, size = sizeof(disabled);
+                const auto status = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\P2PRemote", L"DisablePortForward",
+                    RRF_RT_REG_DWORD, nullptr, &disabled, &size);
+                return status == ERROR_FILE_NOT_FOUND || (status == ERROR_SUCCESS && !disabled);
+            };
+        }
+        const auto root = DefaultPluginSettingsDirectory();
+        return [root] { return !root.empty() && ReadPluginRegistration(root, "port-forward") == PluginRegistration::installed; };
+    } catch (...) {
+        return [] { return false; };
+    }
+}
+#endif
+
 struct PluginHost::Impl {
+    struct PendingFrame {
+        std::string bytes;
+        std::uint64_t desktop_epoch{};
+    };
+
     Impl(bool host, SendFrame send, std::filesystem::path root, Notify notify, std::filesystem::path config_root,
-        bool local_overlay, std::shared_ptr<PluginOverlays> overlays, bool diagnostics_only, bool clipboard_only)
-        : host(host), local_overlay(local_overlay), diagnostics_only(diagnostics_only), clipboard_only(clipboard_only), send(std::move(send)), root(std::move(root)),
+        bool local_overlay, std::shared_ptr<PluginOverlays> overlays, bool diagnostics_only, bool clipboard_only,
+        bool user_session_only, Notify plugins_changed)
+        : host(host), local_overlay(local_overlay), diagnostics_only(diagnostics_only), clipboard_only(clipboard_only),
+          user_session_only(user_session_only), send(std::move(send)), plugins_changed(std::move(plugins_changed)), root(std::move(root)),
           config_root(std::move(config_root)), overlays(overlays ? std::move(overlays) : std::make_shared<PluginOverlays>()),
           workspace(std::move(notify)) {
         worker = std::jthread([this](std::stop_token stop) { Run(stop); });
@@ -3289,6 +3274,23 @@ struct PluginHost::Impl {
         return true;
     }
 
+    void PublishLoadedPlugins(const std::vector<std::unique_ptr<LuaPlugin>>& plugins) {
+        std::vector<std::string> ids;
+        for (const auto& plugin : plugins) ids.push_back(plugin->Info().id);
+        std::ranges::sort(ids);
+        {
+            const std::lock_guard lock(mutex);
+            loaded_ids = std::move(ids);
+        }
+        if (plugins_changed) plugins_changed();
+    }
+
+    static void ClearDesktopState(PluginRuntime& runtime) {
+        if (runtime.clipboard) runtime.clipboard->CancelWrite();
+        runtime.file_clipboard_owner = nullptr;
+        runtime.file_clipboard.reset();
+    }
+
     void Run(std::stop_token stop) noexcept {
         try {
             while (!stop.stop_requested() && !connected.load()) wake.WaitUntilConnected();
@@ -3296,27 +3298,112 @@ struct PluginHost::Impl {
 #if defined(_WIN32)
             const WinrtApartment apartment;
 #endif
-            PluginRuntime runtime(host, send, connected, workspace, config_root.empty() ? DefaultPluginSettingsDirectory()
-                : config_root, wake, local_overlay, *overlays, diagnostics_only);
+            PluginRuntime runtime(host, send, connected, desktop_unlocked, workspace, config_root.empty() ? DefaultPluginSettingsDirectory()
+                : config_root, wake, local_overlay, *overlays, diagnostics_only, user_session_only);
+            const bool restricted_host = host && RestrictedHostAccount();
             std::vector<std::unique_ptr<LuaPlugin>> plugins;
-            LoadPlugins(root.empty() ? PluginDirectory() : root, runtime, plugins, diagnostics_only, clipboard_only);
+            const auto package_root = root.empty() ? PluginDirectory() : root;
+            const bool watch_forward = !host && !diagnostics_only && !local_overlay && !clipboard_only;
+            auto forward_state = watch_forward ? ReadPluginRegistration(runtime.config_root, "port-forward")
+                                              : PluginRegistration::removed;
+            std::array<PluginRegistration, user_session_plugins.size()> registrations{};
+            if (user_session_only) {
+                for (std::size_t i = 0; i < registrations.size(); ++i) {
+                    registrations[i] = ReadPluginRegistration(runtime.config_root, user_session_plugins[i]);
+                }
+            }
+            Tick next_registration_check{};
+            LoadPlugins(package_root, runtime, plugins, restricted_host, diagnostics_only, clipboard_only, user_session_only);
+            PublishLoadedPlugins(plugins);
             if (local_overlay && plugins.empty()) return;
+            bool desktop_active = runtime.DesktopUnlocked();
+            if (runtime.clipboard && user_session_only) runtime.clipboard->SetMonitoring(desktop_active);
             for (const auto& plugin : plugins) {
-                if (connected.load()) plugin->ConnectionChanged(true);
+                if (connected.load()) plugin->ConnectionChanged(desktop_active || !plugin->RequiresUnlocked());
             }
             while (!stop.stop_requested() && connected.load()) {
+                if (desktop_lock_pending.exchange(false)) {
+                    if (runtime.clipboard) runtime.clipboard->SetMonitoring(false);
+                    for (const auto& plugin : plugins) {
+                        if (plugin->RequiresUnlocked()) plugin->ConnectionChanged(false);
+                    }
+                    ClearDesktopState(runtime);
+                    desktop_active = false;
+                }
+                if (runtime.DesktopUnlocked() && !desktop_active) {
+                    desktop_active = true;
+                    if (runtime.clipboard) runtime.clipboard->SetMonitoring(true);
+                    if (std::ranges::any_of(plugins, [](const auto& plugin) { return plugin->Info().file_clipboard; })) {
+                        runtime.EnableFileClipboard();
+                    }
+                    for (const auto& plugin : plugins) {
+                        if (plugin->RequiresUnlocked()) plugin->ConnectionChanged(true);
+                    }
+                }
 #if defined(_WIN32)
                 MSG message{};
                 while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
 #endif
                 auto now = TickMilliseconds();
-                if (runtime.clipboard && connected.load() && runtime.clipboard->Poll(now)) {
-                    for (const auto& plugin : plugins) plugin->ClipboardChanged(runtime.clipboard->Text());
+                if (user_session_only && now >= next_registration_check) {
+                    next_registration_check = now + 250;
+                    bool changed{};
+                    for (std::size_t i = 0; i < registrations.size(); ++i) {
+                        const auto id = user_session_plugins[i];
+                        const auto state = ReadPluginRegistration(runtime.config_root, id);
+                        if (state == registrations[i]) continue;
+                        registrations[i] = state;
+                        const auto it = std::ranges::find_if(plugins, [&](const auto& plugin) { return plugin->Info().id == id; });
+                        if (state == PluginRegistration::installed && it == plugins.end()) {
+                            const auto before = plugins.size();
+                            LoadPlugins(package_root, runtime, plugins, restricted_host, diagnostics_only, clipboard_only, true, id);
+                            changed |= plugins.size() != before;
+                        } else if (state != PluginRegistration::installed && it != plugins.end()) {
+                            (*it)->ConnectionChanged(false);
+                            if (runtime.file_clipboard_owner == it->get()) {
+                                runtime.file_clipboard_owner = nullptr;
+                            }
+                            if (id == "file-clipboard") runtime.file_clipboard.reset();
+                            if (id == "clipboard-sync" && runtime.clipboard) runtime.clipboard->CancelWrite();
+                            plugins.erase(it);
+                            changed = true;
+                        }
+                    }
+                    if (changed) {
+                        PublishLoadedPlugins(plugins);
+                        for (const auto& plugin : plugins) {
+                            plugin->ConnectionChanged(runtime.DesktopUnlocked() || !plugin->RequiresUnlocked());
+                        }
+                    }
+                }
+                if (watch_forward && now >= next_registration_check) {
+                    next_registration_check = now + 500;
+                    const auto state = ReadPluginRegistration(runtime.config_root, "port-forward");
+                    if (state != forward_state) {
+                        forward_state = state;
+                        auto it = std::ranges::find_if(plugins, [](const auto& plugin) {
+                            return plugin->Info().id == "port-forward";
+                        });
+                        if (state == PluginRegistration::installed && it == plugins.end()) {
+                            const auto before = plugins.size();
+                            LoadPlugins(package_root, runtime, plugins, restricted_host, diagnostics_only,
+                                clipboard_only, false, "port-forward");
+                            if (plugins.size() > before) plugins.back()->ConnectionChanged(true);
+                        } else if (state != PluginRegistration::installed && it != plugins.end()) {
+                            (*it)->ConnectionChanged(false);
+                            if (runtime.file_clipboard_owner == it->get()) runtime.file_clipboard_owner = nullptr;
+                            plugins.erase(it);
+                        }
+                    }
+                }
+                if (desktop_active && runtime.DesktopUnlocked() && runtime.clipboard && connected.load() && runtime.clipboard->Poll(now)) {
                     for (const auto& plugin : plugins) {
+                        if (!plugin->Active()) continue;
+                        plugin->ClipboardChanged(runtime.clipboard->Text());
                         plugin->ClipboardFilesChanged(runtime.clipboard->Files(), runtime.clipboard->FileIssue());
                     }
                 }
-                if (runtime.file_clipboard && connected.load()) {
+                if (desktop_active && runtime.DesktopUnlocked() && runtime.file_clipboard && connected.load()) {
                     if (const auto error = runtime.file_clipboard->TakeError(); !error.empty() && runtime.file_clipboard_owner) {
                         runtime.file_clipboard_owner->ClipboardError(error);
                     }
@@ -3326,7 +3413,7 @@ struct PluginHost::Impl {
                     }
                 }
 
-                std::string frame;
+                PendingFrame frame;
                 {
                     const std::lock_guard lock(mutex);
                     if (!frames.empty()) {
@@ -3335,9 +3422,17 @@ struct PluginHost::Impl {
                     }
                 }
                 if (!host && !local_overlay && connected.load()) SendAgentQueries();
-                if (const auto packet = DecodePluginPacket(frame); packet && connected.load() && !OnAgentSummary(*packet)) {
+                if (const auto packet = DecodePluginPacket(frame.bytes); packet && connected.load() && !OnAgentSummary(*packet)) {
                     const auto plugin = std::ranges::find_if(plugins, [&](const auto& entry) { return entry->Info().id == packet->id; });
-                    if (plugin != plugins.end()) (*plugin)->Receive(*packet);
+                    if (plugin != plugins.end() && (*plugin)->Active() &&
+                        (!(*plugin)->RequiresUnlocked() || frame.desktop_epoch == desktop_epoch.load())) {
+                        (*plugin)->Receive(*packet);
+                    } else if (plugin == plugins.end() && host && !user_session_only && !diagnostics_only && send && packet->id == "file-transfer" &&
+                               packet->type == "hello" && packet->payload == "1") {
+                        const auto reply = EncodePluginPacket({packet->id, "unavailable",
+                            restricted_host ? "restricted_host" : "plugin_not_loaded"});
+                        if (reply) send(*reply);
+                    }
                 }
 
                 unsigned click{};
@@ -3356,24 +3451,26 @@ struct PluginHost::Impl {
                     lock_changed = std::exchange(workspace.lock_state_dirty, false);
                 }
                 if (click && connected.load()) {
-                    for (const auto& plugin : plugins) plugin->Click(click);
+                    for (const auto& plugin : plugins) if (plugin->Active()) plugin->Click(click);
                 }
                 if (ui_event && connected.load()) {
                     for (const auto& plugin : plugins) {
-                        if (plugin->HandleUiEvent(*ui_event)) break;
+                        if (plugin->Active() && plugin->HandleUiEvent(*ui_event)) break;
                     }
                 }
                 if (lock_changed && connected.load()) {
-                    for (const auto& plugin : plugins) plugin->LockStateChanged();
+                    for (const auto& plugin : plugins) if (plugin->Active()) plugin->LockStateChanged();
                 }
 
                 for (const auto& plugin : plugins) {
-                    if (connected.load()) plugin->RunTimer(now);
+                    if (plugin->Active()) plugin->RunTimer(now);
                 }
-                if (!frame.empty() || click || ui_event || lock_changed) continue;
+                if (!frame.bytes.empty() || click || ui_event || lock_changed) continue;
                 now = TickMilliseconds();
-                WaitTime wait = runtime.clipboard ? runtime.clipboard->Wait(now) : no_timeout;
-                for (const auto& plugin : plugins) wait = std::min(wait, plugin->Wait(now));
+                WaitTime wait = desktop_active && runtime.clipboard ? runtime.clipboard->Wait(now) : no_timeout;
+                for (const auto& plugin : plugins) if (plugin->Active()) wait = std::min(wait, plugin->Wait(now));
+                if (watch_forward || user_session_only) wait = std::min(wait, static_cast<WaitTime>(
+                    next_registration_check > now ? next_registration_check - now : 0));
                 if (!wake.Wait(wait)) break;
             }
             connected = false;
@@ -3388,8 +3485,7 @@ struct PluginHost::Impl {
                     TickMilliseconds() - interrupted->started, interrupted->tool);
             }
 #endif
-            if (runtime.clipboard) runtime.clipboard->CancelWrite();
-            if (runtime.file_clipboard) runtime.file_clipboard->Clear();
+            ClearDesktopState(runtime);
             for (const auto& plugin : plugins) plugin->ConnectionChanged(false);
         } catch (...) {
             Log("host", "error", "Plugin worker stopped");
@@ -3397,28 +3493,37 @@ struct PluginHost::Impl {
         connected = false;
         const std::lock_guard lock(mutex);
         frames.clear();
+        loaded_ids.clear();
     }
 
     const bool host;
     const bool local_overlay;
     const bool diagnostics_only;
     const bool clipboard_only;
+    const bool user_session_only;
     const SendFrame send;
+    const Notify plugins_changed;
     const std::filesystem::path root;
     const std::filesystem::path config_root;
     std::shared_ptr<PluginOverlays> overlays;
     Workspace workspace;
     PluginWake wake;
     std::atomic_bool connected{};
+    std::atomic_bool desktop_unlocked{true};
+    std::atomic_bool desktop_lock_pending{};
+    std::atomic_uint64_t desktop_epoch{};
     std::mutex mutex;
-    std::deque<std::string> frames;
+    std::deque<PendingFrame> frames;
+    std::vector<std::string> loaded_ids;
     std::jthread worker;
 };
 
 PluginHost::PluginHost(bool host, SendFrame send, std::filesystem::path root, Notify notify,
-    std::filesystem::path config_root, bool local_overlay, std::shared_ptr<PluginOverlays> overlays, bool diagnostics_only, bool clipboard_only)
+    std::filesystem::path config_root, bool local_overlay, std::shared_ptr<PluginOverlays> overlays, bool diagnostics_only,
+    bool clipboard_only, bool user_session_only, Notify plugins_changed)
     : impl_(std::make_unique<Impl>(host, std::move(send), std::move(root), std::move(notify),
-        std::move(config_root), local_overlay, std::move(overlays), diagnostics_only, clipboard_only)) {}
+        std::move(config_root), local_overlay, std::move(overlays), diagnostics_only, clipboard_only, user_session_only,
+        std::move(plugins_changed))) {}
 PluginHost::~PluginHost() { Stop(); }
 
 void PluginHost::SetConnected(bool connected) noexcept {
@@ -3426,12 +3531,34 @@ void PluginHost::SetConnected(bool connected) noexcept {
     impl_->wake.Signal();
 }
 
+void PluginHost::SetDesktopUnlocked(bool unlocked) noexcept {
+    if (!impl_->host) return;
+    const std::lock_guard lock(impl_->mutex);
+    if (impl_->desktop_unlocked.exchange(unlocked) == unlocked) return;
+    ++impl_->desktop_epoch;
+    if (!unlocked) {
+        impl_->desktop_lock_pending = true;
+        std::erase_if(impl_->frames, [](const auto& frame) {
+            const auto packet = DecodePluginPacket(frame.bytes);
+            return packet && UserSessionPluginNeedsUnlock(packet->id);
+        });
+    }
+    impl_->wake.Signal();
+}
+
+std::vector<std::string> PluginHost::LoadedPluginIds() const {
+    const std::lock_guard lock(impl_->mutex);
+    return impl_->loaded_ids;
+}
+
 void PluginHost::Receive(std::string_view frame) noexcept {
-    if (!impl_->connected.load() || !DecodePluginPacket(frame)) return;
+    const auto packet = DecodePluginPacket(frame);
+    if (!impl_->connected.load() || !packet) return;
     try {
         const std::lock_guard lock(impl_->mutex);
+        if (impl_->host && !impl_->desktop_unlocked.load() && UserSessionPluginNeedsUnlock(packet->id)) return;
         if (!impl_->connected.load() || impl_->frames.size() >= max_pending_frames) return;
-        impl_->frames.emplace_back(frame);
+        impl_->frames.push_back({std::string(frame), impl_->desktop_epoch.load()});
         impl_->wake.Signal();
     } catch (...) {}
 }

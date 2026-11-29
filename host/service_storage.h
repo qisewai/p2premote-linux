@@ -32,7 +32,7 @@ inline std::wstring UniqueSuffix() {
     return text;
 }
 
-inline bool IsProtectedDirectory(const std::filesystem::path& path) {
+inline bool IsProtectedDirectory(const std::filesystem::path& path, bool user_runtime = false) {
     const HANDLE opened = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -53,30 +53,35 @@ inline bool IsProtectedDirectory(const std::filesystem::path& path) {
     DWORD revision{};
     if (!owner || (!IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && !IsWellKnownSid(owner, WinLocalSystemSid))
             || !GetSecurityDescriptorControl(descriptor, &control, &revision) || !(control & SE_DACL_PROTECTED)
-            || !acl || acl->AceCount != 2) return false;
+            || !acl || acl->AceCount != (user_runtime ? 3u : 2u)) return false;
 
-    bool system{}, admins{};
+    bool system{}, admins{}, users{};
     for (DWORD index = 0; index < acl->AceCount; ++index) {
         void* entry{};
         if (!GetAce(acl, index, &entry)) return false;
         const auto& ace = *static_cast<ACCESS_ALLOWED_ACE*>(entry);
-        if (ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE
-                || ace.Header.AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
-                || ace.Mask != FILE_ALL_ACCESS) return false;
-        system |= IsWellKnownSid(const_cast<DWORD*>(&ace.SidStart), WinLocalSystemSid) != FALSE;
-        admins |= IsWellKnownSid(const_cast<DWORD*>(&ace.SidStart), WinBuiltinAdministratorsSid) != FALSE;
+        if (ace.Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+            ace.Header.AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) return false;
+        const auto sid = const_cast<DWORD*>(&ace.SidStart);
+        if (ace.Mask == FILE_ALL_ACCESS && IsWellKnownSid(sid, WinLocalSystemSid)) system = true;
+        else if (ace.Mask == FILE_ALL_ACCESS && IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) admins = true;
+        else if (user_runtime && ace.Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) &&
+            IsWellKnownSid(sid, WinBuiltinUsersSid)) users = true;
+        else return false;
     }
-    return system && admins;
+    return system && admins && users == user_runtime;
 }
 
-inline bool EnsureProtectedDirectory(const std::filesystem::path& path) {
+inline bool EnsureProtectedDirectory(const std::filesystem::path& path, bool user_runtime = false) {
     PSECURITY_DESCRIPTOR descriptor{};
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+    const auto sddl = user_runtime ? L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+                                   : L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl,
             SDDL_REVISION_1, &descriptor, nullptr)) return false;
     const LocalAllocation free_descriptor(descriptor, LocalFree);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
     if (!CreateDirectoryW(path.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
-    return IsProtectedDirectory(path);
+    return IsProtectedDirectory(path, user_runtime);
 }
 
 inline bool WriteEncryptedConfig(const std::filesystem::path& path, const std::string& plaintext, bool staging) {
@@ -88,11 +93,13 @@ inline bool WriteEncryptedConfig(const std::filesystem::path& path, const std::s
     const LocalAllocation free_output(output.pbData, LocalFree);
 
     PSECURITY_DESCRIPTOR descriptor{};
-    if (staging && !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)",
+    const auto sddl = staging ? L"D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
+                              : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl,
             SDDL_REVISION_1, &descriptor, nullptr)) return false;
     const LocalAllocation free_descriptor(descriptor, LocalFree);
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
-    HANDLE opened = CreateFileW(path.c_str(), GENERIC_WRITE, 0, staging ? &attributes : nullptr,
+    HANDLE opened = CreateFileW(path.c_str(), GENERIC_WRITE, 0, &attributes,
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (opened == INVALID_HANDLE_VALUE) return false;
     winrt::handle file{opened};

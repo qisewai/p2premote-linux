@@ -1,7 +1,8 @@
 #pragma once
 
+#include <p2premote/plugin_registration.h>
+
 #include <QJsonObject>
-#include <QMap>
 #include <QObject>
 #include <QPair>
 #include <QString>
@@ -38,8 +39,13 @@ struct AppSettingsData {
 };
 
 struct PluginSettingField {
+    struct Condition {
+        QString key;
+        QJsonValue equals;
+    };
+
     QString key;
-    QString type; // "bool" | "string" | "int" | "number" | "select"
+    QString type;
     QString label;
     QString description;
     QString placeholder;
@@ -51,26 +57,29 @@ struct PluginSettingField {
     double step_value{1.0};
     int decimals{1};
     QVector<QPair<QString, QString>> options; // (value, label)
+    std::optional<Condition> visible_when;
+    std::optional<Condition> enabled_when;
+};
+
+struct PluginSettingsEntry {
+    QStringList path;
+    QString section;
+    std::optional<QString> description;
+    int order{50};
+    bool host_config{};
+    QVector<PluginSettingField> fields;
 };
 
 struct PluginSettingSpec {
-    enum class Placement { none, embed, page };
     QString id;
     QString name;
     QString version;
     QString description;
     bool enabled{true};
+    bool can_enable{true};
     QStringList roles;
     QStringList permissions;
-    QVector<PluginSettingField> fields;
-    QMap<QString, QStringList> agent_reports;
-    Placement placement{Placement::none};
-    QString page;
-    QString page_title;
-    QString section;
-    int order{50};
-    bool extension_page{};
-    bool host_config{};
+    QVector<PluginSettingsEntry> entries;
 };
 
 class AppSettings final : public QObject {
@@ -81,11 +90,13 @@ public:
 
     const AppSettingsData& data() const noexcept { return data_; }
     void reload();
-    void save(const AppSettingsData& next);
+    void save(const AppSettingsData& next, bool update_server = false);
 
     static QString pluginsDirectory();
     static QString pluginConfigDirectory();
     static QVector<PluginSettingSpec> discoverPlugins();
+    static bool portForwardEnabled();
+    static bool setPluginRegistration(const QString& plugin_id, p2premote::PluginRegistration state);
     static QJsonObject loadPluginConfig(const QString& plugin_id, bool host = false);
     static bool savePluginConfig(const QString& plugin_id, const QJsonObject& config, bool host);
     static std::optional<bool> overlayVisibility(const QString& plugin_id);
@@ -93,6 +104,7 @@ public:
 
 signals:
     void changed(const AppSettingsData& settings);
+    void pluginRegistrationChanged(const QString& id, bool enabled);
     void pluginConfigChanged(const QString& plugin_id);
 
 private:

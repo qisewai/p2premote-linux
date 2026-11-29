@@ -138,6 +138,16 @@ void ClipboardBridge::CancelWrite() noexcept {
     pending_utf8_.clear();
 }
 
+void ClipboardBridge::SetMonitoring(bool enabled) noexcept {
+    CancelWrite();
+    text_.clear();
+    files_.clear();
+    file_issue_ = {};
+    sequence_ = enabled ? GetClipboardSequenceNumber() : 0;
+    initialized_ = true;
+    dirty_ = false;
+}
+
 ClipboardBridge::WriteResult ClipboardBridge::Write() {
     if (!OpenClipboard(window_)) return WriteResult::retry;
     const ClipboardLock clipboard;
@@ -199,6 +209,10 @@ bool ClipboardBridge::Poll(ULONGLONG now) {
         else write_at_ = now + retry_ms;
     }
     if (!dirty_ || now < read_at_) return false;
+    if (initialized_ && sequence_ && GetClipboardSequenceNumber() == sequence_) {
+        dirty_ = false;
+        return false;
+    }
     const auto changed = Read();
     if (dirty_) read_at_ = now + retry_ms;
     return changed;

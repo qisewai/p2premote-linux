@@ -7,14 +7,19 @@
   "roles": ["viewer"],
   "enabled": true,
   "permissions": ["ui", "video", "config"],
-  "settings_ui": { "mode": "embed", "page": "stream-audio", "order": 10 },
-  "settings": [
+  "settings_entries": [
     {
-      "key": "enabled",
-      "type": "bool",
-      "label": "默认启用智能画质自动调节",
-      "description": "连接建立后自动监测丢包率与 RTT，在省流/自动/清晰档位间平滑切换",
-      "default": false
+      "path": ["远控与媒体", "画面与画质"],
+      "order": 10,
+      "fields": [
+        {
+          "key": "enabled",
+          "type": "bool",
+          "label": "默认启用智能画质自动调节",
+          "description": "连接建立后自动监测丢包率与 RTT，在省流/自动/清晰档位间平滑切换",
+          "default": false
+        }
+      ]
     }
   ]
 }

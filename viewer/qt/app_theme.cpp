@@ -1,6 +1,7 @@
 #include "app_theme.h"
 
 #include <QApplication>
+#include <QEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
@@ -135,6 +136,39 @@ AccentTokens accentFor(const QString& name) {
 }
 
 } // namespace
+
+ToggleSwitch::ToggleSwitch(QWidget* parent) : QAbstractButton(parent) {
+    setCheckable(true);
+    setAttribute(Qt::WA_Hover);
+    setFocusPolicy(Qt::NoFocus);
+    setCursor(Qt::PointingHandCursor);
+    setFixedSize(48, 26);
+}
+
+bool ToggleSwitch::event(QEvent* event) {
+    if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverLeave) update();
+    return QAbstractButton::event(event);
+}
+
+void ToggleSwitch::paintEvent(QPaintEvent*) {
+    const auto& theme = AppTheme::current();
+    const QRectF track(1.0, 1.0, 46.0, 24.0);
+    const bool hovered = isEnabled() && underMouse();
+    QColor color = theme.is_dark ? QColor(255, 255, 255, hovered ? 64 : 42)
+        : QColor(0, 0, 0, hovered ? 64 : 44);
+    if (isEnabled() && isChecked()) color = QColor(hovered ? theme.accent_hover : theme.accent);
+    if (!isEnabled()) color = QColor(theme.surface_alt);
+
+    QPainter painter(this);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(hasFocus() ? QPen(QColor(theme.accent)) : QPen(Qt::NoPen));
+    painter.setBrush(color);
+    painter.drawRoundedRect(track, 12.0, 12.0);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(isEnabled() ? QColor(Qt::white) : QColor(theme.text_muted));
+    painter.drawEllipse(QRectF(isChecked() ? track.right() - 21.0 : track.left() + 3.0,
+        track.top() + 3.0, 18.0, 18.0));
+}
 
 ThemePalette AppTheme::paletteFor(const AppSettingsData& settings) {
     ThemePalette p;
@@ -323,7 +357,7 @@ QFrame#divider {
     max-height: 1px;
     min-height: 1px;
 }
-QLineEdit, QSpinBox, QDoubleSpinBox {
+QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit#pluginSettingTextArea {
     background: %INPUT_BG%;
     color: %TEXT%;
     border: 1px solid %BORDER%;
@@ -333,12 +367,55 @@ QLineEdit, QSpinBox, QDoubleSpinBox {
     selection-background-color: %ACCENT%;
     selection-color: %ACCENT_TEXT%;
 }
-QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QPlainTextEdit#pluginSettingTextArea:focus {
     border: 1px solid %ACCENT%;
 }
-QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QPlainTextEdit#pluginSettingTextArea:disabled {
     color: %TEXT_MUTED%;
     background: %SURFACE_ALT%;
+}
+QSpinBox, QDoubleSpinBox {
+    padding-right: 24px;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 20px;
+    right: 2px;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 20px;
+    right: 2px;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url(:/p2premote/icons/spin-up.png);
+    width: 12px;
+    height: 8px;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url(:/p2premote/icons/spin-down.png);
+    width: 12px;
+    height: 8px;
+}
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {
+    background: %SURF_HOVER%;
+}
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: %SURF_HOVER%;
+}
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed {
+    background: %ACCENT_SOFT%;
+}
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background: %ACCENT_SOFT%;
 }
 QComboBox {
     background: %INPUT_BG%;
@@ -435,6 +512,23 @@ QPushButton[variant="subtle"]:hover {
     background: %SURF_HOVER%;
     color: %TEXT%;
 }
+QToolButton#pluginAction {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+}
+QToolButton#pluginAction:hover {
+    background: %SURF_HOVER%;
+}
+QToolButton#pluginAction:pressed {
+    background: %SURF_PRESS%;
+}
+QToolButton#pluginAction:focus {
+    border-color: %ACCENT%;
+}
+QToolButton#pluginAction[destructive="true"]:hover {
+    background: %DANGER_SURF%;
+}
 QListWidget#deviceList {
     background: transparent;
     border: 0;
@@ -457,34 +551,30 @@ QListWidget#deviceList::item:selected {
     border-color: %ACCENT%;
     color: %TEXT%;
 }
-QListWidget#settingsNav {
+QFrame#settingsSidebar {
     background: %TITLEBAR%;
     border: 0;
     border-right: 1px solid %BORDER%;
-    padding: 8px 6px;
-    outline: 0;
 }
-QListWidget#settingsNav::item {
+QTreeWidget#settingsNav {
+    background: transparent;
+    border: 0;
+    outline: 0;
+    selection-background-color: %ACCENT_SOFT%;
+}
+QTreeWidget#settingsNav::item {
     color: %TEXT_SEC%;
     border-radius: 6px;
-    padding: 8px 12px;
-    margin: 2px 2px;
+    padding: 5px 6px;
 }
-QListWidget#settingsNav::item:hover {
+QTreeWidget#settingsNav::item:hover:!has-children {
     background: %SURF_HOVER%;
     color: %TEXT%;
 }
-QListWidget#settingsNav::item:selected {
+QTreeWidget#settingsNav::item:selected {
     background: %ACCENT_SOFT%;
     color: %TEXT%;
     font-weight: 600;
-}
-QListWidget#settingsNav::item:disabled {
-    color: %TEXT_MUTED%;
-    font-size: 11px;
-    font-weight: 700;
-    padding: 10px 12px 4px 12px;
-    background: transparent;
 }
 QTreeWidget, QTableWidget, QTableView {
     background: %SURFACE%;

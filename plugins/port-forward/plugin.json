@@ -1,0 +1,10 @@
+{
+  "id": "port-forward",
+  "name": "端口转发",
+  "version": "1.0.0",
+  "description": "通过当前控制会话转发 TCP 连接，可指定监听和目标 IP 及端口。",
+  "entry": "main.lua",
+  "enabled": true,
+  "roles": ["viewer", "host"],
+  "permissions": ["ui"]
+}

@@ -6,11 +6,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace p2premote {
 
 inline constexpr std::string_view workspace_protocol_id = "_workspace";
+bool RestrictedHostAccount() noexcept;
 
 class PluginOverlays {
 public:
@@ -30,13 +33,16 @@ public:
 
     PluginHost(bool host, SendFrame send, std::filesystem::path root = {}, Notify notify = {},
         std::filesystem::path config_root = {}, bool local_overlay = false, std::shared_ptr<PluginOverlays> overlays = {},
-        bool diagnostics_only = false, bool clipboard_only = false);
+        bool diagnostics_only = false, bool clipboard_only = false, bool user_session_only = false,
+        Notify plugins_changed = {});
     ~PluginHost();
     PluginHost(const PluginHost&) = delete;
     PluginHost& operator=(const PluginHost&) = delete;
 
     // One-shot session lifecycle: transitions false -> true -> false; create a new instance on reconnect.
     void SetConnected(bool connected) noexcept;
+    void SetDesktopUnlocked(bool unlocked) noexcept;
+    std::vector<std::string> LoadedPluginIds() const;
     void Receive(std::string_view frame) noexcept;
     void UpdateMetrics(PluginMetrics metrics);
     std::wstring OverlayText() const;

@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/p2premote">
+        <file>icons/spin-up.png</file>
+        <file>icons/spin-down.png</file>
+    </qresource>
+</RCC>

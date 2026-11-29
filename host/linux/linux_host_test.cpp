@@ -4,15 +4,19 @@
 #include "video_frame_cadence.h"
 #include "cursor_packet.h"
 #include "desktop_access.h"
+#include "clipboard_endpoint.h"
 #include "host_session.h"
 
+#include <p2premote/user_bridge_protocol.h>
 #include <linux/input-event-codes.h>
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <source_location>
@@ -56,6 +60,106 @@ void CheckListener() {
     close(second);
     close(first);
     server.Stop();
+}
+
+void CheckUserPluginRelay() {
+    using namespace p2premote;
+    using namespace p2premote::linux_host;
+    using namespace std::chrono_literals;
+    const DesktopTarget user{DisplayServer::x11, 1234, "test-login", 2, "/run/user/1234", 1, true};
+    std::atomic_int state{};
+    std::atomic_int attach{-1};
+    std::mutex mutex;
+    std::condition_variable arrived;
+    std::vector<std::string> replies;
+    const auto lookup = [&]() -> std::optional<DesktopTarget> {
+        auto current = user;
+        switch (state.load()) {
+        case 0: return {};
+        case 2: current.unlocked = false; break;
+        case 3: current.session_id = "different-login"; break;
+        }
+        return current;
+    };
+    auto relay = CreateClipboardBridge([] { return true; }, [&] {
+            return state.load() == 2 ? DesktopTarget{} : lookup().value_or(DesktopTarget{});
+        },
+        [&](std::string_view bytes) {
+            const std::lock_guard lock(mutex);
+            replies.emplace_back(bytes);
+            arrived.notify_all();
+            return true;
+        }, lookup, [&](const DesktopTarget&) { return attach.exchange(-1); });
+    const auto request = [&](std::string_view id) {
+        relay->Receive(*EncodePluginPacket({id, "hello", ""}));
+    };
+    const auto expect = [&](std::string_view id, UserBridgeError error) {
+        const auto frame = EncodeUserBridgeError(id, error);
+        std::unique_lock lock(mutex);
+        Check(arrived.wait_for(lock, 950ms, [&] { return std::ranges::find(replies, *frame) != replies.end(); }));
+    };
+    request("file-transfer");
+    expect("file-transfer", UserBridgeError::no_user_logged_in);
+    state = 1;
+    std::this_thread::sleep_for(140ms);
+    request("file-transfer");
+    expect("file-transfer", UserBridgeError::agent_offline);
+
+    int pair[2]{};
+    Check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) == 0);
+    attach = pair[0];
+    const auto read_agent = [&] {
+        pollfd ready{pair[1], POLLIN, 0};
+        Check(poll(&ready, 1, 950) == 1);
+        std::array<char, user_bridge_frame_limit> bytes;
+        const auto n = recv(pair[1], bytes.data(), bytes.size(), MSG_TRUNC);
+        Check(n >= 0 && static_cast<std::size_t>(n) <= bytes.size());
+        return std::string(bytes.data(), static_cast<std::size_t>(n));
+    };
+    const auto send_agent = [&](std::string_view bytes) {
+        Check(send(pair[1], bytes.data(), bytes.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(bytes.size()));
+    };
+    Check(read_agent() == EncodeUserBridgeLock(true));
+    send_agent(EncodeUserBridgeFrame(UserBridgeTag::agent_ready, "file-transfer,clipboard-sync"));
+    request("keyboard-sync");
+    expect("keyboard-sync", UserBridgeError::plugin_disabled);
+    state = 2;
+    Check(read_agent() == EncodeUserBridgeLock(false));
+    request("clipboard-sync");
+    expect("clipboard-sync", UserBridgeError::desktop_locked);
+    request("file-transfer");
+    Check(read_agent() == EncodeUserBridgeFrame(UserBridgeTag::plugin_frame,
+        *EncodePluginPacket({"file-transfer", "hello", ""})));
+    state = 1;
+    Check(read_agent() == EncodeUserBridgeLock(true));
+    state = 3;
+    expect("file-transfer", UserBridgeError::user_logged_out);
+    const auto last_message = read_agent();
+    Check(last_message.empty() || (last_message == EncodeUserBridgeLock(false) && read_agent().empty()));
+    close(pair[1]);
+}
+
+void CheckUserPluginSocket() {
+    using namespace p2premote::linux_host;
+    const auto uid = geteuid();
+    const auto directory = "/run/user/" + std::to_string(uid);
+    struct stat runtime{};
+    if (!uid || stat(directory.c_str(), &runtime) || runtime.st_uid != uid || (runtime.st_mode & 07777) != 0700) return;
+    const auto id = "bridge-test-" + std::to_string(getpid());
+    // A locked login can still attach to the socket to transfer files.
+    const DesktopTarget desktop{DisplayServer::x11, uid, id, 1, directory, 1, false};
+    const auto listener = OpenClipboardEndpoint(desktop, true);
+    Check(listener >= 0 && desktop.logged_in() && !desktop.valid());
+    const auto path = directory + "/p2premote-agent." + id + ".sock";
+    struct stat socket_info{};
+    Check(lstat(path.c_str(), &socket_info) == 0 && S_ISSOCK(socket_info.st_mode) &&
+        socket_info.st_uid == uid && (socket_info.st_mode & 07777) == 0600);
+    const auto peer = OpenClipboardEndpoint(desktop, false);
+    Check(peer >= 0 && ClipboardPeer(peer, uid, "/proc/self/exe") && !ClipboardPeer(peer, uid, "/bin/sh"));
+    close(peer);
+    RemoveClipboardEndpoint(desktop);
+    close(listener);
+    Check(lstat(path.c_str(), &socket_info) != 0 && errno == ENOENT);
 }
 
 void CheckVideoCadence() {
@@ -250,6 +354,8 @@ int main() {
     CheckFrameFormatsAndActivity();
     CheckDesktopAccess();
     CheckMockHostSession();
+    CheckUserPluginRelay();
+    CheckUserPluginSocket();
 
     // 1. Verify PS/2 Set 1 scancode mapping (standard + extended keys)
     Check(Ps2ScancodeToLinuxKey(0x01) == KEY_ESC);

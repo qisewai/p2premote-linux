@@ -70,12 +70,17 @@ def exercise(host):
 
     # A failing second step must restore a clean installation.
     Path("/run/fail-start").touch()
-    run("--install-host-service", cloud, success=False)
+    run("--install-host-service", "port-forward=disabled\n" + cloud, success=False)
     assert not list(units.iterdir()) and not list(config.iterdir())
     assert not list(Path("/run").glob("*.enabled"))
     Path("/run/fail-start").unlink()
 
-    run("--install-host-service", cloud)
+    run("--install-host-service", "port-forward=disabled\n" + cloud)
+    assert (config / "port-forward.disabled").exists()
+    run("--enable-port-forward")
+    assert not (config / "port-forward.disabled").exists()
+    run("--disable-port-forward")
+    assert (config / "port-forward.disabled").exists()
     assert (config / "host.enabled").exists() and not (config / "host.unattended").exists()
     before = (config / "cloud-host.conf").read_bytes()
     run("--enable-service", "43888\nfixture-code\n")

@@ -24,6 +24,9 @@ add_library(p2premote_linux_host_session STATIC
     host/linux/clipboard_endpoint.cpp
     host/linux/clipboard_relay.cpp
     proto/plugin_protocol.cpp
+    proto/tunnel_protocol.cpp
+    core/src/tcp_tunnel.cpp
+    viewer/linux/port_forward_policy.cpp
     host/linux/desktop_audio.cpp
     host/linux/lan_signal_server.cpp
     host/linux/host_session.cpp
@@ -31,11 +34,12 @@ add_library(p2premote_linux_host_session STATIC
     host/linux/service_support.cpp
     proto/input_protocol.cpp)
 target_compile_definitions(p2premote_linux_host_session PRIVATE
+    P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins"
     P2PREMOTE_INSTALLED_GUI="${CMAKE_INSTALL_FULL_LIBEXECDIR}/p2premote/gui/p2premote")
 target_compile_features(p2premote_linux_host_session PUBLIC cxx_std_20)
 target_compile_options(p2premote_linux_host_session PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(p2premote_linux_host_session
-    PUBLIC proto/include core/include tools/minirtc_probe host/linux PRIVATE core core/src viewer/linux)
+    PUBLIC proto/include core/include core/src tools/minirtc_probe host/linux PRIVATE core viewer/linux)
 target_include_directories(p2premote_linux_host_session SYSTEM PUBLIC "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}")
 target_include_directories(p2premote_linux_host_session SYSTEM PRIVATE "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_host_session PRIVATE p2premote_update_core Qt6::Core Qt6::Network
@@ -93,22 +97,27 @@ pkg_check_modules(LINUX_FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 add_library(linux_host_clipboard STATIC
     host/linux/clipboard_session.cpp host/linux/clipboard_endpoint.cpp host/linux/desktop_target.cpp
     viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp
-    core/src/plugin_host.cpp core/src/pty_session_posix.cpp proto/plugin_protocol.cpp)
+    core/src/plugin_host.cpp proto/plugin_protocol.cpp)
 target_compile_features(linux_host_clipboard PUBLIC cxx_std_20)
 target_compile_options(linux_host_clipboard PUBLIC -Wall -Wextra -Wpedantic)
 target_compile_definitions(linux_host_clipboard PUBLIC P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins")
 target_include_directories(linux_host_clipboard PUBLIC proto/include core/include core/src viewer/linux)
 target_link_libraries(linux_host_clipboard PUBLIC Qt6::Widgets OpenSSL::Crypto PkgConfig::LINUX_LUA
-    PkgConfig::LINUX_FUSE3 PkgConfig::LINUX_HOST_AUDIO util dl)
+    PkgConfig::LINUX_FUSE3 PkgConfig::LINUX_HOST_AUDIO dl)
 qt6_add_executable(p2premote_clipboard host/linux/clipboard_agent.cpp)
 target_link_libraries(p2premote_clipboard PRIVATE linux_host_clipboard)
 set_target_properties(p2premote_clipboard PROPERTIES INSTALL_RPATH "\$ORIGIN/lib")
 add_dependencies(p2premote_linux_host p2premote_clipboard)
 install(TARGETS p2premote_clipboard RUNTIME DESTINATION "${P2PREMOTE_LINUX_APP_DIR}")
 if(NOT P2PREMOTE_BUILD_LINUX_VIEWER)
-    install(DIRECTORY plugins/clipboard-sync plugins/file-clipboard plugins/file-transfer
-        plugins/remote-terminal plugins/keyboard-sync
-        DESTINATION "${CMAKE_INSTALL_DATADIR}/p2premote/plugins")
+    set(host_plugin_assets)
+    foreach(id IN ITEMS clipboard-sync file-clipboard file-transfer keyboard-sync port-forward)
+        list(APPEND host_plugin_assets COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${id}" "$<TARGET_FILE_DIR:p2premote_linux_host>/plugins/${id}")
+        install(DIRECTORY "plugins/${id}" DESTINATION "${CMAKE_INSTALL_DATADIR}/p2premote/plugins")
+    endforeach()
+    add_custom_target(p2premote_host_plugins ${host_plugin_assets} VERBATIM)
+    add_dependencies(p2premote_linux_host p2premote_host_plugins)
 endif()
 set(P2PREMOTE_XDG_AUTOSTART_DIR "/etc/xdg/autostart" CACHE PATH "System XDG desktop autostart directory")
 configure_file(host/linux/clipboard.desktop.in p2premote-clipboard.desktop @ONLY)
@@ -132,9 +141,14 @@ add_custom_command(TARGET linux_clipboard_session_test POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/clipboard-sync"
         "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/clipboard-sync"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-clipboard"
-        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-clipboard" VERBATIM)
+        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-clipboard"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-transfer"
+        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-transfer" VERBATIM)
 add_test(NAME linux_clipboard_session_test COMMAND linux_clipboard_session_test)
-set_tests_properties(linux_clipboard_session_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 22)
+add_test(NAME linux_user_plugin_lock_transfer_test COMMAND linux_clipboard_session_test --lock-transfer)
+add_test(NAME plugin_host_user_bridge_test COMMAND linux_clipboard_session_test --unavailable "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
+set_tests_properties(linux_clipboard_session_test linux_user_plugin_lock_transfer_test plugin_host_user_bridge_test
+    PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 22)
 
 add_executable(linux_host_test
     host/linux/linux_host_test.cpp
@@ -145,16 +159,6 @@ target_compile_options(linux_host_test PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(linux_host_test PRIVATE p2premote_linux_host_session)
 add_test(NAME linux_host_test COMMAND linux_host_test)
 set_tests_properties(linux_host_test PROPERTIES TIMEOUT 10)
-
-add_executable(pty_session_posix_test
-    core/src/pty_session_posix_test.cpp
-    core/src/pty_session_posix.cpp)
-target_compile_features(pty_session_posix_test PRIVATE cxx_std_20)
-target_compile_options(pty_session_posix_test PRIVATE -Wall -Wextra -Wpedantic)
-target_include_directories(pty_session_posix_test PRIVATE core/src)
-target_link_libraries(pty_session_posix_test PRIVATE util pthread)
-add_test(NAME pty_session_posix_test COMMAND pty_session_posix_test)
-set_tests_properties(pty_session_posix_test PROPERTIES TIMEOUT 10)
 
 find_program(P2PREMOTE_TEST_PYTHON python3)
 if(P2PREMOTE_TEST_PYTHON)

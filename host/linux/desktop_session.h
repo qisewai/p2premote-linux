@@ -35,7 +35,7 @@ struct DesktopCapabilities {
     bool capture_video{};
     bool inject_input{};
     bool embedded_cursor_only{};
-    bool clipboard_control{};
+    bool user_plugin_bridge{};
 };
 
 class DesktopSession {

@@ -7,8 +7,6 @@ pkg_check_modules(LINUX_PULSE REQUIRED IMPORTED_TARGET libpulse)
 pkg_check_modules(LINUX_FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
 find_library(LIBYUV_LIBRARY NAMES yuv REQUIRED)
-find_package(ghostty-vt 1.0.1 CONFIG REQUIRED
-    HINTS "$ENV{HOME}/.local/share/p2premote/ghostty-vt")
 
 set(P2PREMOTE_LINUX_MINIRTC_DIR "$ENV{HOME}/.local/share/p2premote/minirtc" CACHE PATH
     "Directory containing the Linux MiniRTC headers and library")
@@ -32,9 +30,11 @@ add_library(p2premote_linux_core STATIC
     viewer/linux/video_surface.cpp
     viewer/linux/viewer_session.cpp
     core/src/plugin_host.cpp
-    core/src/pty_session_posix.cpp
+    core/src/tcp_tunnel.cpp
+    viewer/linux/port_forward_policy.cpp
     proto/input_protocol.cpp
-    proto/plugin_protocol.cpp)
+    proto/plugin_protocol.cpp
+    proto/tunnel_protocol.cpp)
 target_compile_features(p2premote_linux_core PRIVATE cxx_std_20)
 target_compile_options(p2premote_linux_core PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(p2premote_linux_core PRIVATE
@@ -45,23 +45,26 @@ target_include_directories(p2premote_linux_core SYSTEM PRIVATE
     "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}" "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6::WebSockets Qt6::OpenGLWidgets
     OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_PULSE PkgConfig::LINUX_FUSE3
-    "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}" util dl)
+    "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}" dl)
 
 qt6_add_executable(p2premote_linux_viewer
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
-    viewer/qt/agent_broker.cpp
+    viewer/qt/device_session.cpp
     viewer/qt/app_settings.cpp
     viewer/qt/app_theme.cpp
+    viewer/qt/spin_icons.qrc
     viewer/qt/connection_stage_overlay.cpp
     viewer/qt/connection_stage_overlay.h
     viewer/qt/frameless_chrome.cpp
     viewer/qt/plugin_dialog.cpp
     viewer/qt/plugin_menu.cpp
+    viewer/qt/tool_connection_progress.cpp
+    viewer/qt/port_forward_dialog.cpp
+    viewer/qt/port_forward_dialog.h
     viewer/qt/remote_window.cpp
     viewer/qt/settings_dialog.cpp
     viewer/qt/stream_driver.cpp
-    viewer/qt/terminal_widget.cpp
     viewer/qt/update_client.cpp
     viewer/qt/update_client.h
     viewer/linux/credentials.cpp
@@ -69,20 +72,21 @@ qt6_add_executable(p2premote_linux_viewer
     viewer/linux/single_instance.cpp
     viewer/linux/update_apply_linux.cpp
     viewer/linux/video_surface_adapter.cpp)
-set_target_properties(p2premote_linux_viewer PROPERTIES AUTOMOC ON)
+set_target_properties(p2premote_linux_viewer PROPERTIES AUTORCC ON AUTOMOC ON)
 if(P2PREMOTE_BUILD_LINUX_HOST)
     set_target_properties(p2premote_linux_viewer PROPERTIES OUTPUT_NAME p2premote)
 endif()
 set(p2premote_gui_dir "${P2PREMOTE_LINUX_APP_DIR}/gui")
 set_target_properties(p2premote_linux_viewer PROPERTIES INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN/../lib")
 target_compile_definitions(p2premote_linux_viewer PRIVATE
+    P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins"
     P2PREMOTE_LINUX_HOST_EXECUTABLE="${CMAKE_INSTALL_FULL_LIBEXECDIR}/p2premote/p2premote_linux_host")
 target_compile_features(p2premote_linux_viewer PRIVATE cxx_std_20)
 target_compile_options(p2premote_linux_viewer PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(p2premote_linux_viewer PRIVATE
     proto/include core/include core/src tools/minirtc_probe viewer/linux)
 target_link_libraries(p2premote_linux_viewer PRIVATE p2premote_linux_core p2premote_update_core
-    Qt6::Widgets Qt6::Network OpenSSL::Crypto PkgConfig::LINUX_SECRET ghostty-vt::ghostty-vt)
+    Qt6::Widgets Qt6::Network OpenSSL::Crypto PkgConfig::LINUX_SECRET)
 if(TARGET Qt6::QOffscreenIntegrationPlugin)
     qt6_import_plugins(p2premote_linux_viewer INCLUDE Qt6::QOffscreenIntegrationPlugin)
 endif()
@@ -125,8 +129,6 @@ qt6_deploy_runtime_dependencies(
     PRE_EXCLUDE_REGEXES [[^libp2premote_minirtc[.]so$]])
 ")
     install(SCRIPT "${p2premote_qt_deploy}")
-else()
-    install(IMPORTED_RUNTIME_ARTIFACTS ghostty-vt::ghostty-vt LIBRARY DESTINATION "${p2premote_gui_dir}/lib")
 endif()
 
 enable_testing()
@@ -136,7 +138,7 @@ target_link_libraries(linux_core_api_v2_test PRIVATE p2premote_linux_core Qt6::N
 add_test(NAME linux_core_api_v2_test COMMAND linux_core_api_v2_test)
 set_tests_properties(linux_core_api_v2_test PROPERTIES TIMEOUT 10)
 
-foreach(protocol IN ITEMS input plugin)
+foreach(protocol IN ITEMS input plugin tunnel)
     add_executable(${protocol}_protocol_test
         "proto/${protocol}_protocol.cpp" "proto/${protocol}_protocol_test.cpp")
     target_compile_features(${protocol}_protocol_test PRIVATE cxx_std_20)
@@ -144,12 +146,14 @@ foreach(protocol IN ITEMS input plugin)
     add_test(NAME ${protocol}_protocol_test COMMAND ${protocol}_protocol_test)
 endforeach()
 
-add_executable(terminal_widget_test viewer/qt/terminal_widget_test.cpp viewer/qt/terminal_widget.cpp)
-set_target_properties(terminal_widget_test PROPERTIES AUTOMOC ON)
-target_compile_features(terminal_widget_test PRIVATE cxx_std_20)
-target_link_libraries(terminal_widget_test PRIVATE Qt6::Widgets ghostty-vt::ghostty-vt)
-add_test(NAME terminal_widget_test COMMAND terminal_widget_test)
-set_tests_properties(terminal_widget_test PROPERTIES TIMEOUT 10 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+find_package(Threads REQUIRED)
+add_executable(tcp_tunnel_test core/src/tcp_tunnel_test.cpp core/src/tcp_tunnel.cpp proto/tunnel_protocol.cpp)
+target_compile_features(tcp_tunnel_test PRIVATE cxx_std_20)
+target_compile_options(tcp_tunnel_test PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(tcp_tunnel_test PRIVATE core/src proto/include)
+target_link_libraries(tcp_tunnel_test PRIVATE Threads::Threads)
+add_test(NAME tcp_tunnel_test COMMAND tcp_tunnel_test)
+set_tests_properties(tcp_tunnel_test PROPERTIES TIMEOUT 20)
 
 add_executable(linux_cursor_shape_test viewer/linux/cursor_shape_test.cpp viewer/linux/cursor_shape.cpp)
 target_compile_features(linux_cursor_shape_test PRIVATE cxx_std_20)
@@ -166,11 +170,11 @@ set_tests_properties(linux_audio_buffer_test PROPERTIES TIMEOUT 10)
 
 add_executable(linux_file_clipboard_test
     viewer/linux/file_clipboard_test.cpp viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp
-    core/src/plugin_host.cpp core/src/pty_session_posix.cpp proto/plugin_protocol.cpp)
+    core/src/plugin_host.cpp proto/plugin_protocol.cpp)
 target_compile_features(linux_file_clipboard_test PRIVATE cxx_std_20)
 target_compile_options(linux_file_clipboard_test PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(linux_file_clipboard_test PRIVATE core/include core/src proto/include viewer/linux)
-target_link_libraries(linux_file_clipboard_test PRIVATE Qt6::Widgets OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_FUSE3 util dl)
+target_link_libraries(linux_file_clipboard_test PRIVATE Qt6::Widgets OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_FUSE3 dl)
 add_test(NAME linux_file_clipboard_test COMMAND linux_file_clipboard_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-clipboard")
 set_tests_properties(linux_file_clipboard_test PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -182,13 +186,30 @@ target_link_libraries(update_client_test PRIVATE p2premote_update_core Qt6::Netw
 add_test(NAME update_client_test COMMAND update_client_test)
 set_tests_properties(update_client_test PROPERTIES TIMEOUT 15)
 
+add_executable(settings_dialog_test
+    viewer/qt/settings_dialog_test.cpp
+    viewer/qt/settings_dialog.cpp
+    viewer/qt/app_settings.cpp
+    viewer/qt/app_theme.cpp
+    viewer/qt/spin_icons.qrc
+    viewer/qt/frameless_chrome.cpp
+    viewer/qt/update_client.cpp)
+set_target_properties(settings_dialog_test PROPERTIES AUTORCC ON AUTOMOC ON)
+target_compile_features(settings_dialog_test PRIVATE cxx_std_20)
+target_compile_options(settings_dialog_test PRIVATE -Wall -Wextra -Wpedantic)
+target_include_directories(settings_dialog_test PRIVATE core/src proto/include)
+target_link_libraries(settings_dialog_test PRIVATE p2premote_linux_core p2premote_update_core Qt6::Widgets Qt6::Network)
+add_test(NAME settings_dialog_test COMMAND settings_dialog_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins/connection-status")
+set_tests_properties(settings_dialog_test PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
 add_executable(connection_stage_overlay_test
     viewer/qt/connection_stage_overlay_test.cpp
     viewer/qt/connection_stage_overlay.cpp
     viewer/qt/connection_stage_overlay.h
     viewer/qt/app_theme.cpp
+    viewer/qt/spin_icons.qrc
     viewer/qt/app_theme.h)
-set_target_properties(connection_stage_overlay_test PROPERTIES AUTOMOC ON)
+set_target_properties(connection_stage_overlay_test PROPERTIES AUTORCC ON AUTOMOC ON)
 target_compile_features(connection_stage_overlay_test PRIVATE cxx_std_20)
 target_compile_options(connection_stage_overlay_test PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(connection_stage_overlay_test PRIVATE core/include)

@@ -1,8 +1,10 @@
 # P2P Remote AI Agent 远程接入与管理设计方案
 
-## 已交付的只读诊断
+本文记录旧版实现及设计。当前客户端已移除 AI Agent 工具插件、诊断授权及会话共享入口。
 
-Qt 主控可以在已建立的远程会话中获取 Windows 系统摘要。被控端在「设置 → AI Agent」开启「允许已连接的主控查看本机系统摘要」后，主控端可从「工具 → AI Agent 系统摘要…」发起查询。开关默认关闭。每次查询都须由被控端 Qt 客户端批准，15 秒未确认自动拒绝。提示显示期间，当前远程会话的 P2P Remote 键鼠输入暂停。无人值守服务没有批准界面，查询会到期。
+## 旧版只读诊断
+
+Qt 主控可以在已建立的远程会话中获取 Windows 系统摘要。被控端在「设置 → 本机与安全 → 诊断授权」开启「允许已连接的主控查看本机系统摘要」后，主控端可从「工具 → AI Agent 系统摘要…」发起查询。开关默认关闭。每次查询都须由被控端 Qt 客户端批准，15 秒未确认自动拒绝。提示显示期间，当前远程会话的 P2P Remote 键鼠输入暂停。无人值守服务没有批准界面，查询会到期。
 
 摘要包含 Windows 版本和构建号、处理器架构和逻辑处理器数量、物理内存、开机时长、系统盘剩余及总容量，以及主机名和被控程序运行账户及其提权状态。诊断窗口提供「导出诊断快照…」，由用户在主控端选择保存位置。
 
@@ -24,7 +26,7 @@ Qt 主控可以在已建立的远程会话中获取 Windows 系统摘要。被�
 
 MCP 使用 stdio，协议版本为 `2025-11-25`。启动参数 `--live <共享码>` 会注册 `list_devices` 和 `system_info`。共享纯数据会话时还会注册 `screen_snapshot`。系统摘要、截图和报告需要 `device_id`，可通过 `notifications/cancelled` 取消待审批请求。共享码应随使用会话传入，避免写入共享配置或日志。
 
-`screen_snapshot` 仅在纯数据会话可用。被控端在「设置 → AI Agent」单独开启截图权限，并逐次批准。批准后抓取开始接收时所选显示器的一帧，生成分辨率不超过 1280 × 720、最大 512 KiB 的 PNG。MCP 以原生图像内容返回，CLI 以 JSON 的 `image_png` 字段返回 Base64。锁屏或安全桌面下无法采集。审计记录操作和结果，截图内容仅在会话内传输。
+`screen_snapshot` 仅在纯数据会话可用。被控端在「设置 → 本机与安全 → 诊断授权」单独开启截图权限，并逐次批准。批准后抓取开始接收时所选显示器的一帧，生成分辨率不超过 1280 × 720、最大 512 KiB 的 PNG。MCP 以原生图像内容返回，CLI 以 JSON 的 `image_png` 字段返回 Base64。锁屏或安全桌面下无法采集。审计记录操作和结果，截图内容仅在会话内传输。
 
 ```json
 {
@@ -142,7 +144,7 @@ flowchart TB
 | **本地接入层** | `tools/mcp/`（新增）<br>`tools/cli/`（Phase 2） | 对外暴露标准 MCP（stdio）与类 SSH CLI | 轻量无状态转发器，不存账号密码 |
 | **本地 Broker** | `viewer/qt/`（新增模块） | 复用已登录账号，管理 `list_devices` 与 `data_only` 连接池，承载审计 UI 与熔断开关 | 仅监听当前用户可访问的 Named Pipe |
 | **Core 层（C++）** | `core/` | 1. `data_only` 无头会话模式<br>2. `p2p.bridge` 外部请求桥接 ABI<br>3. `p2p.proc` / `p2p.sys` 异步 OS 原语 | 通用能力，零 Qt 依赖，其他插件亦可复用 |
-| **插件层（Lua）** | `plugins/ai-agent/` | 跨端 RPC 协议与分片、工具路由、权限策略校验、配置页（`settings_ui`）、顶栏状态与审计弹窗 | 业务迭代只需改 Lua，无需重编 C++ |
+| **插件层（Lua）** | `plugins/ai-agent/` | 跨端 RPC 协议与分片、工具路由、权限策略校验、配置页（`settings_entries`）、顶栏状态与审计弹窗 | 业务迭代只需改 Lua，无需重编 C++ |
 
 ---
 
@@ -181,25 +183,25 @@ C ABI 侧对应在 `core/include/p2premote/core_api.h` 增加通用插件桥接�
   "enabled": true,
   "roles": ["host", "viewer"],
   "permissions": ["channel", "bridge", "proc", "fs", "pty", "sys", "config", "ui", "log"],
-  "settings_ui": {
-    "mode": "page",
-    "page": "ai-agent",
-    "page_title": "AI Agent",
-    "nav_group": "软件设置",
-    "section": "AI Agent 接入与权限",
-    "order": 60
-  },
-  "settings": [
-    { "key": "allow_host_access", "label": "允许本机作为 AI Agent 被控端", "type": "bool", "default": false },
-    { "key": "policy_mode", "label": "权限模式", "type": "select", "default": "guarded",
-      "options": [
-        { "value": "read_only", "label": "只读诊断" },
-        { "value": "guarded", "label": "受控运维（拦截高危操作）" },
-        { "value": "full_access", "label": "完全托管" }
+  "settings_entries": [
+    {
+      "path": ["本机与安全", "诊断授权"],
+      "section": "AI Agent 接入与权限",
+      "role": "host",
+      "order": 60,
+      "fields": [
+        { "key": "allow_host_access", "label": "允许本机作为 AI Agent 被控端", "type": "bool", "default": false },
+        { "key": "policy_mode", "label": "权限模式", "type": "select", "default": "guarded",
+          "options": [
+            { "value": "read_only", "label": "只读诊断" },
+            { "value": "guarded", "label": "受控运维（拦截高危操作）" },
+            { "value": "full_access", "label": "完全托管" }
+          ]
+        },
+        { "key": "default_timeout_ms", "label": "默认命令超时 (ms)", "type": "int", "default": 30000, "min": 1000, "max": 300000 },
+        { "key": "allowed_roots", "label": "受控模式允许写入的根目录（分号分隔）", "type": "string", "default": "" }
       ]
-    },
-    { "key": "default_timeout_ms", "label": "默认命令超时 (ms)", "type": "int", "default": 30000, "min": 1000, "max": 300000 },
-    { "key": "allowed_roots", "label": "受控模式允许写入的根目录（分号分隔）", "type": "string", "default": "" }
+    }
   ]
 }
 ```

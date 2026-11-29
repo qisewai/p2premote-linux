@@ -8,12 +8,23 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSaveFile>
+#include <QSet>
 #include <QSettings>
 #include <QStandardPaths>
 
 #include <algorithm>
+#include <limits>
 
 namespace {
+
+std::filesystem::path configRoot(const QString& directory) {
+#if defined(Q_OS_WIN)
+    return directory.toStdWString();
+#else
+    return directory.toStdString();
+#endif
+}
 
 bool isValidPluginId(const QString& id) {
     if (id.isEmpty() || id.size() > 32) return false;
@@ -28,9 +39,121 @@ bool isValidPluginId(const QString& id) {
 
 QVariant jsonToVariant(const QJsonValue& value, const QString& type) {
     if (type == QStringLiteral("bool")) return value.toBool(false);
-    if (type == QStringLiteral("int")) return value.toInt(0);
+    if (type == QStringLiteral("int") || type == QStringLiteral("slider")) return value.toInt(0);
     if (type == QStringLiteral("number")) return value.toDouble(0.0);
     return value.toString();
+}
+
+std::optional<PluginSettingField::Condition> settingCondition(const QJsonValue& value) {
+    const auto condition = value.toObject();
+    const auto key = condition.value(QStringLiteral("key")).toString();
+    const auto equals = condition.value(QStringLiteral("equals"));
+    if (!isValidPluginId(key) || !(equals.isBool() || equals.isDouble() || equals.isString())) return std::nullopt;
+    return PluginSettingField::Condition{key, equals};
+}
+
+QStringList legacySettingsPath(const QJsonObject& ui) {
+    const auto mode = ui.value(QStringLiteral("mode")).toString();
+    const auto page = ui.value(QStringLiteral("page")).toString();
+    if (mode == QStringLiteral("embed")) {
+        if (page == QStringLiteral("appearance")) return {QStringLiteral("外观"), QStringLiteral("主题与配色")};
+        if (page == QStringLiteral("general")) return {QStringLiteral("常规"), QStringLiteral("使用与窗口")};
+        if (page == QStringLiteral("stream-audio")) return {QStringLiteral("远控与媒体"), QStringLiteral("画面与画质")};
+    }
+    const auto title = ui.value(QStringLiteral("page_title")).toString().trimmed();
+    if (mode != QStringLiteral("page") || !isValidPluginId(page) || title.isEmpty() || title.size() > 64) return {};
+    const auto group = ui.value(QStringLiteral("nav_group")).toString(QStringLiteral("软件设置"));
+    if (group == QStringLiteral("插件与扩展")) return {group, title};
+    if (group != QStringLiteral("软件设置")) return {};
+    if (page == QStringLiteral("overlays") || page == QStringLiteral("input")) return {QStringLiteral("远控与媒体"), title};
+    return {QStringLiteral("常规"), title};
+}
+
+void readSettingsEntries(const QJsonObject& manifest, PluginSettingSpec& spec) {
+    const auto entries = manifest.value(QStringLiteral("settings_entries"));
+    QJsonArray declarations = entries.toArray();
+    if (entries.isUndefined()) {
+        auto legacy = manifest.value(QStringLiteral("settings_ui")).toObject();
+        if (!legacy.isEmpty()) {
+            const auto path = legacySettingsPath(legacy);
+            if (path.isEmpty()) return;
+            legacy.insert(QStringLiteral("path"), QJsonArray::fromStringList(path));
+        }
+        legacy.insert(QStringLiteral("fields"), manifest.value(QStringLiteral("settings")));
+        declarations.append(legacy);
+    }
+
+    QSet<QString> viewer_keys;
+    QSet<QString> host_keys;
+    for (const auto& value : declarations) {
+        const auto declaration = value.toObject();
+        const auto role = declaration.value(QStringLiteral("role")).toString(QStringLiteral("viewer"));
+        PluginSettingsEntry entry;
+        entry.host_config = role == QStringLiteral("host");
+        if ((role != QStringLiteral("viewer") && !entry.host_config) || !spec.roles.contains(role)) continue;
+#if !defined(Q_OS_WIN)
+        if (entry.host_config) continue;
+#endif
+        const auto path = declaration.value(QStringLiteral("path"));
+        if (!path.isUndefined() && !path.isArray()) continue;
+        const auto elements = path.toArray();
+        if (elements.size() > 2) continue;
+        for (const auto& element : elements) {
+            const auto label = element.toString().trimmed();
+            if (label.isEmpty() || label.size() > 64) break;
+            entry.path.append(label);
+        }
+        if (entry.path.size() != elements.size()) continue;
+        entry.section = declaration.value(QStringLiteral("section")).toString().trimmed();
+        if (entry.section.isEmpty()) entry.section = spec.name;
+        const auto description = declaration.value(QStringLiteral("description"));
+        if (description.isString()) entry.description = description.toString().trimmed();
+        entry.order = std::clamp(declaration.value(QStringLiteral("order")).toInt(50), -10000, 10000);
+        auto& keys = entry.host_config ? host_keys : viewer_keys;
+        for (const auto& item : declaration.value(QStringLiteral("fields")).toArray()) {
+            if (!item.isObject()) continue;
+            const auto f = item.toObject();
+            PluginSettingField field;
+            field.key = f.value(QStringLiteral("key")).toString();
+            field.type = f.value(QStringLiteral("type")).toString(QStringLiteral("string"));
+            field.label = f.value(QStringLiteral("label")).toString(field.key);
+            if (field.type != QStringLiteral("notice")) {
+                if (!isValidPluginId(field.key) || keys.contains(field.key)) continue;
+                keys.insert(field.key);
+            }
+            field.description = f.value(QStringLiteral("description")).toString();
+            field.placeholder = f.value(QStringLiteral("placeholder")).toString();
+            field.suffix = f.value(QStringLiteral("suffix")).toString();
+            field.secret = f.value(QStringLiteral("secret")).toBool(false);
+            if (field.secret && field.type == QStringLiteral("textarea")) field.type = QStringLiteral("string");
+            field.default_value = jsonToVariant(f.value(QStringLiteral("default")), field.type);
+            field.min_value = f.value(QStringLiteral("min")).toDouble(0.0);
+            field.max_value = f.value(QStringLiteral("max")).toDouble(100.0);
+            field.step_value = f.value(QStringLiteral("step")).toDouble(1.0);
+            if (field.type == QStringLiteral("int") || field.type == QStringLiteral("slider")) {
+                constexpr double minimum = std::numeric_limits<int>::min();
+                constexpr double maximum = std::numeric_limits<int>::max();
+                field.min_value = std::clamp(field.min_value, minimum, maximum);
+                field.max_value = std::clamp(field.max_value, minimum, maximum);
+                field.step_value = std::clamp(field.step_value, 1.0, maximum);
+            }
+            field.max_value = std::max(field.min_value, field.max_value);
+            field.decimals = std::clamp(f.value(QStringLiteral("decimals")).toInt(1), 0, 4);
+            field.visible_when = settingCondition(f.value(QStringLiteral("visible_when")));
+            field.enabled_when = settingCondition(f.value(QStringLiteral("enabled_when")));
+            for (const auto& opt : f.value(QStringLiteral("options")).toArray()) {
+                if (opt.isObject()) {
+                    const auto option = opt.toObject();
+                    const auto value = option.value(QStringLiteral("value")).toString();
+                    field.options.append({value, option.value(QStringLiteral("label")).toString(value)});
+                } else if (opt.isString()) {
+                    field.options.append({opt.toString(), opt.toString()});
+                }
+            }
+            entry.fields.append(std::move(field));
+        }
+        if (!entry.fields.isEmpty()) spec.entries.append(std::move(entry));
+    }
 }
 
 } // namespace
@@ -76,7 +199,7 @@ void AppSettings::reload() {
     data_ = std::move(next);
 }
 
-void AppSettings::save(const AppSettingsData& next) {
+void AppSettings::save(const AppSettingsData& next, bool update_server) {
     QSettings s;
     s.setValue(QStringLiteral("ui/theme"), next.theme);
     s.setValue(QStringLiteral("ui/accent"), next.accent);
@@ -84,8 +207,11 @@ void AppSettings::save(const AppSettingsData& next) {
 
     s.setValue(QStringLiteral("general/closeToTray"), next.close_to_tray);
     s.setValue(QStringLiteral("general/autoReceiveOnLogin"), next.auto_receive_on_login);
-    if (!next.default_server.trimmed().isEmpty()) {
-        s.setValue(QStringLiteral("lastServer"), next.default_server.trimmed());
+    const auto server_key = QStringLiteral("lastServer");
+    if (update_server) {
+        const auto server = next.default_server.trimmed();
+        if (server.isEmpty()) s.remove(server_key);
+        else s.setValue(server_key, server);
     }
     s.setValue(QStringLiteral("updater/autoCheck"), next.auto_check_updates);
     s.setValue(QStringLiteral("updater/autoDownload"), next.auto_download_updates);
@@ -99,8 +225,10 @@ void AppSettings::save(const AppSettingsData& next) {
     s.setValue(QStringLiteral("audio/micFallback"), next.mic_fallback);
     s.sync();
 
-    if (data_ != next) {
-        data_ = next;
+    auto saved = next;
+    saved.default_server = s.value(server_key).toString();
+    if (data_ != saved) {
+        data_ = std::move(saved);
         emit changed(data_);
     }
 }
@@ -108,7 +236,11 @@ void AppSettings::save(const AppSettingsData& next) {
 QString AppSettings::pluginsDirectory() {
     const auto app_dir = QCoreApplication::applicationDirPath();
     const auto beside_exe = QDir(app_dir).filePath(QStringLiteral("plugins"));
-    if (QFileInfo::exists(beside_exe)) return beside_exe;
+    if (QFileInfo(beside_exe).isDir()) return beside_exe;
+#if defined(P2PREMOTE_LINUX_PLUGIN_DIR)
+    const auto installed = QStringLiteral(P2PREMOTE_LINUX_PLUGIN_DIR);
+    if (QFileInfo(installed).isDir()) return installed;
+#endif
     return QDir::current().filePath(QStringLiteral("plugins"));
 }
 
@@ -124,8 +256,11 @@ QVector<PluginSettingSpec> AppSettings::discoverPlugins() {
     if (!root.exists()) return result;
 
     const auto entries = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    const auto config_root = configRoot(pluginConfigDirectory());
     for (const auto& dir_name : entries) {
         if (!isValidPluginId(dir_name)) continue;
+        const auto registration = p2premote::ReadPluginRegistration(config_root, dir_name.toStdString());
+        if (registration == p2premote::PluginRegistration::removed) continue;
         QFile file(root.filePath(dir_name + QStringLiteral("/plugin.json")));
         if (!file.open(QIODevice::ReadOnly)) continue;
         const auto doc = QJsonDocument::fromJson(file.read(32 * 1024));
@@ -135,10 +270,12 @@ QVector<PluginSettingSpec> AppSettings::discoverPlugins() {
         PluginSettingSpec spec;
         spec.id = obj.value(QStringLiteral("id")).toString();
         if (spec.id != dir_name) continue;
-        spec.name = obj.value(QStringLiteral("name")).toString(spec.id);
+        spec.name = obj.value(QStringLiteral("name")).toString().trimmed();
+        if (spec.name.isEmpty()) spec.name = spec.id;
         spec.version = obj.value(QStringLiteral("version")).toString(QStringLiteral("1.0.0"));
         spec.description = obj.value(QStringLiteral("description")).toString();
-        spec.enabled = obj.value(QStringLiteral("enabled")).toBool(true);
+        spec.can_enable = obj.value(QStringLiteral("enabled")).toBool(false);
+        spec.enabled = spec.can_enable && registration == p2premote::PluginRegistration::installed;
 
         for (const auto& r : obj.value(QStringLiteral("roles")).toArray()) {
             if (r.isString()) spec.roles.append(r.toString());
@@ -147,85 +284,29 @@ QVector<PluginSettingSpec> AppSettings::discoverPlugins() {
             if (p.isString()) spec.permissions.append(p.toString());
         }
 
-        if (spec.enabled && spec.roles.contains(QStringLiteral("viewer"))) {
-            const auto reports = obj.value(QStringLiteral("agent_reports")).toArray();
-            for (const auto& value : reports) {
-                if (spec.agent_reports.size() == 8) break;
-                const auto report = value.toObject();
-                const auto key = report.value(QStringLiteral("id")).toString();
-                if (!isValidPluginId(key) || key.size() > 24 || key.contains(QLatin1Char('_'))) continue;
-                const auto name = QStringLiteral("plugin_%1_%2").arg(spec.id, key);
-                if (name.size() > 64 || spec.agent_reports.contains(name)) continue;
-                QStringList fields;
-                const auto requested = report.value(QStringLiteral("fields")).toArray();
-                if (requested.isEmpty() || requested.size() > 8) continue;
-                for (const auto& field : requested) fields.append(field.toString());
-                spec.agent_reports.insert(name, fields);
-            }
-        }
-
-        const auto ui = obj.value(QStringLiteral("settings_ui")).toObject();
-        const auto mode = ui.value(QStringLiteral("mode")).toString();
-        const auto page = ui.value(QStringLiteral("page")).toString();
-        const bool builtin_page = page == QStringLiteral("appearance") || page == QStringLiteral("general") ||
-            page == QStringLiteral("stream-audio");
-        const auto group = ui.value(QStringLiteral("nav_group")).toString(QStringLiteral("软件设置"));
-        const auto title = ui.value(QStringLiteral("page_title")).toString().trimmed();
-        if (mode == QStringLiteral("embed") && builtin_page) {
-            spec.placement = PluginSettingSpec::Placement::embed;
-        } else if (mode == QStringLiteral("page") && isValidPluginId(page) && !builtin_page &&
-            !title.isEmpty() && title.size() <= 64 &&
-            (group == QStringLiteral("软件设置") || group == QStringLiteral("插件与扩展"))) {
-            spec.placement = PluginSettingSpec::Placement::page;
-        }
-        spec.page = page;
-        spec.page_title = title;
-        spec.section = ui.value(QStringLiteral("section")).toString(spec.name).trimmed();
-        if (spec.section.isEmpty()) spec.section = spec.name;
-        spec.order = std::clamp(ui.value(QStringLiteral("order")).toInt(50), -10000, 10000);
-        spec.extension_page = group == QStringLiteral("插件与扩展");
-        const auto role = ui.value(QStringLiteral("role")).toString(QStringLiteral("viewer"));
-        spec.host_config = role == QStringLiteral("host");
-#if !defined(Q_OS_WIN)
-        if (!spec.roles.contains(QStringLiteral("viewer"))) continue;
-        if (spec.host_config) spec.placement = PluginSettingSpec::Placement::none;
-#endif
-
-        const auto settings = spec.placement == PluginSettingSpec::Placement::none ||
-            (role != QStringLiteral("viewer") && !spec.host_config) || !spec.roles.contains(role)
-            ? QJsonArray{} : obj.value(QStringLiteral("settings")).toArray();
-        for (const auto& item : settings) {
-            if (!item.isObject()) continue;
-            const auto f = item.toObject();
-            PluginSettingField field;
-            field.key = f.value(QStringLiteral("key")).toString();
-            field.type = f.value(QStringLiteral("type")).toString(QStringLiteral("string"));
-            field.label = f.value(QStringLiteral("label")).toString(field.key);
-            if (!isValidPluginId(field.key)) continue;
-            field.description = f.value(QStringLiteral("description")).toString();
-            field.placeholder = f.value(QStringLiteral("placeholder")).toString();
-            field.suffix = f.value(QStringLiteral("suffix")).toString();
-            field.secret = f.value(QStringLiteral("secret")).toBool(false);
-            field.default_value = jsonToVariant(f.value(QStringLiteral("default")), field.type);
-            field.min_value = f.value(QStringLiteral("min")).toDouble(0.0);
-            field.max_value = f.value(QStringLiteral("max")).toDouble(100.0);
-            field.step_value = f.value(QStringLiteral("step")).toDouble(1.0);
-            field.decimals = std::clamp(f.value(QStringLiteral("decimals")).toInt(1), 0, 4);
-            for (const auto& opt : f.value(QStringLiteral("options")).toArray()) {
-                if (opt.isObject()) {
-                    const auto oo = opt.toObject();
-                    const auto val = oo.value(QStringLiteral("value")).toString();
-                    const auto lbl = oo.value(QStringLiteral("label")).toString(val);
-                    field.options.append({val, lbl});
-                } else if (opt.isString()) {
-                    field.options.append({opt.toString(), opt.toString()});
-                }
-            }
-            spec.fields.append(std::move(field));
-        }
+        readSettingsEntries(obj, spec);
         result.append(std::move(spec));
     }
     return result;
+}
+
+bool AppSettings::portForwardEnabled() {
+    return p2premote::ReadPluginRegistration(configRoot(pluginConfigDirectory()), "port-forward") ==
+        p2premote::PluginRegistration::installed;
+}
+
+bool AppSettings::setPluginRegistration(const QString& plugin_id, p2premote::PluginRegistration state) {
+    using p2premote::PluginRegistration;
+    if (!isValidPluginId(plugin_id)) return false;
+    const auto dir = pluginConfigDirectory();
+    if (dir.isEmpty() || !QDir().mkpath(dir)) return false;
+    const auto path = p2premote::PluginRegistrationFile({}, plugin_id.toStdString());
+    QSaveFile file(QDir(dir).filePath(QString::fromStdString(path.string())));
+    const QByteArray value = state == PluginRegistration::removed ? "removed"
+        : state == PluginRegistration::disabled ? "disabled" : "installed";
+    if (!file.open(QIODevice::WriteOnly) || file.write(value) != value.size() || !file.commit()) return false;
+    emit instance().pluginRegistrationChanged(plugin_id, state == PluginRegistration::installed);
+    return true;
 }
 
 QJsonObject AppSettings::loadPluginConfig(const QString& plugin_id, bool host) {
@@ -233,10 +314,20 @@ QJsonObject AppSettings::loadPluginConfig(const QString& plugin_id, bool host) {
     const auto dir = pluginConfigDirectory();
     if (dir.isEmpty()) return {};
     const auto extension = host ? QStringLiteral(".host.json") : QStringLiteral(".viewer.json");
-    QFile file(QDir(dir).filePath(plugin_id + extension));
-    if (!file.open(QIODevice::ReadOnly)) return {};
-    const auto doc = QJsonDocument::fromJson(file.read(16 * 1024));
-    return doc.isObject() ? doc.object() : QJsonObject{};
+    const auto read = [&](const QString& id) {
+        QFile file(QDir(dir).filePath(id + extension));
+        if (!file.open(QIODevice::ReadOnly)) return QJsonObject{};
+        return QJsonDocument::fromJson(file.read(16 * 1024)).object();
+    };
+    auto config = read(plugin_id);
+    if (!host && plugin_id == QStringLiteral("connection-status")) {
+        const auto legacy = read(QString::fromLatin1(p2premote::retired_stopwatch_plugin));
+        for (const auto& key : {QStringLiteral("font_size"), QStringLiteral("opacity"), QStringLiteral("anchor")}) {
+            const auto clock_key = QStringLiteral("clock_") + key;
+            if (!config.contains(clock_key) && legacy.contains(key)) config.insert(clock_key, legacy.value(key));
+        }
+    }
+    return config;
 }
 
 bool AppSettings::savePluginConfig(const QString& plugin_id, const QJsonObject& updates, bool host) {

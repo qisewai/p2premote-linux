@@ -102,14 +102,6 @@ jobs:
           & (Join-Path $env:VCPKG_ROOT 'bootstrap-vcpkg.bat') -disableMetrics
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          $ghostty = New-Item -ItemType Directory -Force 'out/ghostty-vt'
-          $zip = Join-Path $ghostty.FullName 'ghostty-vt-windows.zip'
-          curl.exe --fail --location --retry 3 --output $zip https://release.files.ghostty.org/libghostty-vt/1.0.1/ghostty-vt-1.0.1-x86_64-windows-gnu.zip
-          if ($LASTEXITCODE -or (Get-FileHash -LiteralPath $zip).Hash -ne '8e2eb9e1822e85d786b456c8beb86f49d09c318c91f0c2913f91e7ffa12cda29') {
-            throw 'Ghostty VT archive checksum mismatch'
-          }
-          Expand-Archive -LiteralPath $zip -DestinationPath $ghostty.FullName
-
           $miniRtcFiles = @('out/minirtc/minirtc.h', 'out/minirtc/p2premote_minirtc.dll')
           if ($miniRtcFiles | Where-Object { (Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue).Length -le 0 }) {
             ./tools/minirtc_probe/Build.ps1
@@ -119,7 +111,7 @@ jobs:
           }
           cmake --preset windows-x64-qt "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/update-windows-x64.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test
+          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ctest --preset windows-x64-qt-release -R '^update_' --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -188,16 +180,6 @@ jobs:
         run: |
           export PATH="$HOME/.local/bin:$PATH"
 
-          deps="$RUNNER_TEMP/p2premote-deps"
-          mkdir -p "$deps/zig" "$deps/ghostty-src"
-          curl -fL --retry 3 https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o "$deps/zig.tar.xz"
-          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  $deps/zig.tar.xz" | sha256sum -c
-          tar -xJf "$deps/zig.tar.xz" --strip-components=1 -C "$deps/zig"
-          curl -fL --retry 3 https://release.files.ghostty.org/libghostty-vt/1.0.1/libghostty-vt-1.0.1.tar.gz -o "$deps/ghostty.tar.gz"
-          echo "333dfce97641ef9b536bb9e08907ad86abaaada50e8f7417b70d9284adef37aa  $deps/ghostty.tar.gz" | sha256sum -c
-          tar -xzf "$deps/ghostty.tar.gz" --strip-components=1 -C "$deps/ghostty-src"
-          (cd "$deps/ghostty-src" && "$deps/zig/zig" build -Doptimize=ReleaseFast --prefix "$deps/ghostty")
-
           minirtc="$HOME/.local/share/p2premote/minirtc"
           if [[ -s "$minirtc/include/minirtc.h" && -s "$minirtc/lib/libp2premote_minirtc.so" ]]; then
             echo 'Using cached Linux MiniRTC.'
@@ -205,10 +187,10 @@ jobs:
             bash tools/minirtc_probe/Build-Linux.sh
           fi
           cmake --preset linux-x64 -DCMAKE_INSTALL_PREFIX=/usr/local \
-            "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR;$deps/ghostty" \
+            "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" \
             "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/update-linux-x64.json"
           cmake --build --preset linux-x64 --parallel 4
-          ctest --preset linux-x64 -R '^update_' --output-on-failure
+          ctest --preset linux-x64 -R '^(update_|settings_dialog_test$)' --output-on-failure
           DESTDIR="$RUNNER_TEMP/linux-stage" cmake --install out/build/linux-x64
           python3 tools/p2prelease/Bundle-LinuxRuntime.py "$RUNNER_TEMP/linux-stage/usr/local/libexec/p2premote"
           tar -cf "$RUNNER_TEMP/linux-x64.tar" -C "$RUNNER_TEMP/linux-stage" .

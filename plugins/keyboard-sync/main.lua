@@ -2,8 +2,14 @@ local input, channel = p2p.input, p2p.channel
 
 if p2p.session.role() == "host" then
     local last_caps, last_num
+    local peer_seen = false
+    p2p.session.on("connected", function()
+        last_caps, last_num = nil, nil
+        if peer_seen then channel.send("ready", "") end
+    end)
     channel.on_message(function(kind, value)
         if kind == "hello" and value == "" then
+            peer_seen = true
             last_caps, last_num = nil, nil
             channel.send("ready", "")
             return
@@ -21,6 +27,7 @@ end
 
 local enabled = p2p.config.get("enabled", false) == true
 local ready, last = false, nil
+local last_reason
 local function sync()
     if not enabled then return end
     if not ready then
@@ -51,10 +58,22 @@ menu = p2p.ui.add_menu({menu = "input", section = "sync", order = 10,
 })
 
 channel.on_message(function(kind, value)
-    if enabled and not ready and kind == "ready" and value == "" then
-        ready = true
+    if enabled and kind == "ready" and value == "" then
+        ready, last, last_reason = true, nil, nil
         input.use_lock_sync(true)
         sync()
+    elseif enabled and kind == "unavailable" then
+        ready, last = false, nil
+        input.use_lock_sync(false)
+        local reasons = {
+            no_user_logged_in = "远端当前无人登录桌面",
+            desktop_locked = "远端桌面已锁屏，键盘同步已暂停",
+            plugin_disabled = "远端用户已停用键盘同步",
+            agent_offline = "远端用户态服务暂不可用",
+            user_logged_out = "远端用户已注销，键盘同步已暂停"
+        }
+        if reasons[value] and value ~= last_reason then p2p.ui.notify(reasons[value]) end
+        last_reason = value
     end
 end)
 

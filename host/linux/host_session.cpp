@@ -1,9 +1,11 @@
+#include "port_forward_policy.h"
 #include "host_session.h"
 #include "service_support.h"
 #include "video_frame_cadence.h"
 
 #include "minirtc_desktop_video.h"
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/tunnel_protocol.h>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -185,23 +187,37 @@ bool LinuxHostSession::StartPeer(TurnMode turn) {
         unlock();
         return false;
     }
+    const bool allow_tunnel = SupportsControl();
     if (api_->add_video(peer, kVideoStream) != 0 ||
         AddAudioStream(peer, kAudioStream) != 0 ||
         api_->add_data(peer, kControlStream, true) != 0 ||
         api_->add_data(peer, kPointerStream, false) != 0 ||
         api_->add_data(peer, kCursorStream, true) != 0 ||
         api_->add_data(peer, "plugin", true) != 0 ||
+        (allow_tunnel && api_->add_data(peer, p2premote::tunnel_channel_name, true) != 0) ||
         api_->init(peer, SignalOut, this) != 0) {
         api_->destroy(&peer);
         unlock();
         return false;
     }
     peer_ = peer;
+    if (allow_tunnel) {
+        const std::lock_guard tlock(tunnel_mutex_);
+        tunnel_ = std::make_unique<p2premote::TcpTunnelEndpoint>(
+            p2premote::TcpTunnelEndpoint::Mode::host, p2premote::TcpTunnelEndpoint::SendFrame{},
+            p2premote::TcpTunnelEndpoint::OnChange{}, PortForwardPolicy(true, config_.system_service));
+        tunnel_->SetTransport([this](std::string_view frame) {
+            const std::lock_guard lock(peer_mutex_);
+            return peer_ && connected_.load(std::memory_order_acquire) &&
+                api_->send_reliable(peer_, frame.data(), frame.size(), p2premote::tunnel_channel_name) == 0;
+        }, false);
+    }
     {
         const std::lock_guard guard(clipboard_mutex_);
-        clipboard_ = CreateClipboardBridge([this] { return ClipboardTarget(); }, [this](const DesktopTarget& target, std::string_view frame) {
+        clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); }, [this] { return desktop_->Target(); },
+            [this](std::string_view frame) {
             const std::lock_guard lock(peer_mutex_);
-            return peer_ && ClipboardTarget() == target && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
+            return peer_ && ClipboardAllowed() && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
         });
     }
     connected_.store(false, std::memory_order_release);
@@ -237,6 +253,12 @@ void LinuxHostSession::StopPeer() {
         const std::lock_guard lock(peer_mutex_);
         old = std::exchange(peer_, nullptr);
     }
+    std::unique_ptr<p2premote::TcpTunnelEndpoint> tunnel;
+    {
+        const std::lock_guard lock(tunnel_mutex_);
+        tunnel = std::move(tunnel_);
+    }
+    tunnel.reset();
     if (old && api_) {
         api_->destroy(&old);
     }
@@ -262,6 +284,8 @@ void LinuxHostSession::ConnectionStatusCb(ConnectionStatus status, const char*, 
             if (self->server_) self->server_->SetMediaConnected(true);
             self->PublishState("display");
             self->force_cursor_.store(true, std::memory_order_release);
+            const std::lock_guard tlock(self->tunnel_mutex_);
+            if (self->tunnel_) self->tunnel_->SetTransportReady(true);
         }
     } else if (status == Closed || status == Failed || status == Disconnected ||
                status == IncorrectPassword || status == NoSuchTransmissionId || status == RemoteUnavailable) {
@@ -269,6 +293,10 @@ void LinuxHostSession::ConnectionStatusCb(ConnectionStatus status, const char*, 
         self->speaker_enabled_ = false;
         ++self->audio_revision_;
         self->desktop_access_.Clear();
+        {
+            const std::lock_guard tlock(self->tunnel_mutex_);
+            if (self->tunnel_) self->tunnel_->SetTransportReady(false);
+        }
         if (self->cloud_) self->cloud_->disconnected(self->PeerGeneration());
         else self->server_->EndActiveClient("MiniRTC disconnected");
     }
@@ -284,6 +312,12 @@ void LinuxHostSession::DataCb(const char* data, std::size_t size, const char* re
 void LinuxHostSession::HandleData(const char* data, std::size_t size, const char* remote_peer_id,
     std::size_t remote_peer_id_size, const char* source, std::size_t source_size) {
     const std::string_view label(source, source_size);
+    if (label == p2premote::tunnel_channel_name) {
+        if (!SupportsControl()) return;
+        const std::lock_guard lock(tunnel_mutex_);
+        if (tunnel_) tunnel_->ReceiveFrame(std::string_view(data, size));
+        return;
+    }
     if (label == "plugin") {
         const std::string_view frame(data, size);
         if (const auto packet = DecodePluginPacket(frame);
@@ -364,11 +398,8 @@ bool LinuxHostSession::DesktopCurrentLocked() const {
     return desktop_access_.Target().valid() && desktop_access_.Matches(desktop_->State(), desktop_->Target());
 }
 
-std::optional<DesktopTarget> LinuxHostSession::ClipboardTarget() {
-    const std::lock_guard lock(input_mutex_);
-    if (!connected_.load() || !SupportsControl() || !DesktopCurrentLocked() ||
-        !desktop_->Capabilities().clipboard_control) return {};
-    return desktop_access_.UserTarget();
+bool LinuxHostSession::ClipboardAllowed() const {
+    return connected_.load(std::memory_order_acquire) && SupportsControl() && desktop_->Capabilities().user_plugin_bridge;
 }
 
 std::optional<DesktopAudioState> LinuxHostSession::AudioState() {

@@ -12,6 +12,7 @@ local READ = "<I4I4I4i8I4"
 local DATA = "<I4I4"
 local ready, hello_timer, negotiation_expired = false, nil, false
 local peer_chunk = LEGACY_CHUNK
+local peer_version
 local selection, offer_serial, advertised, advertise_timer = nil, 0, 0, nil
 local remote_offer = 0
 local incoming, outgoing, last_request = nil, nil, 0
@@ -246,8 +247,9 @@ local function receive_data(payload)
     end
 end
 
-p2p.session.on("connected", function()
-    if not viewer then return end
+local function negotiate()
+    if hello_timer then return end
+    negotiation_expired = false
     local attempts = 1
     channel.send("hello", "2")
     channel.send("hello", "1")
@@ -258,10 +260,19 @@ p2p.session.on("connected", function()
             channel.send("hello", "1")
         else
             timer.cancel(hello_timer)
+            hello_timer = nil
             negotiation_expired = true
             if selection then report("peer_unavailable", true) end
         end
     end)
+end
+
+p2p.session.on("connected", function()
+    if viewer then negotiate()
+    elseif peer_version then
+        peer_chunk = peer_version == "2" and CHUNK or LEGACY_CHUNK
+        ready = channel.send("ready", peer_version)
+    end
 end)
 
 p2p.session.on("disconnected", function()
@@ -269,10 +280,14 @@ p2p.session.on("disconnected", function()
     peer_chunk = LEGACY_CHUNK
     stop_incoming(false)
     stop_outgoing()
+    if hello_timer then timer.cancel(hello_timer) end
+    if advertise_timer then timer.cancel(advertise_timer) end
+    hello_timer, advertise_timer, selection, advertised = nil, nil, nil, 0
 end)
 
 channel.on_message(function(kind, payload)
     if kind == "hello" and not viewer and (payload == "1" or payload == "2") then
+        if not peer_version or payload == "2" then peer_version = payload end
         if payload == "2" then peer_chunk = CHUNK end
         if channel.send("ready", payload) and not ready then
             ready = true
@@ -281,12 +296,35 @@ channel.on_message(function(kind, payload)
         return
     end
     if kind == "ready" and viewer and (payload == "1" or payload == "2") then
+        last_problem.bridge = nil
         if payload == "2" then peer_chunk = CHUNK end
         if not ready then
             ready = true
             if hello_timer then timer.cancel(hello_timer) end
+            hello_timer = nil
             advertise()
         end
+        return
+    end
+    if kind == "unavailable" and viewer then
+        if incoming or outgoing or selection then
+            local reasons = {
+                no_user_logged_in = "远端当前无人登录桌面",
+                desktop_locked = "远端桌面已锁屏，请解锁后重试",
+                plugin_disabled = "远端用户已停用文件剪贴板",
+                agent_offline = "远端用户态服务暂不可用",
+                user_logged_out = "远端用户已注销，传输已中止"
+            }
+            if reasons[payload] and payload ~= last_problem.bridge then
+                p2p.ui.notify("被控端文件剪贴板：" .. reasons[payload])
+                last_problem.bridge = payload
+            end
+        end
+        if remote_offer ~= 0 then clipboard.clear(remote_offer) end
+        stop_incoming(false)
+        stop_outgoing()
+        ready, advertised = false, 0
+        if payload == "desktop_locked" then negotiate() end
         return
     end
     if not ready then return end

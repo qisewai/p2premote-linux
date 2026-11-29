@@ -18,6 +18,7 @@ struct DesktopTarget {
     bool unlocked{};
 
     bool valid() const noexcept { return server != DisplayServer::unknown && epoch && unlocked; }
+    bool logged_in() const noexcept { return server != DisplayServer::unknown && epoch && !session_id.empty(); }
     bool operator==(const DesktopTarget&) const = default;
     bool SameLogin(const DesktopTarget& other) const noexcept {
         return server == other.server && !session_id.empty() && session_id == other.session_id &&

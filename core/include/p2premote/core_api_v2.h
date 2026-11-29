@@ -80,6 +80,33 @@ P2P_CORE_API int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_
  * also runs its event loop for socket and renderer callbacks. */
 P2P_CORE_API int32_t p2p_stream_poll_events(p2p_stream* stream, p2p_stream_events_v2* events);
 
+typedef struct p2p_tunnel_rule_v2 {
+    uint32_t id;
+    uint16_t local_port;
+    uint16_t remote_port;
+    uint32_t active_connections;
+    uint64_t bytes_sent;
+    uint64_t bytes_received;
+    int32_t listening;
+    const char* label;
+    const char* last_error;
+} p2p_tunnel_rule_v2;
+
+/* Native TCP port forwarding over the dedicated MiniRTC "tunnel" channel. */
+P2P_CORE_API int32_t p2p_stream_tunnel_supported(const p2p_stream* stream);
+P2P_CORE_API uint32_t p2p_stream_tunnel_add(p2p_stream* stream, uint16_t local_port,
+    uint16_t remote_port, const char* label, uint16_t* assigned_local_port);
+/* Numeric IPv4/IPv6 endpoints. A zero local port requests an available port. */
+P2P_CORE_API uint32_t p2p_stream_tunnel_add_at(p2p_stream* stream, const char* listen_address, uint16_t local_port,
+    const char* target_address, uint16_t remote_port, const char* label, uint16_t* assigned_local_port);
+/* Address strings borrow the most recent tunnel_read snapshot, like tunnel_item. */
+P2P_CORE_API int32_t p2p_stream_tunnel_addresses(const p2p_stream* stream, size_t index,
+    const char** listen_address, const char** target_address);
+P2P_CORE_API int32_t p2p_stream_tunnel_remove(p2p_stream* stream, uint32_t rule_id);
+P2P_CORE_API size_t p2p_stream_tunnel_read(p2p_stream* stream);
+P2P_CORE_API int32_t p2p_stream_tunnel_item(const p2p_stream* stream, size_t index,
+    p2p_tunnel_rule_v2* item);
+
 #ifdef __cplusplus
 }
 #endif

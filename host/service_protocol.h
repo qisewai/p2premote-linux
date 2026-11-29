@@ -15,7 +15,7 @@ inline constexpr wchar_t kServiceDescription[] = L"P2P Remote 无人值守后台
 inline constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\P2PRemoteServiceStatus";
 inline constexpr wchar_t kClientWindow[] = L"P2PRemote.Host.Client";
 inline constexpr wchar_t kDiagnosticWindow[] = L"P2PRemote.Host.Diagnostics";
-inline constexpr DWORD kPipeClientAccess = FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE;
+inline constexpr DWORD kPipeClientAccess = FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 inline DWORD RemainingPipeTime(ULONGLONG deadline) {
     const auto now = GetTickCount64();

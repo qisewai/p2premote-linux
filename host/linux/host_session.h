@@ -5,6 +5,7 @@
 #include "desktop_audio.h"
 #include "clipboard_relay.h"
 #include "lan_signal_server.h"
+#include "tcp_tunnel.h"
 #include "video_frame_conversion.h"
 
 #include "managed_api.h"
@@ -23,6 +24,7 @@
 namespace p2premote::linux_host {
 
 struct HostConfig {
+    bool system_service{};
     std::string access_code;
     std::string display_name;
     std::uint16_t port{kDefaultLanPort};
@@ -83,7 +85,9 @@ private:
 
     std::mutex clipboard_mutex_;
     std::unique_ptr<ClipboardBridge> clipboard_;
-    std::optional<DesktopTarget> ClipboardTarget();
+    std::mutex tunnel_mutex_;
+    std::unique_ptr<p2premote::TcpTunnelEndpoint> tunnel_;
+    bool ClipboardAllowed() const;
     bool DesktopCurrentLocked() const;
     std::mutex peer_mutex_;
     PeerPtr* peer_{};

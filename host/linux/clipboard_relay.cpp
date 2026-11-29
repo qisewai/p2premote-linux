@@ -1,10 +1,13 @@
 #include "clipboard_relay.h"
 #include "clipboard_endpoint.h"
+#include "user_plugin_bridge.h"
 
-#include <array>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <poll.h>
+#include <thread>
+#include <utility>
 #include <unistd.h>
 
 namespace p2premote::linux_host {
@@ -12,111 +15,170 @@ namespace {
 
 class ClipboardRelay final : public ClipboardBridge {
 public:
-    ClipboardRelay(ActiveTarget target, Send send);
+    ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect);
     void Receive(std::string_view bytes) override;
 
 private:
-    void Run(std::stop_token stop, const ActiveTarget& target, const Send& send);
-    std::mutex mutex_;
-    std::deque<std::string> pending_;
-    size_t queued_bytes_{};
-    bool attached_{}, failed_{};
-    std::jthread worker_; // join before destroying the queue
+    void Run(std::stop_token stop, const Allowed& allowed, const CaptureTarget& capture, const Send& send,
+        const FindLogin& find_login, const ConnectAgent& connect);
+    UserBridgeQueue pending_;
+    std::atomic_bool overflow_{};
+    std::jthread worker_;
 };
 
-ClipboardRelay::ClipboardRelay(ActiveTarget target, Send send)
-    : worker_([this, target = std::move(target), send = std::move(send)](std::stop_token stop) { Run(stop, target, send); }) {}
+ClipboardRelay::ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect)
+    : worker_([this, allowed = std::move(allowed), capture = std::move(capture), send = std::move(send),
+        find_login = std::move(find_login), connect = std::move(connect)](std::stop_token stop) {
+        try { Run(stop, allowed, capture, send, find_login, connect); } catch (...) {}
+    }) {}
 
 void ClipboardRelay::Receive(std::string_view bytes) {
-    if (!ClipboardFrame(bytes)) return;
-    const std::lock_guard lock(mutex_);
-    if (failed_) return;
-    if (!attached_) {
-        const auto msg = DecodePluginPacket(bytes);
-        if (msg->type != "hello" || bytes.size() > 128 || pending_.size() >= 8) return;
-        for (const auto& existing : pending_) if (existing == bytes) return;
-    }
-    if (pending_.size() >= 256 || queued_bytes_ + bytes.size() > 2 * 1024 * 1024) {
-        failed_ = true;
-        return;
-    }
-    pending_.emplace_back(bytes);
-    queued_bytes_ += bytes.size();
+    const auto msg = DecodePluginPacket(bytes);
+    if (!msg || !IsUserSessionPlugin(msg->id) || msg->type == "unavailable") return;
+    try { if (!pending_.Push(bytes)) overflow_ = true; }
+    catch (...) { overflow_ = true; }
 }
 
-void ClipboardRelay::Run(std::stop_token stop, const ActiveTarget& target, const Send& send) {
+void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const CaptureTarget& capture, const Send& send,
+    const FindLogin& find_login, const ConnectAgent& connect) {
     using namespace std::chrono_literals;
-    std::error_code ec;
-    const auto dir = std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
-    if (ec) return;
-    const auto helper = dir / "p2premote_clipboard";
-    int fd = -1;
-    std::optional<DesktopTarget> desktop;
-    auto check_at = std::chrono::steady_clock::time_point{};
-    std::array<char, plugin_frame_limit> buffer;
+    using Clock = std::chrono::steady_clock;
+    using Error = UserBridgeError;
+    struct Connection {
+        int fd{-1};
+        void Close() { if (fd >= 0) close(std::exchange(fd, -1)); }
+        ~Connection() { Close(); }
+    } connection;
+    std::optional<DesktopTarget> login;
+    std::optional<bool> sent_unlock;
+    std::optional<std::string> ready, request;
     std::string outgoing;
+    bool revoked{}, failed{};
+    auto check_at = Clock::time_point{};
+    auto ready_deadline = Clock::time_point{};
+    std::array<char, user_bridge_frame_limit> buffer;
+    UserBridgeReplies replies;
+    const auto reset = [&] {
+        connection.Close();
+        ready.reset();
+        sent_unlock.reset();
+        outgoing.clear();
+    };
+
     while (!stop.stop_requested()) {
-        const auto frame_target = target();
-        if (desktop && desktop != frame_target) break;
-        const auto now = std::chrono::steady_clock::now();
-        if (frame_target && now >= check_at) {
-            check_at = now + 200ms;
-            const auto active = ActiveUserDesktop();
-            const bool accessible = active && active->valid() && frame_target->SameLogin(*active);
-            if (desktop && !accessible) break;
-            if (!desktop && accessible) {
-                fd = OpenClipboardEndpoint(*active, false);
-                if (fd >= 0 && !ClipboardPeer(fd, active->uid, helper.string())) {
-                    close(fd);
-                    fd = -1;
-                }
-                if (fd >= 0) {
-                    desktop = frame_target;
-                    const std::lock_guard lock(mutex_);
-                    attached_ = true;
+        if (!allowed()) {
+            reset();
+            pending_.Clear();
+            request.reset();
+            check_at = {};
+            std::this_thread::sleep_for(20ms);
+            continue;
+        }
+        const auto now = Clock::now();
+        if (!revoked && now >= check_at) {
+            check_at = now + 100ms;
+            const auto active = find_login();
+            if (login && (!active || !active->logged_in() || !login->SameLogin(*active))) {
+                reset();
+                revoked = true;
+                for (auto id : user_session_plugins) replies.Add(id, Error::user_logged_out);
+            } else if (active && active->logged_in()) {
+                login = active;
+                if (connection.fd < 0 && !failed) {
+                    connection.fd = connect(*login);
+                    if (connection.fd >= 0) ready_deadline = now + 600ms;
                 }
             }
         }
-        if (fd < 0) {
-            std::this_thread::sleep_for(50ms);
-            continue;
+        if (overflow_.exchange(false)) {
+            reset();
+            failed = true;
         }
-        {
-            const std::lock_guard lock(mutex_);
-            while (!failed_ && !pending_.empty()) {
-                const auto& packet = pending_.front();
-                const auto n = ::send(fd, packet.data(), packet.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-                if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-                if (n != static_cast<ssize_t>(packet.size())) { failed_ = true; break; }
-                queued_bytes_ -= packet.size();
-                pending_.pop_front();
+        if (connection.fd >= 0 && !ready && now >= ready_deadline) reset();
+
+        const auto write = [&](std::string_view bytes) {
+            const auto n = ::send(connection.fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n == static_cast<ssize_t>(bytes.size())) return true;
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
+            reset();
+            return false;
+        };
+        const bool unlocked = login && login->unlocked && capture().SameLogin(*login);
+        if (connection.fd >= 0 && sent_unlock != unlocked && write(EncodeUserBridgeLock(unlocked))) {
+            sent_unlock = unlocked;
+        }
+        if (!unlocked) {
+            const auto packet = DecodePluginPacket(outgoing);
+            if (packet && UserSessionPluginNeedsUnlock(packet->id)) outgoing.clear();
+        }
+
+        if (!outgoing.empty() && send(outgoing)) outgoing.clear();
+        for (unsigned i = 0; connection.fd >= 0 && outgoing.empty() && i < 32; ++i) {
+            const auto n = recv(connection.fd, buffer.data(), buffer.size(), MSG_TRUNC | MSG_DONTWAIT);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
+            const auto frame = n > 0 && static_cast<std::size_t>(n) <= buffer.size()
+                ? DecodeUserBridgeFrame({buffer.data(), static_cast<std::size_t>(n)}) : std::nullopt;
+            if (!frame || frame->tag == UserBridgeTag::lock_state ||
+                (!ready && frame->tag != UserBridgeTag::agent_ready)) {
+                reset();
+                failed = true;
+                break;
             }
-            if (failed_) break;
+            if (frame->tag == UserBridgeTag::agent_ready) {
+                ready.emplace(frame->body);
+            } else if (const auto packet = DecodePluginPacket(frame->body);
+                !UserBridgePluginError(*packet, unlocked && sent_unlock == true, *ready) && !send(frame->body)) {
+                outgoing.assign(frame->body);
+            }
         }
-        if (!outgoing.empty()) {
-            if (send(*desktop, outgoing)) outgoing.clear();
-            else std::this_thread::sleep_for(5ms);
-            continue;
+
+        for (unsigned i = 0; i < 32; ++i) {
+            if (!request) request = pending_.Pop();
+            if (!request) break;
+            const auto packet = DecodePluginPacket(*request);
+            std::optional<Error> unavailable;
+            if (revoked || !login) unavailable = Error::no_user_logged_in;
+            else if (!unlocked && UserSessionPluginNeedsUnlock(packet->id)) unavailable = Error::desktop_locked;
+            else if (connection.fd < 0) unavailable = Error::agent_offline;
+            else if (!ready || sent_unlock != unlocked) break;
+            else unavailable = UserBridgePluginError(*packet, unlocked, *ready);
+
+            if (unavailable) {
+                if (IsUserBridgeRequest(*packet)) replies.Add(packet->id, *unavailable);
+            } else if (!write(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, *request))) {
+                break;
+            }
+            request.reset();
         }
-        pollfd wait{fd, POLLIN, 0};
-        if (poll(&wait, 1, 10) <= 0) continue;
-        const auto n = recv(fd, buffer.data(), buffer.size(), MSG_TRUNC);
-        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
-        if (n <= 0 || static_cast<size_t>(n) > buffer.size()) break;
-        const std::string_view packet(buffer.data(), n);
-        if (!ClipboardFrame(packet)) break;
-        if (!send(*desktop, packet)) outgoing.assign(packet);
+        replies.Flush(send);
+
+        pollfd wait{connection.fd, outgoing.empty() ? short(POLLIN) : short(0), 0};
+        if (poll(&wait, 1, 5) > 0 && (wait.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+            reset();
+            failed = true;
+        }
     }
-    if (fd >= 0) close(fd);
-    const std::lock_guard lock(mutex_);
-    failed_ = true;
-    pending_.clear();
 }
 
 } // namespace
 
-std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::ActiveTarget target, ClipboardBridge::Send send) {
-    return std::make_unique<ClipboardRelay>(std::move(target), std::move(send));
+std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::Allowed allowed,
+    ClipboardBridge::CaptureTarget capture, ClipboardBridge::Send send,
+    ClipboardBridge::FindLogin find_login, ClipboardBridge::ConnectAgent connect) {
+    if (!connect) {
+        std::error_code error;
+        const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
+        const auto helper_image = error ? std::string{} : (exe.parent_path() / "p2premote_clipboard").string();
+        connect = [helper_image](const DesktopTarget& login) {
+            if (helper_image.empty()) return -1;
+            const auto fd = OpenClipboardEndpoint(login, false);
+            if (fd < 0 || ClipboardPeer(fd, login.uid, helper_image)) return fd;
+            close(fd);
+            return -1;
+        };
+    }
+    return std::make_unique<ClipboardRelay>(std::move(allowed), std::move(capture), std::move(send),
+        std::move(find_login), std::move(connect));
 }
 
 } // namespace p2premote::linux_host

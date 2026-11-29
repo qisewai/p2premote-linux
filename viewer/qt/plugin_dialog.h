@@ -20,6 +20,13 @@ public:
 
     void poll(p2p_stream* stream);
     void closeAll();
+    bool hasDialogs() const { return !dialogs_.empty(); }
+
+signals:
+    void portForwardRequested();
+    void dialogsChanged();
+    void dialogPresented();
+    void fileTransferUnavailable(const QString& message);
 
 private:
     void applyCommand(const p2p_ui_command& command);

@@ -305,7 +305,8 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
     }
 
     std::string payload;
-    if (!ReadBounded(STDIN_FILENO, payload, max_install_payload_size)) {
+    constexpr std::string_view disabled_prefix = "port-forward=disabled\n";
+    if (!ReadBounded(STDIN_FILENO, payload, max_install_payload_size + disabled_prefix.size())) {
         std::cerr << "Invalid P2P Remote service configuration.\n";
         return 2;
     }
@@ -318,7 +319,9 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
     const Fd source(open(templates.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
     if (!TrustedDirectory(config.get()) || !TrustedDirectory(units.get()) || !TrustedDirectory(source.get()) ||
         fchmod(config.get(), 0755)) return 1;
-    if (!payload.empty() && !validate_cloud(payload)) return 2;
+    const bool disable_forward = payload.starts_with(disabled_prefix);
+    if (disable_forward) payload.erase(0, disabled_prefix.size());
+    if (payload.size() > max_install_payload_size || (!payload.empty() && !validate_cloud(payload))) return 2;
 
     struct stat st{};
     if (faccessat(config.get(), changing_marker, F_OK, 0) == 0) {
@@ -336,10 +339,15 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
     if (!ReadConfig(config.get(), cloud_config_name, max_cloud_config_size, previous_cloud)) return 1;
 
     if (!WriteFileAtomic(config.get(), config_directory, changing_marker, "1\n", 0644)) return 1;
+    const bool was_forward_disabled = faccessat(config.get(), "port-forward.disabled", F_OK, 0) == 0;
     bool unit_created = false;
     bool cloud_changed = false;
     bool service_started = false;
     const auto install = [&] {
+        if (disable_forward != was_forward_disabled) {
+            if (disable_forward ? !WriteFileAtomic(config.get(), config_directory, "port-forward.disabled", "1\n", 0644)
+                                : !RemoveFile(config.get(), "port-forward.disabled")) return false;
+        }
         if (fstatat(units.get(), service_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
             if (!S_ISREG(st.st_mode) || st.st_uid != 0 || (st.st_mode & 0022)) return false;
         } else {
@@ -379,10 +387,26 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
         restored = previous_cloud ? WriteConfig(config.get(), cloud_config_name, *previous_cloud)
                                   : RemoveFile(config.get(), cloud_config_name);
     }
+    if (disable_forward != was_forward_disabled) {
+        const bool ok = was_forward_disabled
+            ? WriteFileAtomic(config.get(), config_directory, "port-forward.disabled", "1\n", 0644)
+            : RemoveFile(config.get(), "port-forward.disabled");
+        restored = restored && ok;
+    }
     if (unit_created && !RemoveFile(units.get(), service_name)) restored = false;
     if (!Systemctl(nullptr, "daemon-reload") || !restored || !RemoveFile(config.get(), enabled_marker) ||
         !RemoveFile(config.get(), changing_marker)) std::cerr << "Could not fully roll back installation. Retry uninstall.\n";
     return 1;
+}
+
+int SetServicePortForward(bool enabled) {
+    if (geteuid() != 0) return 1;
+    const Fd lock(LockServiceChanges());
+    const Fd dir(open(config_directory, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (lock.get() < 0 || !TrustedDirectory(dir.get())) return 1;
+    const bool ok = enabled ? RemoveFile(dir.get(), "port-forward.disabled")
+        : WriteFileAtomic(dir.get(), config_directory, "port-forward.disabled", "1\n", 0644);
+    return ok ? 0 : 1;
 }
 
 int SetUnattended(bool enabled) {
@@ -428,7 +452,7 @@ int UninstallHostServices() {
     if (!Systemctl(nullptr, "daemon-reload")) return 1;
 
     if (config.get() < 0) return 0;
-    for (auto name : {unattended_marker, config_name, cloud_config_name, env_name, enabled_marker, changing_marker}) {
+    for (auto name : {"port-forward.disabled", unattended_marker, config_name, cloud_config_name, env_name, enabled_marker, changing_marker}) {
         if (!RemoveFile(config.get(), name)) return 1;
     }
     // Preserve any unrelated administrator-owned files.

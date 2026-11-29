@@ -1,6 +1,19 @@
 local previous_seconds, previous_frames, fps = 0, 0, "—"
 local routes = { lan = "局域网", direct = "直连", relay = "中继" }
 
+p2p.session.on("connected", function()
+    local started = p2p.timer.now_ms()
+    local function update_clock()
+        local elapsed = (p2p.timer.now_ms() - started) // 100
+        local text = string.format("%02d:%02d:%02d.%d",
+            elapsed // 36000, elapsed // 600 % 60, elapsed // 10 % 60, elapsed % 10)
+        p2p.overlay.set("clock", { text = text, anchor = "top-right", priority = 10,
+            monospace = true, font_size = 12, default_visible = false })
+    end
+    update_clock()
+    p2p.timer.every(100, update_clock)
+end)
+
 local function bandwidth(bps)
     if not bps then return "—" end
     if bps < 1000000 then return string.format("%.1f Kbps", bps / 1000) end

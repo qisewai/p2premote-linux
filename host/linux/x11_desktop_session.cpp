@@ -18,8 +18,7 @@ DesktopSessionState X11DesktopSession::State() const {
 }
 
 DesktopCapabilities X11DesktopSession::Capabilities() const {
-    const auto target = Target();
-    return {true, input_.IsAvailable(), false, target.valid() && !target.session_id.empty()};
+    return {true, input_.IsAvailable(), false, true};
 }
 
 } // namespace p2premote::linux_host

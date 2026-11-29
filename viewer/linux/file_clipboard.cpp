@@ -31,6 +31,7 @@ namespace p2premote {
 
 struct ClipboardBridge::State {
     std::mutex mutex;
+    std::atomic_bool monitoring{true};
     std::string text;
     std::vector<LocalClipboardFile> files;
     std::string_view issue;
@@ -187,6 +188,7 @@ LocalSelection readLocalFiles(const QMimeData& mime) {
 }
 
 void readClipboard(ClipboardBridge::State& state) {
+    if (!state.monitoring.load()) return;
     const auto* mime = QApplication::clipboard()->mimeData();
     const bool remote = mime && mime->hasFormat(remote_format);
     bool has_file_urls = false;
@@ -207,6 +209,7 @@ void readClipboard(ClipboardBridge::State& state) {
     }
     const bool own_remote = remote || selection.own_remote;
     const std::lock_guard lock(state.mutex);
+    if (!state.monitoring.load()) return;
     state.text = static_cast<std::size_t>(text.size()) <= clipboard_limit ? text.toStdString() : std::string{};
     state.files = std::move(selection.files);
     state.issue = selection.issue;
@@ -644,10 +647,11 @@ struct FileClipboard::Mount {
     std::thread worker;
 };
 
-void initializePluginClipboard() {
+void initializePluginClipboard(bool monitor) {
     cleanupStaleMounts();
     auto* clipboard = QApplication::clipboard();
     auto state = std::make_shared<ClipboardBridge::State>();
+    state->monitoring = monitor;
     clipboard_state = state;
     QObject::connect(clipboard, &QClipboard::dataChanged, clipboard, [state] { readClipboard(*state); });
     readClipboard(*state);
@@ -703,6 +707,21 @@ unsigned long ClipboardBridge::Wait(std::uint64_t now) const noexcept {
 }
 
 void ClipboardBridge::CancelWrite() noexcept { ++*write_generation_; }
+
+void ClipboardBridge::SetMonitoring(bool enabled) noexcept {
+    CancelWrite();
+    text_.clear();
+    files_.clear();
+    file_issue_ = {};
+    if (!state_) return;
+    const std::lock_guard lock(state_->mutex);
+    state_->monitoring = enabled;
+    state_->text.clear();
+    state_->files.clear();
+    state_->issue = {};
+    revision_ = state_->change_revision.load();
+    poll_at_ = 0;
+}
 
 FileClipboard::FileClipboard(std::function<void()> wake)
     : clipboard_(clipboard_state.lock()), state_(std::make_shared<State>(std::move(wake))),

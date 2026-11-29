@@ -16,6 +16,8 @@
 
 namespace p2premote {
 
+struct TunnelRuleSnapshot;
+
 enum class StreamState { idle, waiting, approval, negotiating, streaming, reconnecting, stopped };
 enum class StreamFrameRate { fps30 = 30, fps60 = 60 };
 enum class StreamInputMode { view_only, desktop };
@@ -69,6 +71,9 @@ public:
     void SetAudioOptions(StreamAudioOptions options);
     StreamAudioOptions AudioOptions() const noexcept;
     void Stop(std::wstring status);
+    void UseConsoleCapture();
+    const wchar_t* AttachConsoleCapture();
+    void DetachConsoleCapture();
     void Resize(bool drawable) noexcept;
     void DisplayChanged() noexcept;
     void Tick();
@@ -109,12 +114,19 @@ public:
     StreamStatistics Statistics() const;
     void VideoDimensions(unsigned& width, unsigned& height) const noexcept;
     void ExportCsv(const std::filesystem::path& path) const;
+    bool TunnelSupported() const noexcept;
+    std::uint32_t AddTunnelRule(std::uint16_t local_port, std::uint16_t remote_port,
+        std::string label, std::string* error = nullptr, std::uint16_t* assigned_port = nullptr,
+        std::string listen_address = "127.0.0.1", std::string target_address = "127.0.0.1");
+    bool RemoveTunnelRule(std::uint32_t rule_id);
+    std::vector<TunnelRuleSnapshot> TunnelRules() const;
 
 private:
     void Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate);
     void Close(std::wstring status, bool intentional);
     void Recover(std::wstring status);
     void UpdateVideoSettings();
+    void UpdateConsoleOptions();
     void ApplyAudioOptions();
     void ProcessPluginActions();
 

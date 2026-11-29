@@ -5,7 +5,7 @@
 
 #include <systemd/sd-login.h>
 #include <poll.h>
-#include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 #include <array>
 #include <cstdlib>
@@ -51,10 +51,18 @@ int main(int argc, char** argv) {
     if (listener < 0) return errno == EADDRINUSE ? 0 : 1;
     std::error_code error;
     const auto directory = std::filesystem::read_symlink("/proc/self/exe", error).parent_path();
-    if (error) return 1;
+    if (error) {
+        RemoveClipboardEndpoint(*desktop);
+        close(listener);
+        return 1;
+    }
     const auto host = (directory / "p2premote_linux_host").string();
     // The idle listener owns no clipboard contents or mounts. Each accepted
     // connection gets its own Qt selection owner and FUSE lifetime.
+    struct sigaction reap{};
+    reap.sa_handler = SIG_IGN;
+    sigemptyset(&reap.sa_mask);
+    sigaction(SIGCHLD, &reap, nullptr);
     unsigned vt{};
     while (sd_session_get_vt(desktop->session_id.c_str(), &vt) >= 0 && vt == desktop->vt) {
         pollfd waiting{listener, POLLIN, 0};
@@ -63,13 +71,17 @@ int main(int argc, char** argv) {
         if (fd < 0) continue;
         const auto active = ActiveUserDesktop();
         if ((!ClipboardPeer(fd, 0, {}) && !ClipboardPeer(fd, desktop->uid, host)) ||
-            !active || !active->valid() || !active->SameLogin(*desktop)) {
+            !active || !active->logged_in() || !active->SameLogin(*desktop)) {
             close(fd);
             continue;
         }
         const auto child = fork();
         if (child == 0) {
             close(listener);
+            struct sigaction children{};
+            children.sa_handler = SIG_DFL;
+            sigemptyset(&children.sa_mask);
+            sigaction(SIGCHLD, &children, nullptr);
             const int rc = [&] {
                 QApplication app(argc, argv);
                 return RunHostClipboardSession(app, fd);
@@ -78,8 +90,8 @@ int main(int argc, char** argv) {
             _exit(rc);
         }
         close(fd);
-        if (child > 0) while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
     }
+    RemoveClipboardEndpoint(*desktop);
     close(listener);
     return 0;
 }

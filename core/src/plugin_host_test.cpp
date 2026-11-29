@@ -1,7 +1,6 @@
 #include "plugin_host.h"
-#include "agent_audit.h"
 #include "file_clipboard.h"
-#include "pty_session.h"
+#include "user_plugin_host_test.h"
 
 #include <p2premote/plugin_protocol.h>
 
@@ -683,6 +682,15 @@ void TestFileTransfer(const std::filesystem::path& root) {
     std::filesystem::create_directory(local_dir);
     std::filesystem::create_directory(remote_dir);
     fixture.RemoveOnExit(config);
+    {
+        WireLog wire;
+        PluginHost empty_host(true, [&](std::string_view frame) { return wire.Send(frame); },
+            fixture.root, PluginHost::Notify{}, config);
+        empty_host.SetConnected(true);
+        Deliver(empty_host, {"file-transfer", "hello", "1"});
+        Check(wire.Wait({"file-transfer", "unavailable", "plugin_not_loaded"}),
+            "Host without file transfer did not answer the handshake");
+    }
     fixture.CopyPlugin(root / "file-transfer");
 
     // Prepare multi-chunk binary files (with NUL bytes) and an empty file.
@@ -851,201 +859,9 @@ void TestFileTransfer(const std::filesystem::path& root) {
     std::filesystem::remove_all(remote_dir, ignored);
 }
 
-std::string DecodeBase64Simple(std::string_view input) {
-    auto val_of = [](unsigned char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    std::string out;
-    std::uint32_t val = 0;
-    int bits = -8;
-    for (unsigned char c : input) {
-        if (c == '=') break;
-        const int d = val_of(c);
-        if (d < 0) continue;
-        val = (val << 6) | static_cast<std::uint32_t>(d);
-        bits += 6;
-        if (bits >= 0) {
-            out.push_back(static_cast<char>((val >> bits) & 0xff));
-            bits -= 8;
-        }
-    }
-    return out;
-}
-
-void TestRemoteTerminal(const std::filesystem::path& source_plugins) {
-    Fixture fixture;
-    fixture.CopyPlugin(source_plugins / "remote-terminal");
-    const auto config = fixture.root / L"config";
-    std::atomic_bool hold_opened{}, drop_output{}, drop_input_ack{}, reject_input{};
-    std::atomic_uint open_replies{}, close_replies{}, input_packets{}, output_retries{};
-    std::unique_ptr<PluginHost> host;
-    std::unique_ptr<PluginHost> viewer;
-    host = std::make_unique<PluginHost>(true, [&](std::string_view frame) {
-        if (const auto packet = DecodePluginPacket(frame)) {
-            if (packet->type == "opened") {
-                ++open_replies;
-                if (hold_opened) return true;
-            }
-            if (packet->type == "closed") ++close_replies;
-            if (packet->type == "out" && drop_output.exchange(false)) {
-                ++output_retries;
-                return true;
-            }
-            if (packet->type == "in_ack" && drop_input_ack.exchange(false)) return true;
-        }
-        if (viewer) viewer->Receive(frame);
-        return true;
-    }, fixture.root, PluginHost::Notify{}, config);
-    viewer = std::make_unique<PluginHost>(false, [&](std::string_view frame) {
-        if (const auto packet = DecodePluginPacket(frame); packet && packet->type == "in") {
-            ++input_packets;
-            if (reject_input.exchange(false)) return false;
-        }
-        if (host) host->Receive(frame);
-        return true;
-    }, fixture.root, PluginHost::Notify{}, config);
-    struct StopOnExit {
-        PluginHost& viewer;
-        PluginHost& host;
-        ~StopOnExit() { viewer.Stop(); host.Stop(); }
-    } stop{*viewer, *host};
-
-    const auto wait = [](auto timeout, const auto& predicate) {
-        const auto until = std::chrono::steady_clock::now() + timeout;
-        do {
-            if (predicate()) return true;
-            std::this_thread::sleep_for(25ms);
-        } while (std::chrono::steady_clock::now() < until);
-        return false;
-    };
-
-    host->SetConnected(true);
-    viewer->SetConnected(true);
-
-    std::vector<PluginMenuItem> menu;
-    Check(wait(3s, [&] { menu = viewer->Menu(); return !menu.empty(); }), "Remote-terminal menu did not register");
-    viewer->Invoke(menu[0].id);
-
-    std::uint32_t dlg{}, session{}, input_ack{};
-    bool clear{}, resized{}, exited{};
-    std::string terminal_output;
-    const auto read_number = [](std::string_view json, std::string_view key, std::uint32_t& value) {
-        const auto pos = json.find(key);
-        if (pos != json.npos) {
-            std::from_chars(json.data() + pos + key.size(), json.data() + json.size(), value);
-        }
-    };
-    const auto drain_ui = [&] {
-        for (const auto& cmd : viewer->TakeUiCommands()) {
-            if (cmd.kind == "open" && cmd.json.find("\"terminal\"") != std::string::npos) {
-                dlg = cmd.dialog_id;
-            } else if (cmd.kind == "update" && cmd.dialog_id == dlg) {
-                read_number(cmd.json, "\"input_session\":", session);
-                read_number(cmd.json, "\"input_ack\":", input_ack);
-                clear |= cmd.json.find("\"clear\":true") != std::string::npos;
-                resized |= cmd.json.find("120×36") != std::string::npos;
-                exited |= cmd.json.find("进程已退出（7）") != std::string::npos;
-                const std::string key = "\"write_b64\":\"";
-                const auto pos = cmd.json.find(key);
-                if (pos != std::string::npos) {
-                    const auto start = pos + key.size();
-                    const auto end = cmd.json.find('"', start);
-                    if (end != std::string::npos) {
-                        terminal_output += DecodeBase64Simple(std::string_view(cmd.json).substr(start, end - start));
-                    }
-                }
-            }
-        }
-    };
-
-    Check(wait(5s, [&] { drain_ui(); return dlg != 0 && session != 0; }), "PowerShell PTY failed to open");
-    const auto powershell = session;
-
-    viewer->SendUiEvent({dlg, "shell", "change", R"({"value":"cmd"})"});
-    Check(wait(5s, [&] { drain_ui(); return session != 0 && session != powershell; }), "Switching to CMD PTY failed");
-
-    terminal_output.clear();
-    viewer->SendUiEvent({dlg, "term", "resize", R"({"cols":120,"rows":36})"});
-    Check(wait(3s, [&] { drain_ui(); return resized; }), "Host did not confirm the terminal grid size");
-    viewer->SendUiEvent({dlg, "clear", "click", "{}"});
-    Check(wait(3s, [&] { drain_ui(); return clear; }) && input_packets == 0, "Clear display sent input to the shell");
-
-    const auto input = [&](unsigned seq, std::string_view b64) {
-        viewer->SendUiEvent({dlg, "term", "data", "{\"session\":" + std::to_string(session) +
-            ",\"seq\":" + std::to_string(seq) + ",\"data_b64\":\"" + std::string(b64) + "\"}"});
-    };
-    reject_input = true;
-    drop_input_ack = true;
-    drop_output = true;
-    // echo P2P_GHOSTTY_OK
-    input(1, "ZWNobyBQMlBfR0hPU1RUWV9PSw0=");
-    Check(wait(5s, [&] {
-        drain_ui();
-        return input_ack == 1 && terminal_output.find("P2P_GHOSTTY_OK\r") != std::string::npos;
-    }) && input_packets >= 3 && output_retries == 1, "Terminal stream did not recover from transport backpressure and loss");
-    const auto echoed = terminal_output.find("P2P_GHOSTTY_OK\r");
-    Check(terminal_output.find("P2P_GHOSTTY_OK\r", echoed + 1) == std::string::npos, "Input retry duplicated the command");
-
-    // Exercise more than one wire frame of continuous terminal output.
-    terminal_output.clear();
-    input(2, "Zm9yIC9MICVpIGluICgxLDEsMTUwMCkgZG8gQGVjaG8gUDJQX0JVTEtfJWlfYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5X0VORA0=");
-    Check(wait(5s, [&] {
-        drain_ui();
-        return input_ack == 2 && terminal_output.find("P2P_BULK_1500_") != std::string::npos;
-    }), "Could not stream the full terminal output");
-    std::size_t offset{};
-    for (int i = 1; i <= 1500; ++i) {
-        const auto record = "P2P_BULK_" + std::to_string(i) + "_";
-        offset = terminal_output.find(record, offset);
-        Check(offset != std::string::npos, "Terminal output lost a record or arrived out of order");
-        offset += record.size();
-    }
-
-    // exit /b 7
-    input(3, "ZXhpdCAvYiA3DQ==");
-    Check(wait(5s, [&] { drain_ui(); return exited && session == 0; }), "Terminal did not report the shell exit code");
-
-    viewer->SendUiEvent({dlg, "", "close", "{}"});
-    Check(wait(3s, [&] { return close_replies >= 1; }), "The real Qt close event did not close the remote terminal");
-    const auto previous_dialog = dlg;
-    const auto previous_opens = open_replies.load();
-    const auto previous_closes = close_replies.load();
-    hold_opened = true;
-    viewer->Invoke(menu[0].id);
-    Check(wait(5s, [&] { drain_ui(); return dlg != previous_dialog && open_replies > previous_opens; }),
-        "Could not reopen the dialog and begin a new terminal request");
-    viewer->SendUiEvent({dlg, "", "close", "{}"});
-    Check(wait(3s, [&] { return close_replies > previous_closes; }),
-        "Closing during startup left the remote terminal request active");
-
-    PtySession pressure("cmd", 100, 30);
-    Check(pressure.Valid(), "Could not start the ConPTY shutdown regression test");
-    Check(pressure.Write("for /L %i in (1,1,50000) do @echo P2P_PRESSURE_%i_abcdefghijklmnopqrstuvwxyz\r"),
-        "Could not queue the terminal output workload");
-    std::string pending_output;
-    Check(wait(3s, [&] {
-        pending_output += pressure.Read().bytes;
-        return pending_output.find("P2P_PRESSURE_1_") != std::string::npos;
-    }), "The terminal output workload did not start");
-
-    // Let both native pipes back up without draining terminal output.
-    const std::string queued_input(8192, ' ');
-    for (int i = 0; i < 40; ++i) pressure.Write(queued_input);
-    std::this_thread::sleep_for(200ms);
-    const auto closing = std::chrono::steady_clock::now();
-    pressure.Close();
-    Check(std::chrono::steady_clock::now() - closing < 3s, "ConPTY shutdown did not cancel blocked I/O");
-}
-
 void TestConnectionStatus(const std::filesystem::path& root) {
     Fixture fixture;
     fixture.CopyPlugin(root / "connection-status");
-    fixture.CopyPlugin(root / "session-stopwatch");
     fixture.Plugin("overlay-test", R"lua(
         assert(p2p.channel == nil and p2p.config ~= nil)
         assert(p2p.overlay.set_text("legacy"))
@@ -1081,7 +897,7 @@ void TestConnectionStatus(const std::filesystem::path& root) {
             const auto find = [&](std::wstring_view id) {
                 return std::ranges::find(snapshot.items, id, &PluginOverlayItem::id);
             };
-            const auto clock = find(L"session-stopwatch:clock");
+            const auto clock = find(L"connection-status:clock");
             const auto debug = find(L"overlay-test:debug");
             const auto remote = find(L"channel-overlay:default");
             Check(clock != snapshot.items.end() && clock->monospace && !clock->default_visible
@@ -1109,216 +925,6 @@ void TestConnectionStatus(const std::filesystem::path& root) {
     Check(false, "Local overlay did not render without a peer plugin channel");
 }
 
-void TestAgentDiagnostics(const std::filesystem::path& root) {
-    Fixture fixture;
-    fixture.CopyPlugin(root / "ai-agent");
-    const auto config = fixture.root / "config";
-    const auto access = config / "ai-agent.host.json";
-    const auto log = config / "ai-agent.audit.jsonl";
-    Check(std::filesystem::create_directory(config), "Could not create diagnostics config fixture");
-    fixture.RemoveOnExit(config);
-    fixture.RemoveOnExit(access);
-    fixture.RemoveOnExit(log);
-
-    WireLog requests, replies;
-    PluginHost viewer(false, [&](std::string_view frame) { return requests.Send(frame); }, fixture.root, {}, config);
-    PluginHost host(true, [&](std::string_view frame) { return replies.Send(frame); }, fixture.root, {}, config);
-    viewer.SetConnected(true);
-    host.SetConnected(true);
-    const auto deadline = std::chrono::steady_clock::now() + 3s;
-    std::vector<PluginMenuItem> menu;
-    do {
-        menu = viewer.Menu();
-        if (!menu.empty()) break;
-        std::this_thread::sleep_for(10ms);
-    } while (std::chrono::steady_clock::now() < deadline);
-    Check(menu.size() == 1 && menu.front().menu == "tools", "Diagnostics entry was not registered");
-
-    const auto diagnose = [&](unsigned sequence) {
-        const std::string request{static_cast<char>(sequence), '\0', '\0', '\0'};
-        const PluginPacket packet{"ai-agent", "request_info", request};
-        viewer.Invoke(menu.front().id);
-        Check(requests.Wait(packet), "Viewer did not request a system summary");
-        Deliver(host, packet);
-        return request;
-    };
-
-    const auto wait_approval = [&] {
-        const auto until = std::chrono::steady_clock::now() + 3s;
-        do {
-            if (const auto id = host.PendingAgentApproval()) return id;
-            std::this_thread::sleep_for(10ms);
-        } while (std::chrono::steady_clock::now() < until);
-        throw std::runtime_error("Host did not expose a local approval request");
-    };
-
-    const auto denied = diagnose(1);
-    Check(replies.Wait({"ai-agent", "denied", denied}), "Diagnostics were enabled without permission");
-    Deliver(viewer, {"ai-agent", "denied", denied});
-    Check(!replies.WaitForType("ai-agent", "snapshot", 20ms), "Denied host disclosed a snapshot");
-    Check(viewer.TakeUiCommands().empty(), "Denied request produced an export");
-
-    std::ofstream(access) << R"({"allow_host_access":true})";
-    std::this_thread::sleep_for(525ms);
-    const auto allowed = diagnose(2);
-    const auto approval = wait_approval();
-    host.DecideAgentApproval(approval - 1, true);
-    Check(!replies.WaitForType("ai-agent", "snapshot", 175ms) && host.PendingAgentApproval() == approval,
-        "Host used the wrong approval or disclosed information before approval");
-    host.DecideAgentApproval(approval, true);
-    Deliver(viewer, {"ai-agent", "snapshot", denied + "{}"});
-    const auto snapshot = replies.WaitForType("ai-agent", "snapshot");
-    Check(snapshot && snapshot->starts_with(allowed) && snapshot->find("\"windows_build\"") != std::string::npos &&
-        snapshot->find("\"memory_total_mib\"") != std::string::npos, "Authorized diagnostics lacked expected fields");
-    Deliver(viewer, {"ai-agent", "snapshot", *snapshot});
-    const auto ui_deadline = std::chrono::steady_clock::now() + 3s;
-    bool offered_export{};
-    do {
-        for (const auto& command : viewer.TakeUiCommands()) {
-            offered_export |= command.kind == "open" && command.json.find("\"save_json\"") != std::string::npos;
-        }
-        if (offered_export) break;
-        std::this_thread::sleep_for(10ms);
-    } while (std::chrono::steady_clock::now() < ui_deadline);
-    Check(offered_export, "Authorized snapshot did not reach the viewer's export dialog");
-
-    std::this_thread::sleep_for(525ms);
-    const auto revoked = diagnose(3);
-    const auto revoked_id = wait_approval();
-    std::ofstream(access) << R"({"allow_host_access":false})";
-    host.RevokeAgentApproval(false);
-    host.DecideAgentApproval(revoked_id, true);
-    Check(replies.Wait({"ai-agent", "revoked", revoked}), "Host did not enforce revocation within the session");
-    Deliver(viewer, {"ai-agent", "revoked", revoked});
-
-    std::ofstream(access) << R"({"allow_host_access":true})";
-    std::this_thread::sleep_for(525ms);
-    const auto expires = diagnose(4);
-    wait_approval();
-    Check(replies.WaitForType("ai-agent", "expired", 17s) == expires && host.PendingAgentApproval() == 0,
-        "Unanswered approval did not expire");
-
-    const auto native_header = [](std::uint32_t id) {
-        return std::string{static_cast<char>(id), static_cast<char>(id >> 8),
-            static_cast<char>(id >> 16), static_cast<char>(id >> 24)};
-    };
-    const auto request_live = [&] {
-        const auto id = viewer.RequestAgentSummary();
-        Check(id != 0 && !viewer.RequestAgentSummary(), "Live diagnostics allowed overlapping queries");
-        const auto header = native_header(id);
-        const PluginPacket request{"ai-agent", "request_info", header};
-        Check(requests.Wait(request), "Live diagnostics did not send a request");
-        Deliver(host, request);
-        return id;
-    };
-
-    const auto live = request_live();
-    const auto live_header = native_header(live);
-    const auto live_approval = wait_approval();
-    Deliver(viewer, {"ai-agent", "snapshot", native_header(live ^ 1u) + "{}"});
-    Check(!viewer.TakeAgentSummary(live), "Live diagnostics returned a result before approval or for the wrong request");
-    host.DecideAgentApproval(live_approval, true);
-    const auto response = replies.WaitForType("ai-agent", "snapshot", 3s, live_header);
-    Check(response && response->find("\"host_elevated\"") != std::string::npos,
-        "Approved live diagnostics did not return the process elevation");
-    Deliver(viewer, {"ai-agent", "snapshot", *response});
-    std::optional<AgentSummary> live_result;
-    const auto live_deadline = std::chrono::steady_clock::now() + 3s;
-    do {
-        live_result = viewer.TakeAgentSummary(live);
-        if (live_result) break;
-        std::this_thread::sleep_for(10ms);
-    } while (std::chrono::steady_clock::now() < live_deadline);
-    Check(live_result && live_result->status == "ok" && live_result->snapshot == response->substr(4),
-        "Approved live diagnostics did not reach the requesting API");
-
-    std::this_thread::sleep_for(525ms);
-    const auto abandoned = request_live();
-    const auto abandoned_header = native_header(abandoned);
-    wait_approval();
-    viewer.CancelAgentSummary(abandoned);
-    const PluginPacket cancel{"ai-agent", "cancel_info", abandoned_header};
-    Check(requests.Wait(cancel), "Cancelling live diagnostics did not notify the host");
-    Deliver(host, cancel);
-    Check(replies.Wait({"ai-agent", "cancelled", abandoned_header}) && !host.PendingAgentApproval() &&
-        !replies.WaitForType("ai-agent", "snapshot", 20ms, abandoned_header), "Host did not cancel the pending approval");
-
-    std::ifstream audit(log);
-    const std::string records((std::istreambuf_iterator<char>(audit)), {});
-    for (const auto* result : {"denied", "approved", "revoked", "expired", "cancelled"}) {
-        Check(records.find(std::string("\"result\":\"") + result + "\"") != std::string::npos,
-            "A diagnostics decision is missing from the persisted audit");
-    }
-    Check(records.find("memory_total_mib") == std::string::npos, "Audit log included diagnostic contents");
-    audit.close();
-    const auto rotated = config / "ai-agent.audit.previous.jsonl";
-    fixture.RemoveOnExit(rotated);
-    std::ofstream(log, std::ios::binary | std::ios::trunc) << std::string(256 * 1024, ' ');
-    Check(RecordAgentAudit(config, 9, AgentAuditResult::denied, 0) &&
-        std::filesystem::file_size(rotated) == 256 * 1024 && std::filesystem::file_size(log) < 256,
-        "Audit rotation did not preserve the previous log and bound the new one");
-    const auto old_size = std::filesystem::file_size(log);
-    std::filesystem::last_write_time(log, std::filesystem::file_time_type::clock::now() - 36h);
-    Check(RecordAgentAudit(config, 10, AgentAuditResult::denied, 0) &&
-        std::filesystem::file_size(rotated) == old_size, "Audit did not rotate at a UTC day boundary");
-
-    Check(!viewer.RequestAgentSummary(AgentTool::screen_snapshot), "Desktop session exposed screen tool");
-    WireLog screen_requests, screen_replies;
-    PluginHost screen_viewer(false, [&](std::string_view frame) { return screen_requests.Send(frame); },
-        fixture.root, {}, config, false, {}, true);
-    PluginHost screen_host(true, [&](std::string_view frame) { return screen_replies.Send(frame); },
-        fixture.root, {}, config, false, {}, true);
-    screen_viewer.SetConnected(true);
-    screen_host.SetConnected(true);
-    const auto request_screen = [&] {
-        const auto id = screen_viewer.RequestAgentSummary(AgentTool::screen_snapshot);
-        Check(id != 0, "Could not start screenshot query");
-        const auto header = native_header(id);
-        const PluginPacket request{"ai-agent", "request_screen", header};
-        Check(screen_requests.Wait(request), "Screenshot request did not reach the data channel");
-        Deliver(screen_host, request);
-        return id;
-    };
-    const auto screen_denied = request_screen();
-    const auto deny_header = native_header(screen_denied);
-    Check(screen_replies.Wait({"ai-agent", "denied", deny_header}) && !screen_host.PendingAgentApproval(),
-        "Screenshots were enabled without an independent opt-in");
-    Deliver(screen_viewer, {"ai-agent", "denied", deny_header});
-    screen_viewer.CancelAgentSummary(screen_denied);
-
-    std::ofstream(access) << R"({"allow_screen_snapshot":true})";
-    std::this_thread::sleep_for(525ms);
-    const auto screen_id = request_screen();
-    const auto image_header = native_header(screen_id);
-    AgentTool tool{};
-    std::uint32_t screen_approval{};
-    const auto screen_deadline = std::chrono::steady_clock::now() + 3s;
-    while (!(screen_approval = screen_host.PendingAgentApproval(&tool)) &&
-            std::chrono::steady_clock::now() < screen_deadline) {
-        std::this_thread::sleep_for(10ms);
-    }
-    Check(screen_approval && tool == AgentTool::screen_snapshot && !screen_viewer.TakeAgentSummary(screen_id) &&
-        !screen_replies.WaitForType("ai-agent", "image_last", 20ms), "Screenshot escaped the approval gate");
-    constexpr char pixel[] =
-        "\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02"
-        "\0\0\0\x0bIDAT\x78\xda\x63\x64\xf8\x0f\0\x01\x05\x01\x01\x27\x18\xe3\x66\0\0\0\0IEND\xae\x42\x60\x82";
-    const std::string image(pixel, sizeof(pixel) - 1);
-    screen_host.DecideAgentApproval(screen_approval, true, image);
-    Check(screen_replies.Wait({"ai-agent", "image_last", image_header + native_header(0) + image}),
-        "Screenshot approval did not send the image");
-    Deliver(screen_viewer, {"ai-agent", "image_chunk", image_header + native_header(0) + image.substr(0, 16)});
-    Deliver(screen_viewer, {"ai-agent", "image_last", image_header + native_header(1) + image.substr(16)});
-    std::optional<AgentSummary> screenshot;
-    const auto image_deadline = std::chrono::steady_clock::now() + 3s;
-    do {
-        screenshot = screen_viewer.TakeAgentSummary(screen_id);
-        if (screenshot) break;
-        std::this_thread::sleep_for(10ms);
-    } while (std::chrono::steady_clock::now() < image_deadline);
-    Check(screenshot && screenshot->status == "ok" && screenshot->image == image,
-        "Approved screenshot was not assembled by the requesting API");
-}
-
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1331,17 +937,15 @@ int wmain(int argc, wchar_t** argv) {
             TestFileTransfer(argv[2]);
             return 0;
         }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--remote-terminal") {
-            TestRemoteTerminal(argv[2]);
+        if (argc == 3 && std::wstring_view(argv[1]) == L"--user-bridge") {
+            Fixture fixture;
+            fixture.CopyPlugin(std::filesystem::path(argv[2]) / "file-transfer");
+            TestFileTransferUnavailable(fixture.root, fixture.root / "config");
             return 0;
         }
         if (argc == 3 && std::wstring_view(argv[1]) == L"--file-clipboard") return TestFileClipboard(argv[2]);
         if (argc == 3 && std::wstring_view(argv[1]) == L"--connection-status") {
             TestConnectionStatus(argv[2]);
-            return 0;
-        }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--ai-agent") {
-            TestAgentDiagnostics(argv[2]);
             return 0;
         }
         if (argc == 2) return TestClipboard(argv[1]);

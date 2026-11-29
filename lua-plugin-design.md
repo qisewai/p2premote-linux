@@ -50,10 +50,10 @@ flowchart TB
 
 ## 3. 插件目录与清单规范
 
-插件目录与 `p2premote.exe` 同级（开发与发布统一布局）：
+插件目录与 `p2premote_qt.exe` 同级（开发与发布统一布局）：
 
 ```text
-p2premote.exe
+p2premote_qt.exe
 p2premote_minirtc.dll
 plugins/
   clipboard-sync/
@@ -76,6 +76,7 @@ plugins/
 - `id`：仅允许 `[a-z0-9_-]`，长度 `1..32`，与所在目录名一致，作为网络路由键。
 - `roles`：声明该插件在 `"host"`、`"viewer"` 或两端加载。
 - `permissions`：能力白名单，未声明的 `p2p.*` 命名空间不会注入到该插件环境。
+- 内置 `port-forward` 在主控端通过 `p2p.ui.add_menu` 注册工具入口。宿主仅向这个插件的主控角色提供 `p2p.port_forward.open()`，用于打开当前控制会话的原生管理窗口。TCP 监听、目标连接和收发流量由原生隧道管理。
 - `entry`：插件目录内的 `.lua` 文件名。`enabled` 设为 `true` 时才加载。
 
 ---
@@ -143,30 +144,46 @@ local id = p2p.ui.add_menu({
 
 #### Qt 设置页位置
 
-插件在 `plugin.json` 中声明 `settings` 字段及对应的 `settings_ui`。
+插件在 `plugin.json` 的 `settings_entries` 中声明配置。打开设置中心时，Qt 读取清单并创建控件，无需连接设备或启动 Lua。
 
 ```json
-"settings_ui": {
-  "mode": "page",
-  "page": "input",
-  "page_title": "输入与控制",
-  "nav_group": "软件设置",
-  "section": "快捷输入",
-  "order": 40
-}
+"settings_entries": [
+  {
+    "path": ["远控与媒体", "输入与控制"],
+    "section": "快捷输入",
+    "order": 40,
+    "role": "viewer",
+    "fields": [
+      { "key": "enabled", "type": "bool", "label": "启用模板", "default": false }
+    ]
+  },
+  {
+    "path": ["我的工具", "回复模板"],
+    "section": "模板内容",
+    "fields": [
+      { "type": "notice", "label": "模板仅用于当前插件。" },
+      {
+        "key": "template", "type": "textarea", "label": "快捷回复",
+        "visible_when": { "key": "enabled", "equals": true },
+        "default": "您好，已收到。"
+      }
+    ]
+  }
+]
 ```
 
-- `mode: "embed"` 将卡片加入 `appearance`、`general` 或 `stream-audio`。
-- `mode: "page"` 创建功能页，需填写自定义 `page` ID 和 `page_title`。相同 ID 的卡片共用一页，按 `order` 排序。首张卡片确定页面的标题和导航分组。导航默认归入「软件设置」，也可指定「插件与扩展」。`section` 省略时使用插件名称。
-- 「插件总览」的「前往配置」可定位到对应卡片。字段支持 `bool`、`string`、`int`、`number` 和 `select`。
-- `settings_ui.role` 取 `viewer`（默认）或 `host`，与清单中的角色对应。配置写入 `%LOCALAPPDATA%\P2PRemote\plugin-config\<id>.viewer.json` 或 `<id>.host.json`。每份 JSON 上限 16 KiB。
-- `ai-agent` 被控插件声明 `sys` 权限后，可用 `p2p.sys.begin_info()` 创建一条本机诊断审批，再用 `p2p.sys.poll_info(id)` 读取结果。内置插件在纯数据会话中可为这两个函数的最后一个参数传入 `true`，请求一次须经单独授权的 PNG 截图。本机授权开关开启、审批获准且审计成功时才返回结果。主控端停止共享时可用 `p2p.sys.cancel_info(id)` 取消尚未返回的请求。
-- 主控插件可在清单中用 `agent_reports` 注册 MCP 只读报告，从已审批的系统摘要选取指定字段。清单格式见 [AI Agent 使用说明](ai-agent-design.md)。
+- 「插件与扩展」的列表集中管理插件，有可编辑字段的插件可以通过「配置」打开右侧详情。`path` 可以额外指定入口，支持最多两项、每项最多 64 个字符的标题数组。省略路径、使用空数组或指向「插件与扩展」时，条目只放在该插件的配置详情。
+- 启用、停用和移除是当前用户的注册状态，在下一次连接加载插件时生效。移除后插件从列表消失，保留源文件和配置。清单中的 `enabled` 仍决定插件能否启用。
+- 路径相同的条目共享页面，各自显示为一张卡片。`section` 是卡片名称，默认为插件名。可选的 `description` 提供该卡片的说明。只声明一张卡片且省略 `description` 时使用插件简介，显式填写空字符串可隐藏说明。卡片按 `order`、插件 ID、`section` 排序，`order` 默认 50。两处入口共用编辑状态。
+- 字段支持 `bool`、`string`、`int`、`number`、`select`、`textarea`、`slider` 和 `notice`。`textarea` 接受多行文本。`slider` 保存从 `min` 起按 `step` 递增的整数，最大值为不超过 `max` 的最后一个刻度。`notice` 用 `label` 和可选 `description` 显示说明，无需 `key`。
+- `visible_when` 和 `enabled_when` 可引用同一插件、同一角色下另一个可编辑字段，包括其他页面的字段。`equals` 接受 JSON 布尔值、数值或字符串，按类型匹配当前编辑值。字段隐藏或禁用时仍保留其编辑值。
+- `role` 取 `viewer`（默认）或 `host`，需列在清单的 `roles` 中。Windows 可编辑两种角色的设置，Linux 支持编辑 `viewer`。同一插件、同一角色下的字段键只声明一次。角色文件和配置键保持兼容，每份 JSON 上限 16 KiB。
+- 旧清单仍可使用 `settings_ui` 搭配顶层 `settings`。单独声明顶层 `settings` 的插件采用默认位置。已经声明 `settings_entries` 的插件使用新条目。
 - 插件界面的 `save_json` 控件接收 `value` 对象。用户点击按钮并选定本地路径后，Qt 导出 JSON（上限 4 KiB）。
 
 ### Phase 3（后续增量扩展）
 
-在主控插件清单中声明 `"roles": ["viewer"]` 和 `"permissions": ["overlay"]` 即可使用浮层 API。可选的 `overlay` 对象接受 `anchor`、`priority`、`default_visible`。锚点为 `top-left`、`top-center`、`top-right`、`bottom-left`、`bottom-center`、`bottom-right`。优先级数值越小，越先靠画面边缘排放。
+在主控插件清单中声明 `"roles": ["viewer"]` 和 `"permissions": ["overlay"]` 即可使用浮层 API。可选的 `overlay` 对象接受 `anchor`、`priority`、`default_visible`。`p2p.overlay.set` 可为单个浮层指定 `default_visible`。锚点为 `top-left`、`top-center`、`top-right`、`bottom-left`、`bottom-center`、`bottom-right`。优先级数值越小，越先靠画面边缘排放。
 
 ```lua
 p2p.overlay.set_text("连接状态") -- 本插件的 default slot

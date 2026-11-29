@@ -2,10 +2,31 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace p2premote {
+
+inline HMONITOR SelectDesktopMonitor(int index) {
+    struct Monitor { HMONITOR handle; bool primary; };
+    std::vector<Monitor> monitors;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM context) -> BOOL {
+        MONITORINFO info{sizeof(info)};
+        if (GetMonitorInfoW(monitor, &info)) {
+            auto& result = *reinterpret_cast<std::vector<Monitor>*>(context);
+            result.push_back({monitor, (info.dwFlags & MONITORINFOF_PRIMARY) != 0});
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors));
+    std::stable_sort(monitors.begin(), monitors.end(), [](const auto& a, const auto& b) {
+        return a.primary && !b.primary;
+    });
+    if (monitors.empty()) return MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (index >= 0 && static_cast<std::size_t>(index) < monitors.size()) return monitors[index].handle;
+    return monitors.front().handle;
+}
 
 // Attaches the calling thread to the currently active Windows input desktop
 // (Default, Winlogon for UAC/Lock Screen, or Screensaver) when it differs from

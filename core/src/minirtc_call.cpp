@@ -4,9 +4,12 @@
 #include "dxgi_nv12_frame.h"
 #include "minirtc_desktop_video.h"
 #include "plugin_host.h"
+#include "win_user_plugin_bridge.h"
 #include "qpc.h"
 
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/user_bridge_protocol.h>
+#include <p2premote/tunnel_protocol.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
@@ -32,7 +35,7 @@ constexpr char cursor_name[] = "cursor";
 constexpr char plugin_name[] = "plugin";
 
 struct SdpChannels {
-    bool control{}, data_srtp{}, fingerprint{}, plugin{}, other_sender{};
+    bool control{}, data_srtp{}, fingerprint{}, plugin{}, tunnel{}, other_sender{};
 };
 
 SdpChannels ReadSdpChannels(std::wstring_view sdp) noexcept {
@@ -46,6 +49,7 @@ SdpChannels ReadSdpChannels(std::wstring_view sdp) noexcept {
         if (line.starts_with(L"a=ssrc:")) {
             channels.control |= line.ends_with(L" name:control-v3");
             channels.plugin |= line.ends_with(L" name:plugin");
+            channels.tunnel |= line.ends_with(L" name:tunnel");
             channels.other_sender |= !line.ends_with(L" name:plugin");
         }
         if (end == std::wstring_view::npos) break;
@@ -223,10 +227,15 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     params.on_net_status_report = Network;
     if (allow_input_ || diagnostics_) {
         try {
-            plugins_ = std::make_unique<PluginHost>(host_, [this](std::string_view frame) {
+            const auto send_plugin = [this](std::string_view frame) {
                 return connected_.load() && api_->send_reliable(peer_, frame.data(), frame.size(), plugin_name) == 0;
-            }, std::filesystem::path{}, [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
+            };
+            plugins_ = std::make_unique<PluginHost>(host_, send_plugin,
+                std::filesystem::path{}, [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
                 std::move(overlays), diagnostics_);
+            if (host_ && allow_input_ && !diagnostics_ && RestrictedHostAccount()) {
+                user_plugin_bridge_ = std::make_unique<WinUserPluginBridge>(send_plugin);
+            }
         } catch (...) {
             OutputDebugStringW(L"P2PRemote: could not start plugin worker\n");
         }
@@ -235,7 +244,15 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     std::unique_ptr<PeerPtr, decltype(release)> peer(api_->create(&params), release);
     if (peer && plugins_ && api_->add_data(peer.get(), plugin_name, true) != 0) {
         plugins_.reset();
+        user_plugin_bridge_.reset();
         OutputDebugStringW(L"P2PRemote: could not register plugin channel\n");
+    }
+    if (peer && !diagnostics_ && allow_input_) {
+        if (api_->add_data(peer.get(), tunnel_channel_name, true) == 0) {
+            tunnel_registered_.store(true);
+        } else {
+            OutputDebugStringW(L"P2PRemote: could not register tunnel channel\n");
+        }
     }
     if (peer && !diagnostics_ && NativeAudioApi().add_audio) {
         const char* outgoing_audio = host_ ? desktop_audio_name : mic_audio_name;
@@ -253,6 +270,12 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
 }
 
 MiniRtcCall::~MiniRtcCall() {
+    SetTunnelReceiver({});
+    {
+        const std::lock_guard lock(tunnel_send_mutex_);
+        tunnel_send_closed_.store(true);
+    }
+    if (user_plugin_bridge_) user_plugin_bridge_->Stop();
     if (plugins_) plugins_->Stop();
     if (peer_) api_->destroy(&peer_);
 }
@@ -266,6 +289,7 @@ void MiniRtcCall::SetPluginsConnected(bool connected) noexcept {
         workspace_reply_pending_ = false;
     }
     plugins_->SetConnected(ready);
+    if (user_plugin_bridge_) user_plugin_bridge_->SetConnected(ready);
     if (ready) ProbeWorkspace();
 }
 
@@ -317,6 +341,7 @@ void MiniRtcCall::ReceiveSignal(const std::string& payload) {
         }
         plugin_transport_.store(channels.plugin);
         if (!channels.plugin) SetPluginsConnected(false);
+        tunnel_transport_.store(channels.tunnel && tunnel_registered_.load() && !diagnostics_ && allow_input_);
     }
     if (kind == L"offer" || kind == L"user_join_transmission") {
         message.SetNamedValue(L"ice", IceConfiguration(ice_));
@@ -419,7 +444,8 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
         const auto packet = DecodePluginPacket(frame);
         if (!packet || (self.diagnostics_ && packet->id != "ai-agent")) return;
         if (packet->id != workspace_protocol_id) {
-            self.plugins_->Receive(frame);
+            if (self.user_plugin_bridge_ && IsUserSessionPlugin(packet->id)) self.user_plugin_bridge_->Receive(frame);
+            else self.plugins_->Receive(frame);
         } else if (packet->payload == "1") {
             if (self.host_ && packet->type == "hello") {
                 self.workspace_peer_ = true;
@@ -428,6 +454,17 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
             } else if (!self.host_ && packet->type == "ready") {
                 self.workspace_peer_ = true;
             }
+        }
+    } else if (label == tunnel_channel_name && self.tunnel_transport_.load() && !self.diagnostics_ && self.allow_input_) {
+        TunnelReceiver receiver;
+        {
+            const std::lock_guard lock(self.tunnel_recv_mutex_);
+            receiver = self.tunnel_receiver_;
+        }
+        if (receiver) {
+            try {
+                receiver(std::string_view(data, size));
+            } catch (...) {}
         }
     }
 }
@@ -582,6 +619,18 @@ void MiniRtcCall::SetAudioReceiver(AudioReceiver receiver) {
 
 bool MiniRtcCall::SendCursor(const std::string& packet) {
     return host_ && InputReady() && api_->send_reliable(peer_, packet.data(), packet.size(), cursor_name) == 0;
+}
+
+bool MiniRtcCall::SendTunnelFrame(std::string_view frame) noexcept {
+    if (frame.empty()) return false;
+    const std::lock_guard lock(tunnel_send_mutex_);
+    if (tunnel_send_closed_.load() || !peer_ || !TunnelSupported() || !connected_.load()) return false;
+    return api_->send_reliable(peer_, frame.data(), frame.size(), tunnel_channel_name) == 0;
+}
+
+void MiniRtcCall::SetTunnelReceiver(TunnelReceiver receiver) {
+    const std::lock_guard lock(tunnel_recv_mutex_);
+    tunnel_receiver_ = std::move(receiver);
 }
 
 bool MiniRtcCall::HasFrame() const {

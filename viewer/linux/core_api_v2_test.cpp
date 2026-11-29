@@ -84,5 +84,16 @@ int main(int argc, char** argv) {
         p2p_stream_poll_events(stream.get(), &events) == P2P_OK && (events.ready & P2P_STREAM_EVENT_SESSION) &&
         p2p_stream_snapshot_v2_read(stream.get(), &snapshot) == P2P_OK && !std::strcmp(snapshot.status, "关闭连接 😀"),
         "Stream events or UTF-8 status did not round-trip");
+
+    p2p_tunnel_rule_v2 tunnel_rule{};
+    passed &= check(p2p_stream_tunnel_supported(nullptr) == 0 &&
+        p2p_stream_tunnel_supported(stream.get()) == 0 &&
+        p2p_stream_tunnel_read(stream.get()) == 0 &&
+        p2p_stream_tunnel_item(stream.get(), 0, &tunnel_rule) == P2P_ERROR &&
+        p2p_stream_tunnel_add(nullptr, 0, 8080, "TCP", nullptr) == 0 &&
+        p2p_stream_tunnel_add_at(stream.get(), "0.0.0.0", 0, "::1", 8080, "TCP", nullptr) == 0 &&
+        *p2p_last_error_utf8() &&
+        p2p_stream_tunnel_remove(stream.get(), 1) == P2P_ERROR,
+        "Tunnel C API null/idle stream checks failed");
     return passed ? 0 : 1;
 }

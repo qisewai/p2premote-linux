@@ -502,6 +502,7 @@ private:
 bool ValidCloudHostConfig(std::string_view data) { return ParseConfig(data).has_value(); }
 
 int RunSystemService(int argc, char** argv, HostConfig lan_base) {
+    lan_base.system_service = true;
     if (const char* logs = std::getenv("LOGS_DIRECTORY"); logs && *logs) {
         lan_base.log_dir = logs;
     } else {
