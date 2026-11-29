@@ -1,6 +1,7 @@
 #include "clipboard_session.h"
 #include "plugin_host.h"
 #include "plugin_platform.h"
+#include "plugin_staging.h"
 #include "user_plugin_host_test.h"
 #include <p2premote/plugin_protocol.h>
 #include <p2premote/plugin_registration.h>
@@ -23,8 +24,10 @@
 #include <filesystem>
 #include <fstream>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <thread>
 
 namespace {
 using namespace p2premote;
@@ -154,6 +157,16 @@ private:
     int fd_;
 };
 
+bool beginUnfinishedUpload(TransferPeer& peer, const QString& temp) {
+    const auto json = QJsonDocument(QJsonObject{{"id", 2}, {"dir", temp}, {"name", "interrupted.bin"},
+        {"size", 128 * 1024}}).toJson(QJsonDocument::Compact);
+    if (!peer.Send({"file-transfer", "up_open", {json.constData(), static_cast<std::size_t>(json.size())}}) ||
+        !peer.Wait("file-transfer", "up_ok")) return false;
+    std::string partial(8 + 1024, '\0');
+    partial[0] = 2;
+    return peer.Send({"file-transfer", "up_data", partial}) && peer.Wait("file-transfer", "up_ack");
+}
+
 bool transferWhileLocked(int fd, const QString& temp) {
     TransferPeer peer(fd);
     constexpr auto id = "file-transfer";
@@ -221,7 +234,7 @@ bool transferWhileLocked(int fd, const QString& temp) {
     if (!peer.Write(EncodeUserBridgeLock(true)) || !peer.Send({"clipboard-sync", "hello", ""}) ||
         !peer.Wait("clipboard-sync", "ready") || !peer.Send({"file-clipboard", "hello", "2"}) ||
         !peer.Wait("file-clipboard", "ready") || !publish_clipboard(2)) return false;
-    return send_open(2, QStringLiteral("interrupted.bin"));
+    return beginUnfinishedUpload(peer, temp);
 }
 }
 
@@ -241,27 +254,98 @@ int main(int argc, char** argv) {
         }
     }
     int pair[2];
+    const auto mode = argc >= 2 ? std::string_view(argv[1]) : std::string_view{};
+    const bool force = mode == "--kill-transfer";
+    const bool terminate = mode == "--terminate-transfer";
+    const bool transfer = force || terminate || mode == "--lock-transfer";
+    QTemporaryDir alternate(force && argc == 3 ? QString::fromLocal8Bit(argv[2]) + "/p2premote-test-XXXXXX"
+                                                : tmp.path() + "/destination-XXXXXX");
+    if (!alternate.isValid()) return 1;
+    const auto destination = force ? alternate.path() : tmp.path();
+    const auto any_temp = [&](auto predicate) {
+        return std::ranges::any_of(std::filesystem::directory_iterator(destination.toStdString()), predicate);
+    };
+    const auto is_named_stage = [](const auto& entry) {
+        return entry.path().filename().string().starts_with(".p2ptmp.");
+    };
+    const int probe = force ? open(destination.toUtf8().constData(), O_WRONLY | O_TMPFILE | O_CLOEXEC, 0600) : -1;
+    const bool named_stage = force && probe < 0;
+    if (probe >= 0) close(probe);
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair)) return 1;
+    int staging[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, staging)) return 1;
     const auto child = fork();
     if (child < 0) return 1;
     if (!child) {
         close(pair[0]);
-        if (argc == 2 && std::string_view(argv[1]) == "--lock-transfer") {
+        close(staging[0]);
+        SetPluginStagingSocket(staging[1]);
+        if (transfer) {
             QApplication app(argc, argv);
             _exit(linux_host::RunHostClipboardSession(app, pair[1]));
         }
         _exit(exercise(true, pair[1], argc, argv, tmp.path()));
     }
     close(pair[1]);
-    const bool transfer = argc == 2 && std::string_view(argv[1]) == "--lock-transfer";
-    const auto rc = transfer ? !transferWhileLocked(pair[0], tmp.path()) : exercise(false, pair[0], argc, argv, tmp.path());
-    close(pair[0]);
+    close(staging[1]);
+    std::jthread supervisor([&] {
+        PluginStagingSupervisor files(staging[0]);
+        pollfd ready{files.Socket(), POLLIN, 0};
+        while (poll(&ready, 1, 5000) > 0 && (ready.revents & POLLIN) && files.Receive()) {}
+    });
+    int rc{};
+    std::string mounted_clipboard;
+    const auto is_mounted = [](std::string_view path) {
+        const auto target = " " + std::string(path) + " ";
+        std::ifstream mounts("/proc/self/mountinfo");
+        std::string line;
+        while (std::getline(mounts, line)) {
+            if (line.find(target) != std::string::npos) return true;
+        }
+        return false;
+    };
+    if (force) {
+        TransferPeer peer(pair[0]);
+        rc = !(peer.Write(EncodeUserBridgeLock(true)) && peer.Wait("file-transfer", "ready") &&
+            beginUnfinishedUpload(peer, destination) && any_temp(is_named_stage) == named_stage &&
+            peer.Send({"file-clipboard", "hello", "2"}) && peer.Wait("file-clipboard", "ready") &&
+            peer.Send({"file-clipboard", "offer", R"({"id":1,"files":[["sample.txt",5,false]]})"}));
+        if (!rc) {
+            const auto until = std::chrono::steady_clock::now() + 1500ms;
+            while (mounted_clipboard.empty() && std::chrono::steady_clock::now() < until) {
+                for (const auto& entry : std::filesystem::directory_iterator(tmp.path().toStdString())) {
+                    if (entry.path().filename().string().starts_with("p2premote-clipboard-") &&
+                        is_mounted(entry.path().native())) mounted_clipboard = entry.path().native();
+                }
+                if (mounted_clipboard.empty()) std::this_thread::sleep_for(10ms);
+            }
+            rc = mounted_clipboard.empty();
+        }
+    } else {
+        rc = transfer ? !transferWhileLocked(pair[0], tmp.path()) : exercise(false, pair[0], argc, argv, tmp.path());
+    }
+    const bool signal_agent = (force || terminate) && !rc;
+    if (signal_agent) {
+        if (kill(child, force ? SIGKILL : SIGTERM)) return 1;
+    } else {
+        close(pair[0]);
+    }
     int status{};
-    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) || rc) return 1;
+    if (waitpid(child, &status, 0) != child) return 1;
+    if (signal_agent) close(pair[0]);
+    supervisor.join();
+    const bool expected_exit = force ? WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL
+                                     : WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (rc || !expected_exit) return 1;
+    if (force) {
+        cleanupExitedPluginClipboard(child);
+        if (is_mounted(mounted_clipboard) || std::filesystem::exists(mounted_clipboard)) return 1;
+    }
     if (transfer) {
-        for (const auto& entry : std::filesystem::directory_iterator(tmp.path().toStdString())) {
+        for (const auto& entry : std::filesystem::directory_iterator(destination.toStdString())) {
             const auto name = entry.path().filename().string();
-            if (name == "interrupted.bin" || name.starts_with(".p2ptmp.")) return 1;
+            if (name == "interrupted.bin" || name.starts_with(".p2ptmp.") ||
+                name.starts_with("p2premote-clipboard-")) return 1;
         }
     }
 }

@@ -51,9 +51,10 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
     } connection;
     std::optional<DesktopTarget> login;
     std::optional<bool> sent_unlock;
-    std::optional<std::string> ready, request;
+    std::optional<std::string> ready, request, disconnected_plugins;
     std::string outgoing;
     bool revoked{}, failed{};
+    bool was_unlocked{};
     auto check_at = Clock::time_point{};
     auto ready_deadline = Clock::time_point{};
     std::array<char, user_bridge_frame_limit> buffer;
@@ -63,6 +64,13 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
         ready.reset();
         sent_unlock.reset();
         outgoing.clear();
+    };
+    const auto fail = [&] {
+        // Logind can remove the login just after the agent's socket closes.
+        // Close the transport now and classify the loss at the next login check.
+        if (ready) disconnected_plugins = std::move(ready);
+        reset();
+        failed = true;
     };
 
     while (!stop.stop_requested()) {
@@ -80,10 +88,15 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
             const auto active = find_login();
             if (login && (!active || !active->logged_in() || !login->SameLogin(*active))) {
                 reset();
+                disconnected_plugins.reset();
                 revoked = true;
                 for (auto id : user_session_plugins) replies.Add(id, Error::user_logged_out);
             } else if (active && active->logged_in()) {
                 login = active;
+                if (disconnected_plugins) {
+                    replies.AddForLoaded(*disconnected_plugins, Error::agent_offline);
+                    disconnected_plugins.reset();
+                }
                 if (connection.fd < 0 && !failed) {
                     connection.fd = connect(*login);
                     if (connection.fd >= 0) ready_deadline = now + 600ms;
@@ -91,8 +104,7 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
             }
         }
         if (overflow_.exchange(false)) {
-            reset();
-            failed = true;
+            fail();
         }
         if (connection.fd >= 0 && !ready && now >= ready_deadline) reset();
 
@@ -100,10 +112,15 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
             const auto n = ::send(connection.fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
             if (n == static_cast<ssize_t>(bytes.size())) return true;
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
-            reset();
+            fail();
             return false;
         };
         const bool unlocked = login && login->unlocked && capture().SameLogin(*login);
+        if (was_unlocked && !unlocked) {
+            const auto reject = [&](std::string_view id) { replies.Add(id, Error::desktop_locked); };
+            pending_.DropDesktopPackets(request, reject);
+        }
+        was_unlocked = unlocked;
         if (connection.fd >= 0 && sent_unlock != unlocked && write(EncodeUserBridgeLock(unlocked))) {
             sent_unlock = unlocked;
         }
@@ -120,12 +137,11 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
                 ? DecodeUserBridgeFrame({buffer.data(), static_cast<std::size_t>(n)}) : std::nullopt;
             if (!frame || frame->tag == UserBridgeTag::lock_state ||
                 (!ready && frame->tag != UserBridgeTag::agent_ready)) {
-                reset();
-                failed = true;
+                fail();
                 break;
             }
             if (frame->tag == UserBridgeTag::agent_ready) {
-                ready.emplace(frame->body);
+                replies.UpdateLoaded(ready, frame->body);
             } else if (const auto packet = DecodePluginPacket(frame->body);
                 !UserBridgePluginError(*packet, unlocked && sent_unlock == true, *ready) && !send(frame->body)) {
                 outgoing.assign(frame->body);
@@ -138,6 +154,7 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
             const auto packet = DecodePluginPacket(*request);
             std::optional<Error> unavailable;
             if (revoked || !login) unavailable = Error::no_user_logged_in;
+            else if (disconnected_plugins) break;
             else if (!unlocked && UserSessionPluginNeedsUnlock(packet->id)) unavailable = Error::desktop_locked;
             else if (connection.fd < 0) unavailable = Error::agent_offline;
             else if (!ready || sent_unlock != unlocked) break;
@@ -154,8 +171,7 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
 
         pollfd wait{connection.fd, outgoing.empty() ? short(POLLIN) : short(0), 0};
         if (poll(&wait, 1, 5) > 0 && (wait.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-            reset();
-            failed = true;
+            fail();
         }
     }
 }

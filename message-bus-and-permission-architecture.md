@@ -1,6 +1,6 @@
 # P2P Remote 用户态插件桥接与权限隔离落地方案
 
-> 实现已接入 Windows 和 Linux。`NING-WIN` 真机验收待联调。
+> 实现已接入 Windows 和 Linux。自动化覆盖传输中锁屏、解锁恢复、停用插件、代理断开、未完成上传清理及五种错误原因。Ubuntu 虚拟机已完成 Xorg 锁屏和独立图形登录会话注销验证，并跨机验证了 `NING-WIN` 无人值守服务的目录浏览、文件传输及剪贴板。Windows 真实锁屏、注销和无人登录场景仍待实测。
 >
 > 适用范围：核心插件宿主（`core/src/plugin_host.*`、`core/src/minirtc_call.*`）、Windows 服务（`host/service_main.cpp`）、Linux 被控端（`host/linux/`）、主控端与插件（`viewer/qt/device_session.*`、`plugins/file-transfer/main.lua`）
 >
@@ -132,9 +132,9 @@ Linux `SOCK_SEQPACKET` 自带消息边界，直接收发 `tag + body`；Windows 
 | --- | --- | --- | --- | --- |
 | `0x01` | `PluginFrame` | 双向 | 原始 `PluginPacket` 编码字节 | 零二次封装透传插件消息 |
 | `0x02` | `LockState` | Host → Agent | `1 byte`: `0` = 锁屏，`1` = 解锁 | 驱动代理调用 `PluginHost::SetDesktopUnlocked` |
-| `0x03` | `AgentReady` | Agent → Host | UTF-8 逗号分隔的已加载插件 ID（如 `file-transfer,clipboard-sync`） | 通知 Host 当前用户实际启用的插件集合，未包含的插件由 Host 秒返 `plugin_disabled` |
+| `0x03` | `AgentReady` | Agent → Host | UTF-8 逗号分隔的已加载插件 ID（如 `file-transfer,clipboard-sync`） | 通知 Host 当前用户加载的插件集合。请求未加载插件时返回 `plugin_disabled`。已加载插件被停用时，主动通知等待数据的主控。 |
 
-**队列与背压**：沿用现有 [host/linux/clipboard_relay.cpp:39-42](host/linux/clipboard_relay.cpp) 的有界发送队列保护（最多 `256` 帧 / `2 MiB`），大文件传输仍由 `file-transfer` 现有 ACK 窗口限速。
+**队列与背压**：桥接使用有界发送队列（最多 `256` 帧 / `2 MiB`）。检测到锁屏时，服务丢弃仍待转发的桌面插件帧，并向队列里的控制请求回复 `desktop_locked`。文件传输帧继续按现有 ACK 窗口限速。
 
 ### 4.2 结构化快返错误（兼容现有 P2P `"plugin"` 通道）
 
@@ -152,7 +152,7 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
 | `agent_offline` | 用户已登录但代理启动/连接失败或异常退出 | 远端用户态服务暂不可用，请稍后重试 |
 | `user_logged_out` | 传输中途用户注销或切换账号（Host 主动下发） | 远端用户已注销，传输已中止 |
 
-> 仅在收到非 `unavailable` 的控制请求（如 `hello` / `list` / `up_open` / `dn_open`）或注销事件时回复，避免双方循环应答。旧版主控端不识别 `"unavailable"` 时会安全忽略，保持向后兼容。
+> 控制请求（如 `hello`、`list`、`up_open`、`dn_open`）按上述原因快返。注销时主动通知对端。已就绪的代理异常断开时，向其已加载的插件主动发送一次 `agent_offline`，让等待数据的主控立即中止。收到 `unavailable` 时直接处理，避免循环应答。
 
 ---
 
@@ -170,6 +170,7 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
    - `OpenClipboardEndpoint` 与 `ClipboardRelay::Run` 的连接保持条件从 `active->valid()` 改为 `active->logged_in()`（并持续校验 `frame_target->SameLogin(*active)`）；
    - 记录 `last_unlocked`，每当 `active->unlocked` 变化（含首次连接成功后），立即通过 `fd` 发送 `0x02 LockState`；
    - 仅当 `!active || !active->logged_in() || !frame_target->SameLogin(*active)`（即注销、换用户、切走 VT）时关闭 `fd` 并向对端发送 `unavailable:user_logged_out`。
+   - 已就绪的代理连接提前关闭时，立即停止转发，通过下一次登录状态检查区分用户注销与代理掉线。logind 的 `closing` 会话视为已不可用。
 3. **代理进程响应 `LockState` 并上报 `AgentReady`**（[host/linux/clipboard_agent.cpp](host/linux/clipboard_agent.cpp)、[clipboard_session.cpp](host/linux/clipboard_session.cpp)）：
    - `clipboard_agent.cpp` 的 `accept4` 鉴权从 `active->valid()` 改为 `active->logged_in()`（锁屏态也可建立或保持文件传输会话）；
    - `RunHostClipboardSession` 改用 `user_bridge_protocol` 收发帧：启动 `PluginHost` 后发送 `0x03 AgentReady`；收到 `0x02 LockState` 时调用 `plugins.SetDesktopUnlocked(unlocked)`；收到 `0x01 PluginFrame` 时交给 `plugins.Receive(...)`。
@@ -223,6 +224,8 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
 - **验收标准**：
   - 单元测试全绿：`user_bridge_protocol_test`、`plugin_host_test`（新增锁屏仅停剪贴板不停文件传输用例）、`linux_clipboard_session_test`、`linux_host_test`、`linux_file_clipboard_test`。
   - 实测：向 Linux 传大文件中途锁屏，传输持续完成且校验一致；锁屏期间剪贴板同步暂停、解锁后恢复；注销用户时传输立刻中止且无残留 `.p2ptmp`。
+  - Ubuntu 22.04 验证记录：虚拟机内的主控通过 LAN 和 MiniRTC 连接临时被控实例。192 MiB 文件上传到 1% 时锁定真实 Xorg 会话，上传完成后两端 SHA-256 一致。使用独立 X11 剪贴板验证了双向文本同步在锁屏时暂停、解锁后恢复。传输中强制终止测试代理子进程后，目标目录没有成品或 `.p2ptmp` 残留。原生构建的 21 项 CTest 全部通过。
+  - 在独立虚拟终端注册使用 Xvfb 的 logind 图形登录会话，上传 192 MiB 测试文件至 1% 时由 logind 执行注销。主控收到 `user_logged_out`，目标目录没有成品或 `.p2ptmp` 残留。测试后切回原有桌面会话。
 
 ### Step 2：Windows 服务 `--user-agent` 与 `WinUserPluginBridge`（解决 NING-WIN）
 
@@ -233,6 +236,8 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
 - **验收标准**：
   - Windows 单测覆盖：一次性管道 SDDL 与 PID 校验、无登录用户返回 `no_user_logged_in`、进程随会话结束被 Job 回收。
   - 实测（NING-WIN）：通过 Windows 无人值守服务连入后，Linux 主控可浏览 `ning` 的桌面/下载目录并双向传文件、使用文本和文件剪贴板；关闭 NING-WIN 的 Qt 主窗口或锁屏，文件传输不断；注销 `ning` 时立即中止；未登录用户时不再卡死。
+  - 跨机验证记录：Ubuntu 主控通过 LAN 连入 `NING-WIN` 的新版 `LocalSystem` 服务。配套 Qt 客户端未启动时，服务仍以 `ning` 身份启动用户态插件代理，并成功列出该用户的桌面和下载目录。双向各传输一个 8 MiB 文件，SHA-256 一致。双向文本剪贴板通过，双向 512 KiB 文件剪贴板也通过内容校验，覆盖 Windows OLE 虚拟文件和 Linux FUSE 读取。
+  - Ubuntu 主控在上传到 1% 时主动断开，Windows 端未留下成品或 `.p2ptmp`，用户态代理随连接回收。该记录覆盖连接断开，Windows 图形会话注销仍待实测。
 
 ### Step 3：结构化 `unavailable` 快返与主控端错误提示
 
@@ -241,6 +246,7 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
   - 修改 [plugins/file-transfer/main.lua](plugins/file-transfer/main.lua) 与 [viewer/qt/device_session.cpp](viewer/qt/device_session.cpp)：收到 `unavailable` 立即关闭等待弹窗并展示对应中文原因，替换当前的 5 秒盲等超时。
 - **验收标准**：
   - 覆盖 5 种 `unavailable` 原因码的 `plugin_host_test` 用例通过；主控端在无人登录/锁屏/插件禁用场景下 1 秒内给出明确中文提示。
+  - Ubuntu 22.04 单次端到端测量中，主控分别在 203 ms、258 ms、212 ms、16 ms 和 42 ms 收到无人登录、桌面锁屏、插件停用、代理掉线和用户注销对应的中文提示。
 
 ---
 
@@ -252,4 +258,4 @@ PluginPacket { id = req.id, type = "unavailable", payload = "<reason>" }
 2. **管道/套接字防抢注与防冒充**：Windows 使用一次性随机名管道 + `FILE_FLAG_FIRST_PIPE_INSTANCE` + 精确 `(SY + UserSID)` SDDL + 客户端 PID 强匹配 + 客户端 `SystemOwnedObject()` 验属主；Linux 使用 `/run/user/<uid>/`（`0700`）下 `0600` 套接字 + `SO_PEERCRED` + `/proc/<pid>/exe` inode 校验。
 3. **跨用户会话绝对隔离**：用户注销或切换控制台会话时，立即关闭 IPC 并终止子进程/Job；下一会话重新创建全新管道与用户代理，绝不复用句柄或 `PluginHost` 实例。
 4. **锁屏剪贴板防泄漏**：`LockState(0)` 必须同步暂停 `clipboard-sync` / `file-clipboard` / `keyboard-sync` 并卸载虚拟文件 FUSE / 清理挂起传输状态，仅保留 `file-transfer`。
-5. **异常退出零僵尸与零残留**：Windows 依靠 Job Object 自动清理孤儿代理，Linux 依靠 `fork` 子进程读 EOF 退出；`PluginHost::Stop()` 保证关闭所有打开的文件槽位并清理未完成 `.p2ptmp`。
+5. **异常退出清理**：Windows 通过 Job Object 回收代理，未完成写入的文件句柄设置删除标记。Linux 子进程收到 IPC EOF、`SIGTERM` 或 `SIGHUP` 时走 `PluginHost::Stop()`，关闭文件槽位、清理临时文件并卸载 FUSE。支持 `O_TMPFILE` 的 Linux 文件系统由内核回收未链接文件。需要具名暂存时，同一登录用户的本地监听器创建该名称并保持目录及文件句柄。代理强制退出后，监听器只回收仍与登记文件对应的暂存项，并卸载该代理留下的 FUSE 挂载。监听器和代理同时被强制杀死，或系统崩溃时，具名暂存仍可能残留。

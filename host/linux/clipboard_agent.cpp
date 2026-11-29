@@ -1,5 +1,7 @@
 #include "clipboard_endpoint.h"
 #include "clipboard_session.h"
+#include "plugin_platform.h"
+#include "plugin_staging.h"
 
 #include <QApplication>
 
@@ -11,12 +13,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <list>
 #include <memory>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <vector>
 
 using namespace p2premote;
 using namespace p2premote::linux_host;
 
 namespace {
+volatile sig_atomic_t stopping = 0;
+
+void StopListener(int) { stopping = 1; }
+
+struct AgentSession {
+    AgentSession(pid_t pid, int socket) : pid(pid), lifetime(static_cast<int>(syscall(SYS_pidfd_open, pid, 0))),
+        staging(std::in_place, socket) {}
+    ~AgentSession() { if (lifetime >= 0) close(lifetime); }
+
+    pid_t pid;
+    int lifetime;
+    std::optional<PluginStagingSupervisor> staging;
+};
+
 std::optional<DesktopTarget> OwnDesktop() {
     const auto uid = geteuid();
     const char* display = getenv("DISPLAY");
@@ -59,14 +80,38 @@ int main(int argc, char** argv) {
     const auto host = (directory / "p2premote_linux_host").string();
     // The idle listener owns no clipboard contents or mounts. Each accepted
     // connection gets its own Qt selection owner and FUSE lifetime.
-    struct sigaction reap{};
-    reap.sa_handler = SIG_IGN;
-    sigemptyset(&reap.sa_mask);
-    sigaction(SIGCHLD, &reap, nullptr);
+    struct sigaction stop{};
+    stop.sa_handler = StopListener;
+    sigemptyset(&stop.sa_mask);
+    sigaction(SIGTERM, &stop, nullptr);
+    sigaction(SIGHUP, &stop, nullptr);
+    struct sigaction children{};
+    children.sa_handler = SIG_DFL;
+    sigemptyset(&children.sa_mask);
+    sigaction(SIGCHLD, &children, nullptr);
+    std::list<AgentSession> agents;
     unsigned vt{};
-    while (sd_session_get_vt(desktop->session_id.c_str(), &vt) >= 0 && vt == desktop->vt) {
-        pollfd waiting{listener, POLLIN, 0};
-        if (poll(&waiting, 1, 2000) <= 0) continue;
+    while (!stopping && sd_session_get_vt(desktop->session_id.c_str(), &vt) >= 0 && vt == desktop->vt) {
+        std::erase_if(agents, [](const AgentSession& agent) {
+            if (waitpid(agent.pid, nullptr, WNOHANG) != agent.pid) return false;
+            cleanupExitedPluginClipboard(agent.pid);
+            return true;
+        });
+        std::vector<pollfd> waiting{{listener, POLLIN, 0}};
+        for (const auto& agent : agents) {
+            waiting.push_back({agent.staging ? agent.staging->Socket() : -1, POLLIN, 0});
+            waiting.push_back({agent.lifetime, POLLIN, 0});
+        }
+        if (poll(waiting.data(), waiting.size(), 2000) <= 0) continue;
+        std::size_t index = 1;
+        for (auto& agent : agents) {
+            const auto io = waiting[index++].revents;
+            const auto exited = waiting[index++].revents;
+            if (agent.staging && (exited || (io && (!(io & POLLIN) || !agent.staging->Receive())))) {
+                agent.staging.reset();
+            }
+        }
+        if (stopping || !(waiting.front().revents & POLLIN)) continue;
         const int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd < 0) continue;
         const auto active = ActiveUserDesktop();
@@ -75,20 +120,31 @@ int main(int argc, char** argv) {
             close(fd);
             continue;
         }
+        int handles[2];
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handles)) {
+            close(fd);
+            continue;
+        }
         const auto child = fork();
         if (child == 0) {
             close(listener);
-            struct sigaction children{};
-            children.sa_handler = SIG_DFL;
-            sigemptyset(&children.sa_mask);
-            sigaction(SIGCHLD, &children, nullptr);
+            close(handles[0]);
+            for (const auto& agent : agents) {
+                if (agent.lifetime >= 0) close(agent.lifetime);
+                if (agent.staging) agent.staging->CloseInheritedHandles();
+            }
+            SetPluginStagingSocket(handles[1]);
             const int rc = [&] {
                 QApplication app(argc, argv);
                 return RunHostClipboardSession(app, fd);
             }();
+            close(handles[1]);
             close(fd);
             _exit(rc);
         }
+        close(handles[1]);
+        if (child > 0) agents.emplace_back(child, handles[0]);
+        else close(handles[0]);
         close(fd);
     }
     RemoveClipboardEndpoint(*desktop);

@@ -29,6 +29,10 @@ std::optional<DesktopTarget> ActiveUserDesktop() {
     if (sd_seat_get_active("seat0", &id, &uid) < 0) return {};
     const CString session(id, std::free);
     if (!id || uid == 0) return {};
+    char* state{};
+    if (sd_session_get_state(id, &state) < 0) return {};
+    const CString session_state(state, std::free);
+    if (std::string_view(state) == "closing") return {};
     char* type{};
     if (sd_session_get_type(id, &type) < 0) return {};
     const CString desktop_type(type, std::free);

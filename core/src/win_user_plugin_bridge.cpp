@@ -77,12 +77,9 @@ ConsoleLogin QueryConsoleLogin(DWORD session) {
             type != TokenElevationTypeLimited) return result;
         token = std::move(limited);
     }
-    DWORD token_session{}, ui_access{};
-    TOKEN_ELEVATION elevation{};
+    DWORD token_session{};
     if (!GetTokenInformation(token.get(), TokenSessionId, &token_session, sizeof(token_session), &size) ||
-        token_session != session ||
-        !GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &size) || elevation.TokenIsElevated ||
-        !GetTokenInformation(token.get(), TokenUIAccess, &ui_access, sizeof(ui_access), &size) || ui_access) return result;
+        token_session != session || !WinBridgeIsUnelevatedToken(token.get())) return result;
 
     // CreateProcessAsUserW requires a primary token with assignment rights.
     if (DuplicateTokenEx(token.get(), TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
@@ -301,7 +298,7 @@ struct WinUserPluginBridge::Impl {
         UserAgentConnection agent;
         std::optional<LoginIdentity> login;
         std::optional<bool> lock_sent;
-        std::optional<std::string> ready, request;
+        std::optional<std::string> ready, request, disconnected_plugins;
         std::string outgoing;
         bool revoked{}, unlocked{}, lock_pending{}, failed{};
         Error login_error = Error::no_user_logged_in;
@@ -313,8 +310,15 @@ struct WinUserPluginBridge::Impl {
             ready.reset();
             outgoing.clear();
         };
+        const auto fail = [&] {
+            // The agent can exit before WTS reports that the login ended.
+            if (ready) disconnected_plugins = std::move(ready);
+            close();
+            failed = true;
+        };
         const auto revoke = [&] {
             revoked = true;
+            disconnected_plugins.reset();
             agent.Disconnect();
             if (login) {
                 for (auto id : user_session_plugins) replies.Add(id, Error::user_logged_out);
@@ -347,7 +351,7 @@ struct WinUserPluginBridge::Impl {
                     revoke();
                 } else if (!current.identity) {
                     login_error = current.error;
-                    if (agent.pipe) close();
+                    if (agent.pipe) fail();
                 } else {
                     if (!login) notifications.SetLogin(current.identity);
                     login = current.identity;
@@ -357,17 +361,21 @@ struct WinUserPluginBridge::Impl {
                     if (!change.unlocked) unlocked = observed;
                     if (!agent.pipe && !failed && current.token && now >= retry_at) {
                         if (!agent.Open(current.token.get())) close(0);
-                        ready_deadline = now + 700;
-                        retry_at = GetTickCount64() + 400;
+                        const auto attempted_at = GetTickCount64();
+                        ready_deadline = attempted_at + 700;
+                        retry_at = attempted_at + 400;
                         // Recheck notifications and console identity before forwarding any plugin data.
                         check_at = 0;
                         continue;
                     }
                 }
+                if (disconnected_plugins) {
+                    replies.AddForLoaded(*disconnected_plugins, Error::agent_offline);
+                    disconnected_plugins.reset();
+                }
             }
             if (overflow.exchange(false)) {
-                close();
-                failed = true;
+                fail();
             }
             if (agent.accept && (now >= ready_deadline ||
                     agent.Poll() == WinBridgeAccept::Status::rejected)) {
@@ -380,6 +388,12 @@ struct WinUserPluginBridge::Impl {
                 retry_at = now + 400;
             }
 
+            if (lock_pending && !revoked) {
+                const auto reject = [&](std::string_view id) { replies.Add(id, Error::desktop_locked); };
+                pending.DropDesktopPackets(request, reject);
+                const auto queued = DecodePluginPacket(outgoing);
+                if (queued && UserSessionPluginNeedsUnlock(queued->id)) outgoing.clear();
+            }
             if (auto& pipe = agent.transport) {
                 if ((lock_pending || lock_sent != unlocked) && pipe->Write(EncodeUserBridgeLock(lock_pending ? false : unlocked))) {
                     lock_sent = lock_pending ? false : unlocked;
@@ -398,7 +412,7 @@ struct WinUserPluginBridge::Impl {
                         break;
                     }
                     if (frame->tag == UserBridgeTag::agent_ready) {
-                        ready.emplace(frame->body);
+                        replies.UpdateLoaded(ready, frame->body);
                     } else if (const auto packet = DecodePluginPacket(frame->body);
                         !UserBridgePluginError(*packet, unlocked && lock_sent == true && !lock_pending, *ready) &&
                         !send(frame->body)) {
@@ -407,8 +421,7 @@ struct WinUserPluginBridge::Impl {
                 }
                 pipe->Writable();
                 if (failed || !pipe->Good()) {
-                    close();
-                    failed = true;
+                    fail();
                 }
             }
 
@@ -418,6 +431,7 @@ struct WinUserPluginBridge::Impl {
                 const auto packet = DecodePluginPacket(*request);
                 std::optional<Error> reason;
                 if (revoked || !login) reason = login_error;
+                else if (disconnected_plugins) break;
                 else if (!unlocked && UserSessionPluginNeedsUnlock(packet->id)) reason = Error::desktop_locked;
                 else if (agent.accept) break;
                 else if (!agent.transport) reason = Error::agent_offline;

@@ -27,6 +27,14 @@ inline UserBridgeError WinBridgeTokenError(DWORD error) noexcept {
     return error == ERROR_NO_TOKEN ? UserBridgeError::no_user_logged_in : UserBridgeError::agent_offline;
 }
 
+inline bool WinBridgeIsUnelevatedToken(HANDLE token) noexcept {
+    DWORD size{}, ui_access{};
+    TOKEN_ELEVATION elevation{};
+    return GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) &&
+        !elevation.TokenIsElevated &&
+        GetTokenInformation(token, TokenUIAccess, &ui_access, sizeof(ui_access), &size) && !ui_access;
+}
+
 inline winrt::handle CreateUserBridgeJob() {
     winrt::handle job{CreateJobObjectW(nullptr, nullptr)};
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -132,6 +140,7 @@ public:
     }
 
     bool Writable() {
+        if (!good_) return false;
         if (writing_) {
             DWORD count{};
             if (!GetOverlappedResult(pipe_, &write_io_, &count, FALSE)) {

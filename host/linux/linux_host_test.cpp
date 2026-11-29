@@ -82,7 +82,9 @@ void CheckListener() {
     server.Stop();
 }
 
-void CheckUserPluginRelay() {
+enum class RelayEnd { switch_user, agent_exit, logoff };
+
+void CheckUserPluginRelay(RelayEnd ending) {
     using namespace p2premote;
     using namespace p2premote::linux_host;
     using namespace std::chrono_literals;
@@ -150,8 +152,31 @@ void CheckUserPluginRelay() {
     request("file-transfer");
     Check(read_agent() == EncodeUserBridgeFrame(UserBridgeTag::plugin_frame,
         *EncodePluginPacket({"file-transfer", "hello", ""})));
+    // The viewer can be waiting for upload acknowledgements. It must learn
+    // about the registration change without sending another command.
+    send_agent(EncodeUserBridgeFrame(UserBridgeTag::agent_ready, "clipboard-sync"));
+    expect("file-transfer", UserBridgeError::plugin_disabled);
     state = 1;
     Check(read_agent() == EncodeUserBridgeLock(true));
+    if (ending == RelayEnd::agent_exit) {
+        // This session already proved readiness. It needs a terminal error even
+        // when the viewer is waiting on transfer data and sends no new request.
+        close(pair[1]);
+        expect("clipboard-sync", UserBridgeError::agent_offline);
+        return;
+    }
+    if (ending == RelayEnd::logoff) {
+        // The socket can close before the login manager reports the logout.
+        Check(shutdown(pair[1], SHUT_WR) == 0);
+        Check(read_agent().empty());
+        state = 0;
+        expect("clipboard-sync", UserBridgeError::user_logged_out);
+        close(pair[1]);
+        const auto offline = EncodeUserBridgeError("clipboard-sync", UserBridgeError::agent_offline);
+        const std::lock_guard lock(mutex);
+        Check(std::ranges::find(replies, *offline) == replies.end());
+        return;
+    }
     state = 3;
     expect("file-transfer", UserBridgeError::user_logged_out);
     const auto last_message = read_agent();
@@ -441,7 +466,9 @@ int main() {
     CheckFrameFormatsAndActivity();
     CheckDesktopAccess();
     CheckMockHostSession();
-    CheckUserPluginRelay();
+    CheckUserPluginRelay(RelayEnd::switch_user);
+    CheckUserPluginRelay(RelayEnd::agent_exit);
+    CheckUserPluginRelay(RelayEnd::logoff);
     CheckUserPluginSocket();
 
     // 1. Verify PS/2 Set 1 scancode mapping (standard + extended keys)

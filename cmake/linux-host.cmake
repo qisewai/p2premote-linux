@@ -96,7 +96,7 @@ pkg_check_modules(LINUX_LUA REQUIRED IMPORTED_TARGET lua5.4)
 pkg_check_modules(LINUX_FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 add_library(linux_host_clipboard STATIC
     host/linux/clipboard_session.cpp host/linux/clipboard_endpoint.cpp host/linux/desktop_target.cpp
-    viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp
+    viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp viewer/linux/plugin_staging.cpp
     core/src/plugin_host.cpp proto/plugin_protocol.cpp)
 target_compile_features(linux_host_clipboard PUBLIC cxx_std_20)
 target_compile_options(linux_host_clipboard PUBLIC -Wall -Wextra -Wpedantic)
@@ -146,8 +146,11 @@ add_custom_command(TARGET linux_clipboard_session_test POST_BUILD
         "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-transfer" VERBATIM)
 add_test(NAME linux_clipboard_session_test COMMAND linux_clipboard_session_test)
 add_test(NAME linux_user_plugin_lock_transfer_test COMMAND linux_clipboard_session_test --lock-transfer)
+add_test(NAME linux_user_plugin_terminate_transfer_test COMMAND linux_clipboard_session_test --terminate-transfer)
+add_test(NAME linux_user_plugin_kill_transfer_test COMMAND linux_clipboard_session_test --kill-transfer)
 add_test(NAME plugin_host_user_bridge_test COMMAND linux_clipboard_session_test --unavailable "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-set_tests_properties(linux_clipboard_session_test linux_user_plugin_lock_transfer_test plugin_host_user_bridge_test
+set_tests_properties(linux_clipboard_session_test linux_user_plugin_lock_transfer_test
+    linux_user_plugin_terminate_transfer_test linux_user_plugin_kill_transfer_test plugin_host_user_bridge_test
     PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 22)
 
 add_executable(linux_host_test

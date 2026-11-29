@@ -26,6 +26,7 @@ add_library(p2premote_linux_core STATIC
     viewer/linux/file_clipboard.cpp
     viewer/linux/lan_discovery.cpp
     viewer/linux/plugin_platform.cpp
+    viewer/linux/plugin_staging.cpp
     viewer/linux/stream.cpp
     viewer/linux/video_surface.cpp
     viewer/linux/viewer_session.cpp
@@ -169,7 +170,7 @@ add_test(NAME linux_audio_buffer_test COMMAND linux_audio_buffer_test)
 set_tests_properties(linux_audio_buffer_test PROPERTIES TIMEOUT 10)
 
 add_executable(linux_file_clipboard_test
-    viewer/linux/file_clipboard_test.cpp viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp
+    viewer/linux/file_clipboard_test.cpp viewer/linux/file_clipboard.cpp viewer/linux/plugin_platform.cpp viewer/linux/plugin_staging.cpp
     core/src/plugin_host.cpp proto/plugin_protocol.cpp)
 target_compile_features(linux_file_clipboard_test PRIVATE cxx_std_20)
 target_compile_options(linux_file_clipboard_test PRIVATE -Wall -Wextra -Wpedantic)

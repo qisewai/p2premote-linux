@@ -1009,6 +1009,7 @@ local function open_transfer_dialog()
     local initial_local = home.desktop or home.home or (roots[1] and roots[1].path) or ""
 
     local spec = {
+        file_transfer = true,
         title = "文件传输 · P2P Remote",
         width = 1020,
         height = 640,

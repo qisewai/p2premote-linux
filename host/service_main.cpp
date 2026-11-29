@@ -95,6 +95,13 @@ int RunUserPluginAgent(const std::filesystem::path& directory, const std::wstrin
     if (RestrictedHostAccount() || !std::wstring_view(pipe_name).starts_with(win_bridge_pipe_prefix) ||
         pipe_name.size() != win_bridge_pipe_prefix.size() + 64 ||
         pipe_name.find_first_not_of(L"0123456789abcdef", win_bridge_pipe_prefix.size()) != std::wstring::npos) return 1;
+    winrt::handle token;
+    DWORD session{};
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) || !session ||
+        session != WTSGetActiveConsoleSessionId() ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, token.put()) ||
+        !WinBridgeIsUnelevatedToken(token.get())) return 1;
+    token.close();
     const auto opened = CreateFileW(pipe_name.c_str(), win_bridge_client_access, 0, nullptr, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
     if (opened == INVALID_HANDLE_VALUE) return 1;

@@ -25,7 +25,7 @@ public:
 signals:
     void portForwardRequested();
     void dialogsChanged();
-    void dialogPresented();
+    void fileTransferPresented();
     void fileTransferUnavailable(const QString& message);
 
 private:

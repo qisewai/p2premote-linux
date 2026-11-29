@@ -41,15 +41,32 @@ public:
     }
 
     void DropDesktopFrames() {
+        DropIf(UserBridgeFrameNeedsUnlock);
+    }
+
+    template<class Reject>
+    void DropDesktopPackets(std::optional<std::string>& pending, const Reject& reject) {
+        const auto drop = [&](std::string_view frame) {
+            const auto packet = DecodePluginPacket(frame);
+            if (!packet || !UserSessionPluginNeedsUnlock(packet->id)) return false;
+            if (IsUserBridgeRequest(*packet)) reject(packet->id);
+            return true;
+        };
+        if (pending && drop(*pending)) pending.reset();
+        DropIf(drop);
+    }
+
+private:
+    template<class Predicate>
+    void DropIf(const Predicate& drop) {
         const std::lock_guard lock(mutex_);
         std::erase_if(frames_, [&](const auto& frame) {
-            if (!UserBridgeFrameNeedsUnlock(frame)) return false;
+            if (!drop(frame)) return false;
             size_ -= frame.size();
             return true;
         });
     }
 
-private:
     std::mutex mutex_;
     std::deque<std::string> frames_;
     std::size_t size_{};
@@ -62,6 +79,23 @@ public:
     void Add(std::string_view id, UserBridgeError reason) {
         if (auto reply = EncodeUserBridgeError(id, reason);
             reply && std::ranges::find(pending_, *reply) == pending_.end()) pending_.push_back(std::move(*reply));
+    }
+
+    void AddForLoaded(std::string_view ready, UserBridgeError reason) {
+        for (auto id : user_session_plugins) {
+            if (UserBridgeReadyContains(ready, id)) Add(id, reason);
+        }
+    }
+
+    void UpdateLoaded(std::optional<std::string>& current, std::string_view loaded) {
+        if (current) {
+            for (auto id : user_session_plugins) {
+                if (UserBridgeReadyContains(*current, id) && !UserBridgeReadyContains(loaded, id)) {
+                    Add(id, UserBridgeError::plugin_disabled);
+                }
+            }
+        }
+        current.emplace(loaded);
     }
 
     template<class Send>

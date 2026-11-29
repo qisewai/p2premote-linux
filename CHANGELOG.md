@@ -2,6 +2,12 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.4.0
+
+- Added file transfer and bidirectional text and file clipboard sharing to the Windows host service. Each remote connection uses an agent running as the signed-in console user.
+- File transfers now continue while a Linux X11 host or Windows host service is locked. Text and file clipboard sharing and keyboard state synchronization pause until the desktop is unlocked.
+- Improved cleanup for interrupted transfers and made the viewer show why a remote plugin is unavailable, including logout, a locked desktop, or a disabled plugin.
+
 ## 0.3.1
 
 - Fixed Linux desktop updates that closed the app without reopening it. Release packages now include the required libraries in the GUI directory so existing clients can restart after updating.

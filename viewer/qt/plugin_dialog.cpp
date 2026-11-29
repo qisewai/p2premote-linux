@@ -113,6 +113,7 @@ public:
           id_(id), on_event_(std::move(on_event)), on_closed_(std::move(on_closed)) {
         setAttribute(Qt::WA_DeleteOnClose);
         setObjectName(QStringLiteral("pluginDialog"));
+        setProperty("fileTransferDialog", spec.value(QStringLiteral("file_transfer")).toBool());
 
         const int min_w = std::clamp(spec.value(QStringLiteral("min_width")).toInt(520), 280, 1600);
         const int min_h = std::clamp(spec.value(QStringLiteral("min_height")).toInt(320), 180, 1000);
@@ -674,16 +675,18 @@ void PluginDialogManager::applyCommand(const p2p_ui_command& command) {
             },
             parent_window_);
         dialogs_[command.dialog_id] = dialog;
-        emit dialogPresented();
+        if (dialog->property("fileTransferDialog").toBool()) emit fileTransferPresented();
         dialog->show();
         dialog->raise();
         dialog->activateWindow();
     } else if (kind == QStringLiteral("update")) {
         if (const auto it = dialogs_.find(command.dialog_id); it != dialogs_.end() && it->second) {
             it->second->applyPatch(obj);
-            const auto error = obj.value(QStringLiteral("file_transfer_error")).toString();
-            if (!error.isEmpty()) emit fileTransferUnavailable(error);
-            if (obj.value(QStringLiteral("activate")).toBool()) emit dialogPresented();
+            if (it->second->property("fileTransferDialog").toBool()) {
+                const auto error = obj.value(QStringLiteral("file_transfer_error")).toString();
+                if (!error.isEmpty()) emit fileTransferUnavailable(error);
+                if (obj.value(QStringLiteral("activate")).toBool()) emit fileTransferPresented();
+            }
         }
     }
 }

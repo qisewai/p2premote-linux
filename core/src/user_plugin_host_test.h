@@ -46,9 +46,13 @@ inline void TestFileTransferUnavailable(const std::filesystem::path& packages, c
         })) throw std::runtime_error("File transfer plugin did not register a viewer menu");
 
         viewer.Invoke(menu_id);
+        bool transfer_dialog{};
         if (!wait(1s, [&] {
             for (const auto& command : viewer.TakeUiCommands()) {
-                if (command.kind == "update" && command.json.find("\"file_transfer_error\"") != std::string::npos &&
+                if (command.kind == "open" && command.json.find("\"file_transfer\":true") != std::string::npos) {
+                    transfer_dialog = true;
+                }
+                if (transfer_dialog && command.kind == "update" && command.json.find("\"file_transfer_error\"") != std::string::npos &&
                     command.json.find(test.message) != std::string::npos) return true;
             }
             return false;

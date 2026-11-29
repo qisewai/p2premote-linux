@@ -733,14 +733,22 @@ void TestFileTransfer(const std::filesystem::path& root) {
 
     std::unique_ptr<PluginHost> host;
     std::unique_ptr<PluginHost> viewer;
+    WireLog interrupted;
+    std::atomic_bool lock_on_upload{true};
     host = std::make_unique<PluginHost>(true, [&](std::string_view frame) {
+        if (const auto packet = DecodePluginPacket(frame); packet && packet->id == "file-transfer" &&
+            (packet->type == "up_ok" || packet->type == "up_ack") &&
+            packet->payload.find("\"id\":127") != std::string_view::npos) interrupted.Send(frame);
         if (viewer) viewer->Receive(frame);
         return true;
     }, fixture.root, PluginHost::Notify{}, config);
     viewer = std::make_unique<PluginHost>(false, [&](std::string_view frame) {
         if (host) {
+            const auto packet = DecodePluginPacket(frame);
+            if (packet && packet->id == "file-transfer" &&
+                packet->type == "up_data" && lock_on_upload.exchange(false)) host->SetDesktopUnlocked(false);
             // Keep the requested download window below the ACK batch size for the entire transfer.
-            if (const auto packet = DecodePluginPacket(frame); packet && packet->id == "file-transfer" &&
+            if (packet && packet->id == "file-transfer" &&
                     (packet->type == "dn_open" || packet->type == "dn_pace" || packet->type == "dn_ack")) {
                 std::string payload(packet->payload);
                 if (const auto field = payload.find("\"win\":"); field != std::string::npos) {
@@ -832,6 +840,7 @@ void TestFileTransfer(const std::filesystem::path& root) {
     }), "Upload of binary and empty files failed");
     Check(ReadBinaryFile(remote_dir / "sample_up.bin") == up_bytes, "Uploaded binary content mismatch");
     Check(ReadBinaryFile(remote_dir / "empty.bin").empty(), "Uploaded empty file mismatch");
+    Check(!lock_on_upload.load(), "Desktop did not lock during upload");
 
     // 6. Download a 180 KiB binary file from Host -> Viewer under simulated 4% video loss
     //    to verify automatic video-loss-aware dynamic pacing + end-to-end SHA-256 verification.
@@ -847,9 +856,20 @@ void TestFileTransfer(const std::filesystem::path& root) {
     }), "Download of binary file failed");
     Check(ReadBinaryFile(local_dir / "sample_down.bin") == down_bytes, "Downloaded binary content mismatch");
 
-    // 7. Stop and verify clean close command + zero leftover .p2ptmp files.
+    // 7. End the locked session after writing part of another upload.
+    Deliver(*host, {"file-transfer", "up_open",
+        "{\"id\":127,\"dir\":" + JsonEscape(remote_str) + ",\"name\":\"interrupted.bin\",\"size\":65536}"});
+    Check(interrupted.WaitForType("file-transfer", "up_ok").has_value(), "Interrupted upload did not open a file");
+    std::string part(25, '\0');
+    part[0] = 127;
+    Deliver(*host, {"file-transfer", "up_data", part});
+    Check(interrupted.WaitForType("file-transfer", "up_ack").has_value(), "Interrupted upload did not write data");
     viewer->Stop();
     host->Stop();
+    Check(!std::filesystem::exists(remote_dir / "interrupted.bin") &&
+        std::ranges::none_of(std::filesystem::directory_iterator(remote_dir), [](const auto& entry) {
+            return entry.path().filename().native().starts_with(L".p2ptmp.");
+        }), "Stopping the host left an interrupted upload on disk");
     bool ft_closed{};
     for (const auto& cmd : viewer->TakeUiCommands()) {
         if (cmd.dialog_id == ft_dlg && cmd.kind == "close") ft_closed = true;

@@ -27,7 +27,7 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
     if (!driver_->handle()) error_ = QString::fromUtf8(p2p_last_error_utf8());
     dialogs_ = std::make_unique<PluginDialogManager>(owner, this);
     connect(dialogs_.get(), &PluginDialogManager::portForwardRequested, this, &DeviceSession::openPortForward);
-    connect(dialogs_.get(), &PluginDialogManager::dialogPresented, this, [this] {
+    connect(dialogs_.get(), &PluginDialogManager::fileTransferPresented, this, [this] {
         if (file_request_ && file_request_->invoked) finishFileRequest();
     });
     connect(dialogs_.get(), &PluginDialogManager::fileTransferUnavailable, this, [this](const QString& message) {

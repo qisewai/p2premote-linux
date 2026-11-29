@@ -113,7 +113,7 @@ void runFusermountLazy(const std::string& mountpoint) noexcept {
     }
 }
 
-void cleanupStaleMounts() noexcept {
+void cleanupStaleMounts(pid_t exited_agent = 0) {
     const pid_t self = ::getpid();
     for (const auto& base : candidateMountBases()) {
         DIR* dir = ::opendir(base.c_str());
@@ -127,6 +127,7 @@ void cleanupStaleMounts() noexcept {
             pid_t owner{};
             const auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + dash, owner);
             if (ec != std::errc{} || ptr != rest.data() + dash || owner <= 0 || owner == self) continue;
+            if (exited_agent && owner != exited_agent) continue;
             if (::kill(owner, 0) == -1 && errno == ESRCH) {
                 const auto full = base + "/" + std::string(name);
                 if (::rmdir(full.c_str()) != 0) {
@@ -655,6 +656,10 @@ void initializePluginClipboard(bool monitor) {
     clipboard_state = state;
     QObject::connect(clipboard, &QClipboard::dataChanged, clipboard, [state] { readClipboard(*state); });
     readClipboard(*state);
+}
+
+void cleanupExitedPluginClipboard(pid_t pid) {
+    if (pid > 0) cleanupStaleMounts(pid);
 }
 
 ClipboardBridge::ClipboardBridge()
