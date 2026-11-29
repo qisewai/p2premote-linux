@@ -212,7 +212,7 @@ Viewer 状态栏显示「直写上屏」时，GPU 在一次视频处理操作里
 
 Windows Host 使用 DXGI Desktop Duplication 采集桌面。获准的视频会话开始采集前会唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若连接后迟迟未收到首帧，主控端会显示提示并继续等待画面。
 
-局域网直连会根据采集画面的变化发送视频。Host 在 GPU 上比较相邻采集帧，变化后的首帧立即进入编码，大幅变化后最多再提交 6 张重复帧以细化画质。画面静止时约每秒刷新一次，Viewer 会保留最近一帧。Host 的 `--fixed-cadence` 可恢复原先的提交策略和 H.264 GOP 配置，用于对照。
+局域网直连和云端会话会根据采集画面的变化发送视频。被控端立即提交新画面。画面停止变化约 100 ms 后，被控端用缓存的 NV12 源图像继续编码，最多补 36 帧，目标间隔 33 ms，让文字和细线在滚动停止后逐步变清晰。期间出现新画面会立即替换缓存。持续静止时，补帧结束后恢复到约每秒刷新一次。Windows 前台采集和服务采集都支持这一策略。Host 的 `--fixed-cadence` 可用于对照。
 
 使用 `--latency-trace` 时，`h264_gop` 记录驱动接受的 GOP 帧数，`h264_encoded` 的位 0 表示实际 IDR、位 1 表示 WebRTC 请求了关键帧。Viewer 的 `h264_decode_input` 与 `frame_present_submitted` 使用同一个 RTP 时间戳，可对齐关键帧和呈现时间。进行静止画质对照时，让全屏静态图覆盖被控端的状态栏、系统时钟和其他会更新的界面。
 
@@ -234,6 +234,8 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 持续滚动的回归测试可运行 `out\build\windows-x64-qt\idle_scroll_test.exe --continuous`。它以 1080p、60 fps 和 8 Mbps 视频预算在本机传输滚动的文字与图像，预热后记录 8 秒。输出中的 `max_submit_gap_ms` 是发送端最长提交间隔，`max_update_gap_ms` 是主控端取得的相邻解码画面之间的最长间隔。该测试要求至少取得 440 帧且最长更新间隔小于 100 ms，同时比对两端的 RTP 码率统计。若发送机自身未能按时提交，会单独报告计时无效。
 
 运行 `idle_scroll_test.exe --encoder-backlog` 可检查编码积压时的拖动回显。测试短暂阻塞 GPU，同时提交多个位置不同的画面，释放 GPU 后验证主控能收到最后一个位置。
+
+运行 `idle_scroll_test.exe --static-detail` 可检查静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和补帧结束时的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
 
 ## 公网连接测试
 

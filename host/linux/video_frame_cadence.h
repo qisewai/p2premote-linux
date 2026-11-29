@@ -1,6 +1,7 @@
 #pragma once
 
 #include "video_frame_conversion.h"
+#include "video_refinement.h"
 
 #include <chrono>
 #include <cstring>
@@ -34,12 +35,11 @@ public:
             output_width_ = width;
             output_height_ = height;
             pending_ = true;
-            refinements_ = 4;
+            refinements_ = video_refinement_frames;
             return FrameSubmission::convert;
         }
 
-        // Match the Windows timing for post-motion refinement and idle refresh.
-        const auto interval = refinements_ ? std::chrono::microseconds(1'000'000 / 15) : std::chrono::milliseconds(900);
+        const auto interval = VideoRepeatInterval(refinements_);
         return pending_ || now - last_submission_ >= interval ? FrameSubmission::repeat : FrameSubmission::skip;
     }
 

@@ -218,9 +218,10 @@ void CheckVideoCadence() {
     // Retry a prepared frame immediately if send_video did not accept it.
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
     cadence.Submitted(now);
-    for (int i = 0; i < 4; ++i) {
-        Check(cadence.Next(frame, 2, 2, now + 66ms) == FrameSubmission::skip);
-        now += 67ms;
+    for (unsigned remaining = p2premote::video_refinement_frames; remaining; --remaining) {
+        const auto interval = p2premote::VideoRepeatInterval(remaining);
+        Check(cadence.Next(frame, 2, 2, now + interval - 1ms) == FrameSubmission::skip);
+        now += interval;
         Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
         cadence.Submitted(now);
     }

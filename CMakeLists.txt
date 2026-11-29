@@ -190,12 +190,13 @@ target_compile_options(idle_scroll_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_dependencies(idle_scroll_test p2premote_minirtc_runtime)
 add_test(NAME idle_scroll_test COMMAND idle_scroll_test)
 add_test(NAME continuous_scroll_test COMMAND idle_scroll_test --continuous)
+add_test(NAME static_detail_test COMMAND idle_scroll_test --static-detail)
 add_test(NAME encoder_backlog_test COMMAND idle_scroll_test --encoder-backlog)
 add_test(NAME diagnostics_transport_test COMMAND idle_scroll_test --diagnostics-only)
 add_test(NAME lan_video_test COMMAND idle_scroll_test --lan-video)
 set_tests_properties(lan_video_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 18)
 set_tests_properties(diagnostics_transport_test PROPERTIES LABELS "loopback" TIMEOUT 12)
-set_tests_properties(idle_scroll_test continuous_scroll_test encoder_backlog_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 60
+set_tests_properties(idle_scroll_test continuous_scroll_test static_detail_test encoder_backlog_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 60
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 
 add_executable(desktop_client_test host/desktop_client_test.cpp host/desktop_client.cpp)

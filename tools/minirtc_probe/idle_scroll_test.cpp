@@ -2,6 +2,7 @@
 #include "direct_signal.h"
 #include "minirtc_call.h"
 #include "qpc.h"
+#include "video_refinement.h"
 
 #include <winrt/Windows.Data.Json.h>
 #include <d3d11_4.h>
@@ -67,7 +68,7 @@ Nv12Frame MakeFrame(ID3D11Device* device, int marker) {
     return Upload(device, pixels);
 }
 
-std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device) {
+std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr) {
     // A seamless 512-row document with fine text and a shaded image. Prepare
     // textures before timing so generating the workload cannot stall the sender.
     std::vector<std::uint8_t> document(512 * width, 235);
@@ -87,15 +88,20 @@ std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device) {
         for (unsigned y = 0; y < height; ++y) {
             std::copy_n(document.data() + ((y + phase * 16) % 512) * width, width, pixels.data() + y * width);
         }
+        // Mark the final page so quality measurements exclude queued motion frames.
+        if (final_pixels) {
+            const std::uint8_t marker = phase == 31 ? 220 : 32;
+            for (unsigned y = 0; y < 32; ++y) std::fill_n(pixels.data() + y * width, 32, marker);
+            if (phase == 31) *final_pixels = pixels;
+        }
         frames.push_back(Upload(device, pixels));
     }
     return frames;
 }
 
-bool Matches(const DecodedFrame& frame, int expected) {
+const std::uint8_t* ReadLuma(const DecodedFrame& frame, std::vector<std::uint8_t>& readback, int& stride) {
     const auto* y = frame.y_plane;
-    int stride = frame.stride_y;
-    std::vector<std::uint8_t> readback;
+    stride = frame.stride_y;
     if (!y && frame.copy_to_nv12) {
         readback.resize(static_cast<size_t>(frame.width) * frame.height * 3 / 2);
         if (frame.copy_to_nv12(frame.owner.get(), readback.data(), readback.size()) != 0)
@@ -103,6 +109,13 @@ bool Matches(const DecodedFrame& frame, int expected) {
         y = readback.data();
         stride = frame.width;
     }
+    return y;
+}
+
+bool Matches(const DecodedFrame& frame, int expected) {
+    std::vector<std::uint8_t> readback;
+    int stride{};
+    const auto* y = ReadLuma(frame, readback, stride);
     return y && std::abs(y[(frame.height / 8) * stride + frame.width / 8] - expected) < 20;
 }
 
@@ -209,6 +222,54 @@ int CheckEncoderBacklog(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& vi
     throw std::runtime_error("Timed out waiting for the newest frame after GPU stall");
 }
 
+int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump) {
+    std::vector<std::uint8_t> reference;
+    const auto pages = ScrollingPage(device, &reference);
+    if (!host.SetVideoBitrate(2'000'000)) throw std::runtime_error("Cannot set test bitrate");
+    for (unsigned i = 0; i < 90; ++i) {
+        host.Submit(pages[i % 31]);
+        std::this_thread::sleep_for(16ms);
+        pump();
+        viewer.TakeFrame();
+    }
+    const auto measure = [&]() {
+        const auto deadline = Clock::now() + 1s;
+        while (Clock::now() < deadline) {
+            pump();
+            if (const auto frame = viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
+                std::vector<std::uint8_t> readback;
+                int stride{};
+                const auto* y = ReadLuma(*frame, readback, stride);
+                if (y && y[16 * stride + 16] > 180) {
+                    double squared_error{};
+                    for (unsigned row = 0; row < height; ++row) {
+                        for (unsigned x = 100; x < 1370; ++x) {
+                            const int delta = y[row * stride + x] - reference[row * width + x];
+                            squared_error += delta * delta;
+                        }
+                    }
+                    return 10 * std::log10(255.0 * 255 * 1270 * height / std::max(1.0, squared_error));
+                }
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        throw std::runtime_error("Final page was not decoded");
+    };
+    host.Submit(pages.back());
+    const double first = measure();
+    auto due = Clock::now();
+    for (unsigned remaining = video_refinement_frames; remaining; --remaining) {
+        due += VideoRepeatInterval(remaining);
+        std::this_thread::sleep_until(due);
+        pump();
+        host.Submit(pages.back());
+    }
+    std::this_thread::sleep_for(150ms);
+    const double final = measure();
+    std::printf("Static text luma PSNR: first %.2f dB, refined %.2f dB\n", first, final);
+    return final >= first + 1.0 || (first >= 40 && final >= 40) ? 0 : 1;
+}
+
 int Run(std::string_view mode) {
     winrt::com_ptr<ID3D11Device> device;
     try {
@@ -237,6 +298,7 @@ int Run(std::string_view mode) {
     }
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
+    if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
     if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
@@ -380,8 +442,8 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
-                mode != "--lan-video") {
-            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video]");
+                mode != "--lan-video" && mode != "--static-detail") {
+            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();
