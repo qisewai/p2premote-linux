@@ -1,4 +1,5 @@
 #include "linux_h264.h"
+#include "still_picture.h"
 
 #include <libyuv.h>
 
@@ -151,36 +152,51 @@ class LinuxH264Decoder final : public MediaCodec {
         continue;
       }
 
-      const size_t y_size = static_cast<size_t>(width) * height;
-      const size_t nv12_size = y_size + y_size / 2;
-      if (nv12_.size() != nv12_size) nv12_.resize(nv12_size);
-
-      uint8_t* dst_y = nv12_.data();
-      uint8_t* dst_uv = dst_y + y_size;
-      if (cpu->format == AV_PIX_FMT_NV12) {
-        libyuv::CopyPlane(cpu->data[0], cpu->linesize[0], dst_y, width, width,
-                          height);
-        libyuv::CopyPlane(cpu->data[1], cpu->linesize[1], dst_uv, width, width,
-                          height / 2);
-      } else if (cpu->format == AV_PIX_FMT_YUV420P ||
-                 cpu->format == AV_PIX_FMT_YUVJ420P) {
-        libyuv::I420ToNV12(cpu->data[0], cpu->linesize[0], cpu->data[1],
-                           cpu->linesize[1], cpu->data[2], cpu->linesize[2],
-                           dst_y, width, dst_uv, width, width, height);
-      } else {
-        av_frame_unref(frame_);
-        LOG_WARN("Unsupported decoded pixel format: {}", cpu->format);
-        return -1;
+      StillPicture still{};
+      // FFmpeg associates unregistered SEI with the output picture even when
+      // the decoder buffers or reorders packets.
+      for (int i = 0; i < frame_->nb_side_data; ++i) {
+        const auto* side = frame_->side_data[i];
+        if (side->type == AV_FRAME_DATA_SEI_UNREGISTERED) {
+          still = ParseStillPayload(side->data, side->size);
+          if (still.capture) break;
+        }
       }
+      const bool keep = decoded_frame_ && decoded_frame_->Width() == static_cast<unsigned>(width) &&
+          decoded_frame_->Height() == static_cast<unsigned>(height) && KeepDisplayedStill(displayed_still_, still);
+      if (!keep) {
+        const size_t y_size = static_cast<size_t>(width) * height;
+        const size_t nv12_size = y_size + y_size / 2;
+        if (nv12_.size() != nv12_size) nv12_.resize(nv12_size);
 
-      if (!decoded_frame_ ||
-          decoded_frame_->Width() != static_cast<uint32_t>(width) ||
-          decoded_frame_->Height() != static_cast<uint32_t>(height)) {
-        decoded_frame_ = std::make_unique<DecodedFrame>(
-            nv12_size, static_cast<uint32_t>(width),
-            static_cast<uint32_t>(height));
+        uint8_t* dst_y = nv12_.data();
+        uint8_t* dst_uv = dst_y + y_size;
+        if (cpu->format == AV_PIX_FMT_NV12) {
+          libyuv::CopyPlane(cpu->data[0], cpu->linesize[0], dst_y, width, width,
+                            height);
+          libyuv::CopyPlane(cpu->data[1], cpu->linesize[1], dst_uv, width, width,
+                            height / 2);
+        } else if (cpu->format == AV_PIX_FMT_YUV420P ||
+                   cpu->format == AV_PIX_FMT_YUVJ420P) {
+          libyuv::I420ToNV12(cpu->data[0], cpu->linesize[0], cpu->data[1],
+                             cpu->linesize[1], cpu->data[2], cpu->linesize[2],
+                             dst_y, width, dst_uv, width, width, height);
+        } else {
+          av_frame_unref(frame_);
+          LOG_WARN("Unsupported decoded pixel format: {}", cpu->format);
+          return -1;
+        }
+
+        if (!decoded_frame_ ||
+            decoded_frame_->Width() != static_cast<uint32_t>(width) ||
+            decoded_frame_->Height() != static_cast<uint32_t>(height)) {
+          decoded_frame_ = std::make_unique<DecodedFrame>(
+              nv12_size, static_cast<uint32_t>(width),
+              static_cast<uint32_t>(height));
+        }
+        decoded_frame_->UpdateBuffer(nv12_.data(), nv12_size);
+        displayed_still_ = still;
       }
-      decoded_frame_->UpdateBuffer(nv12_.data(), nv12_size);
       decoded_frame_->SetWidth(static_cast<uint32_t>(width));
       decoded_frame_->SetHeight(static_cast<uint32_t>(height));
       decoded_frame_->SetDecodedWidth(static_cast<uint32_t>(width));
@@ -203,6 +219,7 @@ class LinuxH264Decoder final : public MediaCodec {
 
  private:
   std::shared_ptr<SystemClock> clock_;
+  StillPicture displayed_still_{};
   bool hardware_acceleration_{};
   bool using_vaapi_{};
   AVBufferRef* hw_device_{};

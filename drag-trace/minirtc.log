@@ -1,0 +1,59 @@
+[2026-11-24 21:09:30.313] [minirtc] [info] Logger initialized: path=E:\2026\p2premote\drag-trace/minirtc.log
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:293] Read config success, use configure file [false]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:296] Signal server ip [] port [0]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:299] Hardware accelerated codec [ON]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:301] Native video output [OFF]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:302] Video format [H.264]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:303] Video frame rate [60 fps]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:306] Video degradation preference [maintain_resolution]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:310] Video content type [screen_content]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:311] TURN mode [auto_udp_tcp]
+[2026-11-24 21:09:30.313] [minirtc] [info] [peer_connection.cpp:409] [host] Init finish
+[2026-11-24 21:09:30.314] [minirtc] [info] [peer_connection.cpp:1186] Login success with id [host]
+[2026-11-24 21:09:30.487] [minirtc] [info] [peer_connection.cpp:1130] Using per-connection ICE configuration [1795526370], endpoints [3], expires [1795526370]
+[2026-11-24 21:09:30.488] [minirtc] [info] [minirtc_connection.cpp:232] [host] Receive notification: user id [viewer] join transmission
+[2026-11-24 21:09:30.489] [minirtc] [info] [ice_agent.cpp:233] Nice agent init with [trickle ice|true], [reliable mode|false], [nomination|regular], [renomination|true], [consent freshness|true], [turn mode|auto_udp_tcp]
+[2026-11-24 21:09:30.589] [minirtc] [info] [ice_transport.cpp:1084] [host->viewer] send offer
+[2026-11-24 21:09:30.957] [minirtc] [info] [peer_connection.cpp:1334] [host] receive answer from [viewer]
+[2026-11-24 21:09:30.958] [minirtc] [info] [ice_transport.cpp:1641] negotiated video pt [96]
+[2026-11-24 21:09:30.958] [minirtc] [info] [ice_transport.cpp:1701] negotiated audio pt [111]
+[2026-11-24 21:09:30.958] [minirtc] [info] [ice_transport.cpp:1761] negotiated data pt [120]
+[2026-11-24 21:09:31.019] [minirtc] [info] [ice_transport_controller.cpp:3021] Use video encoder [Media Foundation H.264 (hardware)]
+[2026-11-24 21:09:31.019] [minirtc] [info] [ice_transport_controller.cpp:3035] Use audio encoder [Opus]
+[2026-11-24 21:09:31.020] [minirtc] [info] [ice_transport_controller.cpp:3073] Use video decoder [OpenH264]
+[2026-11-24 21:09:31.020] [minirtc] [info] [ice_transport_controller.cpp:3084] Create audio decoder [Opus] finish
+[2026-11-24 21:09:31.022] [minirtc] [info] [pacing_controller.cc:106] PacedSender paused.
+[2026-11-24 21:09:31.053] [minirtc] [info] [delay_based_bwe.cc:251] BWE Setting start bitrate to: 2500 kbps
+[2026-11-24 21:09:31.071] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: gathering
+[2026-11-24 21:09:31.077] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: connecting
+[2026-11-24 21:09:31.239] [minirtc] [info] [ice_agent.cpp:1176] DTLS handshake started, awaiting peer packets...
+[2026-11-24 21:09:31.239] [minirtc] [info] [ice_transport.cpp:542] selected ICE path local=host/udp [address-1]:50363 remote=host/udp [address-2]:50815
+[2026-11-24 21:09:31.239] [minirtc] [info] [ice_transport.cpp:562] Traversal using p2p
+[2026-11-24 21:09:31.239] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: connected
+[2026-11-24 21:09:31.239] [minirtc] [info] [minirtc_connection.cpp:47] Ice connected
+[2026-11-24 21:09:31.250] [minirtc] [info] [ice_agent.cpp:1518] DTLS peer fingerprint verified
+[2026-11-24 21:09:31.250] [minirtc] [info] [ice_transport.cpp:595] DTLS handshake done
+[2026-11-24 21:09:31.650] [minirtc] [info] [ice_agent.cpp:812] ICE STUN sample base=1/1/[address-3]:50357 server=[address-4]:3478 mapped=[address-5]:8807 sequence=1 samples=1 mapping=insufficient-samples port_pattern=unknown step=0
+[2026-11-24 21:09:31.671] [minirtc] [info] [ice_agent.cpp:812] ICE STUN sample base=1/1/[address-1]:50363 server=[address-4]:3478 mapped=[address-5]:8808 sequence=2 samples=1 mapping=insufficient-samples port_pattern=unknown step=0
+[2026-11-24 21:09:33.169] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: ready
+[2026-11-24 21:09:33.169] [minirtc] [info] [minirtc_connection.cpp:51] Ice ready
+[2026-11-24 21:09:33.169] [minirtc] [info] [pacing_controller.cc:115] PacedSender resumed.
+[2026-11-24 21:09:33.190] [minirtc] [info] [windows_h264.cpp:412] Hardware H.264 encoder produced a frame from D3D11 NV12 input
+[2026-11-24 21:09:33.659] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: connected
+[2026-11-24 21:09:33.659] [minirtc] [info] [ice_transport.cpp:441] [host->viewer] ICE recheck entered [connected]; retaining established media path
+[2026-11-24 21:09:33.659] [minirtc] [info] [minirtc_connection.cpp:47] Ice connected
+[2026-11-24 21:09:33.660] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: ready
+[2026-11-24 21:09:33.660] [minirtc] [info] [minirtc_connection.cpp:51] Ice ready
+[2026-11-24 21:09:34.038] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: connected
+[2026-11-24 21:09:34.038] [minirtc] [info] [ice_transport.cpp:441] [host->viewer] ICE recheck entered [connected]; retaining established media path
+[2026-11-24 21:09:34.038] [minirtc] [info] [minirtc_connection.cpp:47] Ice connected
+[2026-11-24 21:09:34.038] [minirtc] [info] [ice_transport.cpp:495] [host->viewer] gather_done host=21 srflx=4 relay=1
+[2026-11-24 21:09:34.044] [minirtc] [info] [ice_transport.cpp:416] [host->viewer] state_change: ready
+[2026-11-24 21:09:34.044] [minirtc] [info] [minirtc_connection.cpp:51] Ice ready
+[2026-11-24 21:09:36.120] [minirtc] [info] [ice_transport_controller.cpp:3620] Freeze resolution for static content: channel=desktop
+[2026-11-24 21:11:42.046] [minirtc] [info] [peer_connection.cpp:791] [host] Clear [1] peer connection(s), reason=[destroy peer connection]
+[2026-11-24 21:11:42.046] [minirtc] [info] [ice_transport.cpp:895] [host->viewer] Destroy ice transmission
+[2026-11-24 21:11:42.046] [minirtc] [info] [minirtc_connection.cpp:57] Ice closed
+[2026-11-24 21:11:42.158] [minirtc] [info] [peer_connection.cpp:612] Close websocket
+[2026-11-24 21:11:42.158] [minirtc] [info] [ws_client.cpp:45] WebSocket shutdown started
+[2026-11-24 21:11:42.158] [minirtc] [info] [ws_client.cpp:94] WebSocket shutdown completed

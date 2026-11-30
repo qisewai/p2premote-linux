@@ -47,7 +47,7 @@ index d151b7f..9d4c6c4 100644
 -    if (task_queue_encode_->PendingTasks() > (resume_desktop ? 1 : 0)) {
 +    // A new native capture can replace the one queued for this stream. Other
 +    // captures keep the existing backlog limit before copying any pixels.
-+    if (!pending && task_queue_encode_->PendingTasks() > (resume_desktop ? 1 : 0)) {
++    if (!replaceable && task_queue_encode_->PendingTasks() > (resume_desktop ? 1 : 0)) {
        context->encode_queue_dropped_frame_total.fetch_add(
            1, std::memory_order_relaxed);
        return 0;

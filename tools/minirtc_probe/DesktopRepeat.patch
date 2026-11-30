@@ -1,0 +1,112 @@
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -890,6 +890,10 @@
+       context->recovery_downscale_height = 0;
+       context->recovery_downscale_until_ms = 0;
+       context->recovery_healthy_since_ms = 0;
++      context->previous_desktop_input.Reset();
++      context->previous_cpu_input.Clear();
++      context->repeated_desktop_input = false;
++      context->restored_for_static_input = false;
+       context->last_capture_submit_ms = 0;
+       context->slow_capture_streak = 0;
+       context->last_fir_ms = 0;
+@@ -921,6 +925,28 @@
+                                          ? now_ms - context->last_capture_submit_ms
+                                          : 0;
+       context->last_capture_submit_ms = now_ms;
++      bool known_surface = false;
++      bool repeated = false;
++#if defined(_WIN32)
++      const auto* previous = context->previous_desktop_input.Get();
++      known_surface = native_frame && native_frame->type == MiniRtcNativeVideoFrameD3d11Nv12;
++      repeated = known_surface && previous &&
++          previous->payload.d3d11_nv12.texture == native_frame->payload.d3d11_nv12.texture &&
++          previous->payload.d3d11_nv12.subresource == native_frame->payload.d3d11_nv12.subresource;
++#endif
++      if (!native_frame && raw_frame.Buffer()) {
++        known_surface = true;
++        repeated = context->previous_cpu_input.Observe(raw_frame);
++      } else {
++        context->previous_cpu_input.Clear();
++      }
++      const bool resumed_after_restore = !repeated && context->restored_for_static_input;
++      if (!repeated) {
++        context->restored_for_static_input = false;
++        context->previous_desktop_input = NativeVideoFrameRef(known_surface ? native_frame : nullptr);
++        context->last_desktop_change_ms = now_ms;
++      }
++      context->repeated_desktop_input = repeated && now_ms - context->last_desktop_change_ms >= 300;
+       if (capture_gap_ms >= 90) {
+         ++context->slow_capture_streak;
+       } else {
+@@ -943,7 +969,7 @@
+       const bool is_relay = relay_path_state_.load(std::memory_order_acquire) == 1;
+       const int64_t queue_ms = paced_sender_ ? paced_sender_->OldestPacketWaitTime().ms() : 0;
+ 
+-      if (force_i_frame && media_bps > 0 && media_bps < 1'400'000 &&
++      if ((force_i_frame || resumed_after_restore) && !context->repeated_desktop_input && media_bps > 0 && media_bps < 1'400'000 &&
+           (is_relay || loss_ratio >= 0.02f || context->recent_fir_count >= 2)) {
+         const auto [rw, rh] = ChooseRecoveryDownscaleSize(source_width, source_height, media_bps);
+         if (rw < source_width || rh < source_height) {
+@@ -963,7 +989,7 @@
+       } else if (context->recovery_downscale_active) {
+         const bool no_recent_fir = context->last_fir_ms <= 0 || now_ms - context->last_fir_ms >= 1500;
+         const bool queue_clear = queue_ms < 40;
+-        const bool static_ready = context->slow_capture_streak >= 3 && queue_clear && no_recent_fir;
++        const bool static_ready = queue_clear && no_recent_fir && (known_surface ? context->repeated_desktop_input : context->slow_capture_streak >= 3);
+         const bool bw_healthy = media_bps >= 1'600'000 && loss_ratio < 0.08f && queue_clear && no_recent_fir;
+         if (bw_healthy) {
+           if (!context->recovery_healthy_since_ms) context->recovery_healthy_since_ms = now_ms;
+@@ -972,6 +998,7 @@
+         }
+         if (now_ms >= context->recovery_downscale_until_ms &&
+             (static_ready || (bw_healthy && now_ms - context->recovery_healthy_since_ms >= 1500))) {
++          context->restored_for_static_input = known_surface && static_ready;
+           context->recovery_downscale_active = false;
+           context->recovery_downscale_width = 0;
+           context->recovery_downscale_height = 0;
+@@ -2297,7 +2324,7 @@
+                  channel_name, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+                  encoded_frame.Size(), media_bps, serialize_ms,
+                  context->recovery_downscale_active ? 1 : 0);
+-        if (serialize_ms > 350 && context->slow_capture_streak < 3 && (is_relay || loss_ratio >= 0.02f) &&
++        if (serialize_ms > 350 && !context->repeated_desktop_input && context->slow_capture_streak < 3 && (is_relay || loss_ratio >= 0.02f) &&
+             context->source_width > 0 && context->source_height > 0) {
+           const auto [rw, rh] = ChooseRecoveryDownscaleSize(
+               context->source_width, context->source_height, media_bps);
+@@ -3132,6 +3159,10 @@
+       context->recovery_downscale_height = 0;
+       context->recovery_downscale_until_ms = 0;
+       context->recovery_healthy_since_ms = 0;
++      context->previous_desktop_input.Reset();
++      context->previous_cpu_input.Clear();
++      context->repeated_desktop_input = false;
++      context->restored_for_static_input = false;
+       context->last_capture_submit_ms = 0;
+       context->slow_capture_streak = 0;
+       context->last_fir_ms = 0;
+diff --git a/src/transport/ice_transport_controller.h b/src/transport/ice_transport_controller.h
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -32,6 +32,7 @@
+ #include "ice_agent.h"
+ #include "media_channel.h"
+ #include "media_codec.h"
++#include "cpu_still_capture.h"
+ #include "paced_sender.h"
+ #include "srtp_engine.h"
+ #include "task_queue.h"
+@@ -251,6 +252,11 @@
+     int64_t recovery_healthy_since_ms = 0;
+     int64_t last_capture_submit_ms = 0;
+     int slow_capture_streak = 0;
++    CpuStillCapture previous_cpu_input;
++    NativeVideoFrameRef previous_desktop_input;
++    int64_t last_desktop_change_ms = 0;
++    bool repeated_desktop_input = false;
++    bool restored_for_static_input = false;
+     int64_t last_fir_ms = 0;
+     int recent_fir_count = 0;
+     int64_t last_keyframe_encoded_ms = 0;

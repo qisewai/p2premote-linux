@@ -177,8 +177,12 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
     params.on_signal_status = [](SignalStatus, const char*, size_t, void*) {};
     params.on_signal_message = [](const char*, size_t, void*) {};
     params.on_connection_status = ConnectionStatusCb;
-    params.on_net_status_report = [](const char*, size_t, TraversalMode, const MiniRtcNetTrafficStats*,
-                                     const char*, size_t, void*) {};
+    relay_path_.store(turn == TurnForceUdp || turn == TurnForceTcp);
+    params.on_net_status_report = [](const char*, size_t, TraversalMode mode, const MiniRtcNetTrafficStats* stats,
+                                     const char*, size_t, void* ctx) {
+        if (stats && mode != UnknownMode && stats->selected_path != MiniRtcNetTrafficStats::Path::Unknown)
+            static_cast<LinuxHostSession*>(ctx)->relay_path_.store(stats->selected_path == MiniRtcNetTrafficStats::Path::Relay);
+    };
     params.on_receive_video_frame = [](const MiniRtcVideoFrame*, const char*, size_t, const char*, size_t, void*) {};
     params.on_receive_data_buffer = DataCb;
 
@@ -483,7 +487,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             dst_h &= ~1;
 
             const auto submission = dst_w >= 64 && dst_h >= 64
-                ? cadence.Next(*frame, dst_w, dst_h, tick_start) : FrameSubmission::skip;
+                ? cadence.Next(*frame, dst_w, dst_h, tick_start, relay_path_.load()) : FrameSubmission::skip;
             const bool converted = submission != FrameSubmission::convert || nv12_.Convert(*frame, dst_w, dst_h);
             if (!converted) cadence.Reset();
             if (converted && submission != FrameSubmission::skip) {

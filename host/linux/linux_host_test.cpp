@@ -236,6 +236,18 @@ void CheckVideoCadence() {
     cadence.Submitted(now + 66ms);
     cadence.Reset();
     Check(cadence.Next(frame, 4, 4, now + 67ms) == FrameSubmission::convert);
+    cadence.Reset();
+    // ICE reports TURN after the static frame has already been submitted.
+    Check(cadence.Next(frame, 2, 2, now, false) == FrameSubmission::convert);
+    cadence.Submitted(now);
+    for (unsigned remaining = p2premote::VideoRefinementFrames(true); remaining; --remaining) {
+        const auto interval = p2premote::VideoRepeatInterval(remaining, true);
+        Check(cadence.Next(frame, 2, 2, now + interval - 1ms, true) == FrameSubmission::skip);
+        now += interval;
+        Check(cadence.Next(frame, 2, 2, now, true) == FrameSubmission::repeat);
+        cadence.Submitted(now);
+    }
+    Check(cadence.Next(frame, 2, 2, now + 899ms, true) == FrameSubmission::skip);
 }
 
 void CheckFrameFormatsAndActivity() {

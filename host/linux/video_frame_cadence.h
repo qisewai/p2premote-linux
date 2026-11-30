@@ -15,7 +15,7 @@ class VideoFrameCadence {
 public:
     using Clock = std::chrono::steady_clock;
 
-    FrameSubmission Next(const VideoFrameView& frame, int width, int height, Clock::time_point now) {
+    FrameSubmission Next(const VideoFrameView& frame, int width, int height, Clock::time_point now, bool relay = false) {
         if (!ValidFrame(frame)) return FrameSubmission::skip;
         const bool planar = frame.format == VideoPixelFormat::nv12;
         const bool ignore_alpha = frame.format == VideoPixelFormat::bgrx32;
@@ -35,16 +35,17 @@ public:
             output_width_ = width;
             output_height_ = height;
             pending_ = true;
-            refinements_ = video_refinement_frames;
+            refinement_.Restart(relay);
             return FrameSubmission::convert;
         }
 
-        const auto interval = VideoRepeatInterval(refinements_);
+        refinement_.UpdatePath(relay);
+        const auto interval = refinement_.Interval();
         return pending_ || now - last_submission_ >= interval ? FrameSubmission::repeat : FrameSubmission::skip;
     }
 
     void Submitted(Clock::time_point now) noexcept {
-        if (!pending_ && refinements_) --refinements_;
+        if (!pending_) refinement_.SubmittedRepeat();
         pending_ = false;
         last_submission_ = now;
     }
@@ -52,7 +53,7 @@ public:
     void Reset() noexcept {
         pixels_.clear();
         pending_ = false;
-        refinements_ = 0;
+        refinement_.Stop();
     }
 
 private:
@@ -90,7 +91,7 @@ private:
     int output_width_{}, output_height_{};
     Clock::time_point last_submission_{};
     bool pending_{};
-    unsigned refinements_{};
+    VideoRefinementSchedule refinement_;
 };
 
 } // namespace p2premote::linux_host

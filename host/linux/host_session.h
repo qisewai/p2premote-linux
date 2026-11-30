@@ -94,6 +94,7 @@ private:
     int console_lock_{-1};
     std::atomic_bool peer_active_{false};
     std::atomic_bool connected_{false};
+    std::atomic_bool relay_path_{false};
     std::atomic_bool cursor_ready_{false};
     std::atomic_bool force_cursor_{false};
     std::atomic<int> max_height_{1080};

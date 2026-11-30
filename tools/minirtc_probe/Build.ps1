@@ -84,6 +84,11 @@ $patches=@(
     (Join-Path $PSScriptRoot 'DesktopLatestCapture.patch')
     (Join-Path $PSScriptRoot 'AudioQuality.patch')
     (Join-Path $PSScriptRoot 'FastIceMediaReady.patch')
+    (Join-Path $PSScriptRoot 'MotionBandwidth.patch')
+    (Join-Path $PSScriptRoot 'RelayVideoRecovery.patch')
+    (Join-Path $PSScriptRoot 'LossyWanRecovery.patch')
+    (Join-Path $PSScriptRoot 'DesktopRepeat.patch')
+    (Join-Path $PSScriptRoot 'StillCodec.patch')
 )
 # A reused dependency checkout may contain the relay recovery experiment.
 $patchedFiles=@(
@@ -107,6 +112,9 @@ foreach ($patch in $patches) {
     if ($LASTEXITCODE) {throw "MiniRTC patch did not match the pinned source: $patch"}
 }
 . (Join-Path $PSScriptRoot 'PatchHardware.ps1')
+foreach ($name in 'cpu_still_capture.h','still_picture.h','nv12_refinement.h') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $source 'src/media') -Force
+}
 
 # Allow the probe to vary ICE pacing independently of libnice debug logging.
 $ice=Get-UpstreamText 'src/ice/ice_agent.cpp'
@@ -131,6 +139,21 @@ if (!$ice.Contains($marker)) {
     throw 'The probe ICE pacing adaptation did not match the pinned MiniRTC source.'
 }
 $ice=$ice.Replace($marker,($marker+"`n`n"+$pacing))
+$gather='  if (!nice_agent_gather_candidates(agent_, stream_id_)) {'
+if (!$ice.Contains($gather)) {throw 'Cannot locate MiniRTC candidate gathering for the loopback test.'}
+$loopback=@'
+  if (!IsTurnForced(turn_mode_) &&
+      g_strcmp0(g_getenv("P2PREMOTE_TEST_ICE_LOOPBACK"), "1") == 0) {
+    NiceAddress address;
+    nice_address_init(&address);
+    nice_address_set_from_string(&address, "127.0.0.1");
+    if (!nice_agent_add_local_address(agent_, &address)) {
+      LOG_ERROR("Cannot bind loopback ICE candidates for the local test");
+      return -1;
+    }
+  }
+'@
+$ice=$ice.Replace($gather,($loopback+"`n"+$gather))
 [IO.File]::WriteAllText((Join-Path $source 'src\ice\ice_agent.cpp'),$ice)
 
 $env:P2PREMOTE_MINIRTC_PROBE_DIR=$PSScriptRoot

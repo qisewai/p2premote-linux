@@ -17,6 +17,11 @@ patches=(
     "$tools_dir/TrafficStats.patch"
     "$tools_dir/AudioQuality.patch"
     "$tools_dir/FastIceMediaReady.patch"
+    "$tools_dir/MotionBandwidth.patch"
+    "$tools_dir/RelayVideoRecovery.patch"
+    "$tools_dir/LossyWanRecovery.patch"
+    "$tools_dir/DesktopRepeat.patch"
+    "$tools_dir/StillCodec.patch"
     "$tools_dir/LinuxFastIce.patch"
 )
 
@@ -42,6 +47,8 @@ for patch in "${patches[@]}"; do
     git -C "$source_dir" apply --ignore-whitespace "$patch"
 done
 
+cp "$tools_dir/cpu_still_capture.h" "$tools_dir/still_picture.h" "$tools_dir/nv12_refinement.h" "$source_dir/src/media/"
+
 recipe="$source_dir/xmake.lua"
 if ! grep -Fq 'P2PREMOTE_LINUX_MINIRTC_TARGET' "$recipe"; then
     cat >> "$recipe" <<'LUA'
@@ -55,7 +62,7 @@ export P2PREMOTE_LINUX_MINIRTC_TARGET="$tools_dir/linux-target.lua"
 export P2PREMOTE_LINUX_MINIRTC_OUTPUT="$source_dir/build/p2premote"
 library="$P2PREMOTE_LINUX_MINIRTC_OUTPUT/libp2premote_minirtc.so"
 export_list="$P2PREMOTE_LINUX_MINIRTC_OUTPUT/exports.sha256"
-fingerprint=$(sha256sum "$tools_dir/linux-exports.map" "$tools_dir/linux_h264.h" "$tools_dir/linux_h264.cpp" "$P2PREMOTE_LINUX_MINIRTC_TARGET" "${patches[@]}")
+fingerprint=$(sha256sum "$tools_dir/cpu_still_capture.h" "$tools_dir/still_picture.h" "$tools_dir/nv12_refinement.h" "$tools_dir/linux-exports.map" "$tools_dir/linux_h264.h" "$tools_dir/linux_h264.cpp" "$P2PREMOTE_LINUX_MINIRTC_TARGET" "${patches[@]}")
 if [[ ! -f "$export_list" ]] || [[ $(<"$export_list") != "$fingerprint" ]]; then
     rm -f -- "$library"
 fi

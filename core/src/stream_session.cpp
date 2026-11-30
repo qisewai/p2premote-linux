@@ -134,7 +134,7 @@ struct ActiveStream {
     std::int64_t last_submit_qpc{};
     std::int64_t last_real_frame_qpc{};
     std::int64_t quality_refresh_due{};
-    unsigned refinement_left{};
+    VideoRefinementSchedule refinement;
     PTP_TIMER refinement_timer{};
     std::uint64_t idle_repeats{};
     bool dynamic_cadence{};
@@ -174,11 +174,16 @@ struct ActiveStream {
     HCURSOR remote_cursor{};
     std::uint32_t outgoing_input_sequence{};
 
-    void CacheVideo(std::shared_ptr<Nv12Frame> frame) {
+    void CacheVideo(std::shared_ptr<Nv12Frame> frame, const StreamStatistics& stats) {
         last_video = std::move(frame);
         last_video_quality = quality;
         last_submit_qpc = QpcNow();
         if (!dynamic_cadence) return;
+        refinement.Restart(stats.ice_path == IcePath::relay);
+        ArmRefinementTimer();
+    }
+
+    void ArmRefinementTimer() {
         // Console capture only signals new data. Wake the session thread even
         // when the desktop produces no more frames after a single change.
         if (!refinement_timer) {
@@ -188,29 +193,33 @@ struct ActiveStream {
         }
         if (refinement_timer) {
             LARGE_INTEGER due{};
-            due.QuadPart = -10'000LL * VideoRepeatInterval(video_refinement_frames).count();
+            const auto first_interval = refinement.Interval();
+            due.QuadPart = -10'000LL * first_interval.count();
             FILETIME first{due.LowPart, static_cast<DWORD>(due.HighPart)};
-            SetThreadpoolTimer(refinement_timer, &first, static_cast<DWORD>(VideoRepeatInterval(1).count()), 0);
+            SetThreadpoolTimer(refinement_timer, &first, static_cast<DWORD>(video_refinement_tick.count()), 0);
         }
-        refinement_left = video_refinement_frames;
     }
 
     void StopRefining() noexcept {
         if (refinement_timer) SetThreadpoolTimer(refinement_timer, nullptr, 0, 0);
-        refinement_left = 0;
+        refinement.Stop();
     }
 
     void RepeatVideoIfDue(StreamStatistics& stats) {
         if (!last_video || last_video_quality != quality || transport_close_deadline) {
-            if (refinement_left) StopRefining();
+            if (refinement.Active()) StopRefining();
             return;
         }
         const auto now = QpcNow();
         // Allow timer delivery jitter around the nominal period.
-        const auto interval_ms = VideoRepeatInterval(refinement_left).count() - (refinement_left ? 2 : 0);
+        const auto interval = refinement.Interval();
+        const auto interval_ms = interval.count() - (refinement.Active() ? 2 : 0);
         if (now - last_submit_qpc < QpcFrequency() * interval_ms / 1000) return;
         last_submit_qpc = now;
-        if (refinement_left && --refinement_left == 0) StopRefining();
+        if (refinement.Active()) {
+            refinement.SubmittedRepeat();
+            if (!refinement.Active()) StopRefining();
+        }
         ++idle_repeats;
         ++stats.submitted;
         if (const auto& trace = events->Trace()) trace->Record("frame_idle_repeat", idle_repeats);
@@ -942,6 +951,10 @@ void StreamSession::ProcessEvents() {
             if (rtc.sent_packets) {
                 stats.packet_send_queue_ms = rtc.packet_send_queue_seconds * 1000 / static_cast<double>(rtc.sent_packets);
             }
+            if (rtc.ice_path != IcePath::unknown && active.dynamic_cadence && active.last_video &&
+                active.refinement.UpdatePath(rtc.ice_path == IcePath::relay)) {
+                active.ArmRefinementTimer();
+            }
             stats.ice_path = rtc.ice_path;
             stats.ice_protocol = rtc.ice_protocol;
             stats.ice_rtt_ms = rtc.ice_rtt_ms;
@@ -1053,7 +1066,7 @@ void StreamSession::ProcessEvents() {
             break;
         }
     }
-    if (impl_->state == StreamState::streaming && impl_->active->refinement_left) {
+    if (impl_->state == StreamState::streaming && impl_->active->refinement.Active()) {
         impl_->active->RepeatVideoIfDue(impl_->stats);
     }
     if (poll_cursor) PollCursor();
@@ -1293,7 +1306,7 @@ void StreamSession::Capture() {
             const auto now = QpcNow();
             impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
             stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.captured);
-            active.CacheVideo(frame->pixels);
+            active.CacheVideo(frame->pixels, stats);
             impl_->detail = active.SharingStatus();
             active.rtc->Submit(*frame->pixels);
         }
@@ -1351,7 +1364,7 @@ void StreamSession::Capture() {
     if (!nv12) nv12 = active.pixels->ConvertNv12Cpu(*frame, width, height);
     impl_->stats.gpu_conversion = gpu_converted;
     impl_->stats.gpu_native = nv12->texture != nullptr;
-    if (active.dynamic_cadence) active.CacheVideo(nv12);
+    if (active.dynamic_cadence) active.CacheVideo(nv12, impl_->stats);
     active.quality_refresh_due = 0;
     if (trace) trace->Record("frame_submitted", frame->metadata.frame_id);
     active.rtc->Submit(*nv12);

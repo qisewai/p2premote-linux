@@ -109,7 +109,7 @@ $text=Replace-MiniRtcSource (Get-UpstreamText $file) '      bool hardware_accele
 '@
 Set-HardwareSource $file $text
 $file='src/media/video/encode/video_encoder_factory.cpp'
-$text=Replace-MiniRtcSource (Get-UpstreamText $file) '#include "video_encoder_factory.h"' @'
+$text=Replace-MiniRtcSource ([IO.File]::ReadAllText((Join-Path $source $file))) '#include "video_encoder_factory.h"' @'
 #include "video_encoder_factory.h"
 #if defined(_WIN32)
 #include "../windows/windows_h264.h"

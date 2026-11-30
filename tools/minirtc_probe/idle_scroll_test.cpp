@@ -12,7 +12,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <string>
 #include <functional>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -68,7 +71,8 @@ Nv12Frame MakeFrame(ID3D11Device* device, int marker) {
     return Upload(device, pixels);
 }
 
-std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr) {
+std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr,
+    std::vector<std::uint8_t>* moving_document = nullptr) {
     // A seamless 512-row document with fine text and a shaded image. Prepare
     // textures before timing so generating the workload cannot stall the sender.
     std::vector<std::uint8_t> document(512 * width, 235);
@@ -83,6 +87,7 @@ std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint
         }
     }
     std::vector<Nv12Frame> frames;
+    if (moving_document) *moving_document = document;
     std::vector<std::uint8_t> pixels(width * height * 3 / 2, 128);
     for (unsigned phase = 0; phase < 32; ++phase) {
         for (unsigned y = 0; y < height; ++y) {
@@ -93,6 +98,12 @@ std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint
             const std::uint8_t marker = phase == 31 ? 220 : 32;
             for (unsigned y = 0; y < 32; ++y) std::fill_n(pixels.data() + y * width, 32, marker);
             if (phase == 31) *final_pixels = pixels;
+        }
+        if (moving_document) {
+            for (unsigned bit = 0; bit < 5; ++bit) {
+                const std::uint8_t value = (phase >> bit) & 1 ? 220 : 32;
+                for (unsigned row = 0; row < 32; ++row) std::fill_n(pixels.data() + row * width + bit * 16, 16, value);
+            }
         }
         frames.push_back(Upload(device, pixels));
     }
@@ -222,21 +233,73 @@ int CheckEncoderBacklog(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& vi
     throw std::runtime_error("Timed out waiting for the newest frame after GPU stall");
 }
 
-int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump) {
+double MeasureScrollResume(MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump,
+    const std::vector<Nv12Frame>& pages, bool require_native) {
+    // The final page has a bright corner. Observe a dark corner on a newly
+    // decoded page so a queued idle frame cannot count as resumed motion.
+    const auto resume = Clock::now();
+    auto next = resume;
+    unsigned phase = 0;
+    for (;;) {
+        pump();
+        if (Clock::now() >= next) {
+            host.Submit(pages[phase++ % 31]);
+            next = Clock::now() + 16ms;
+        }
+        if (const auto frame = viewer.TakeFrame()) {
+            if (require_native && (frame->width != width || frame->height != height))
+                throw std::runtime_error("Decoded size changed on motion resume");
+            std::vector<std::uint8_t> readback;
+            int stride{};
+            const auto* y = ReadLuma(*frame, readback, stride);
+            if (y && y[(16 * frame->height / height) * stride + 16 * frame->width / width] < 90) break;
+        }
+        if (Clock::now() - resume >= 3s) throw std::runtime_error("Motion did not resume after idle");
+        std::this_thread::sleep_for(1ms);
+    }
+    return std::chrono::duration<double, std::milli>(Clock::now() - resume).count();
+}
+
+int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
+    const std::function<void()>& pump, const PeerState& sender, bool after_loss, bool resume_during_refinement) {
     std::vector<std::uint8_t> reference;
     const auto pages = ScrollingPage(device, &reference);
-    if (!host.SetVideoBitrate(2'000'000)) throw std::runtime_error("Cannot set test bitrate");
-    for (unsigned i = 0; i < 90; ++i) {
+    if (!host.SetVideoBitrate(after_loss ? 16'000'000 : 2'000'000)) throw std::runtime_error("Cannot set test bitrate");
+    const auto start = Clock::now();
+    const auto end = start + 17s;
+    bool armed = false;
+    auto next_stats = start;
+    unsigned scroll_frames = 0, scroll_min_height = height;
+    for (unsigned i = 0; after_loss ? Clock::now() < end : i < 90; ++i) {
+        if (after_loss && !armed && Clock::now() >= start + 5s) {
+            std::puts("ARM");
+            std::fflush(stdout);
+            armed = true;
+        }
         host.Submit(pages[i % 31]);
+        if (after_loss && Clock::now() >= next_stats) {
+            host.RequestStats();
+            next_stats += 1s;
+        }
         std::this_thread::sleep_for(16ms);
         pump();
-        viewer.TakeFrame();
+        if (auto frame = viewer.TakeFrame(); armed && frame) {
+            ++scroll_frames;
+            scroll_min_height = std::min(scroll_min_height, static_cast<unsigned>(frame->height));
+        }
     }
-    const auto measure = [&]() {
-        const auto deadline = Clock::now() + 1s;
-        while (Clock::now() < deadline) {
+    std::optional<double> first, latest;
+    const auto observe_until = [&](Clock::time_point until) {
+        while (Clock::now() < until) {
             pump();
-            if (const auto frame = viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
+            if (const auto frame = viewer.TakeFrame()) {
+                if (frame->width != width || frame->height != height) {
+                    if (after_loss) {
+                        latest.reset();
+                        continue;
+                    }
+                    throw std::runtime_error("Decoded size changed during refinement");
+                }
                 std::vector<std::uint8_t> readback;
                 int stride{};
                 const auto* y = ReadLuma(*frame, readback, stride);
@@ -248,26 +311,172 @@ int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& view
                             squared_error += delta * delta;
                         }
                     }
-                    return 10 * std::log10(255.0 * 255 * 1270 * height / std::max(1.0, squared_error));
+                    latest = 10 * std::log10(255.0 * 255 * 1270 * height / std::max(1.0, squared_error));
+                    if (!first) first = latest;
+                } else if (after_loss) {
+                    latest.reset();
                 }
             }
             std::this_thread::sleep_for(1ms);
         }
-        throw std::runtime_error("Final page was not decoded");
     };
+    // In production the host refines on its timer even if the first frame
+    // was delayed or lost. Keep that clock independent of decoder output.
     host.Submit(pages.back());
-    const double first = measure();
     auto due = Clock::now();
+    if (after_loss && sender.stats.ice_path == IcePath::relay) {
+        const auto stop = due;
+        VideoRefinementSchedule refinement;
+        refinement.Restart(true);
+        for (; refinement.Active(); refinement.SubmittedRepeat()) {
+            due += refinement.Interval();
+            observe_until(due);
+            if (resume_during_refinement && latest && *latest < 30.0) {
+                const auto resume_ms = MeasureScrollResume(host, viewer, pump, pages, false);
+                std::printf("RESULT preview_psnr=%.2f resume_ms=%.1f\n", *latest, resume_ms);
+                return resume_ms < 1000 ? 0 : 1;
+            }
+            host.Submit(pages.back());
+        }
+        if (resume_during_refinement) throw std::runtime_error("No in-progress native preview observed");
+        // Use the same wall-clock deadline as the original refinement and four idle repeats.
+        observe_until(stop + 6881ms);
+        std::printf("RESULT scroll_frames=%u scroll_min_height=%u idle_native=%d final_psnr=%.2f relay_refinement=1\n",
+            scroll_frames, scroll_frames ? scroll_min_height : 0, latest.has_value(), latest.value_or(0));
+        return scroll_frames && latest && *latest >= 30.0 ? 0 : 1;
+    }
+    if (resume_during_refinement) throw std::runtime_error("Test requires a relay");
     for (unsigned remaining = video_refinement_frames; remaining; --remaining) {
         due += VideoRepeatInterval(remaining);
-        std::this_thread::sleep_until(due);
-        pump();
+        observe_until(due);
         host.Submit(pages.back());
     }
-    std::this_thread::sleep_for(150ms);
-    const double final = measure();
-    std::printf("Static text luma PSNR: first %.2f dB, refined %.2f dB\n", first, final);
-    return final >= first + 1.0 || (first >= 40 && final >= 40) ? 0 : 1;
+    observe_until(due + 150ms);
+    if (!latest && !after_loss) throw std::runtime_error("No final page decoded during refinement");
+    const double final = latest.value_or(0);
+    latest.reset();
+    for (int repeat = 0; repeat < 4; ++repeat) {
+        due += VideoRepeatInterval(0);
+        observe_until(due);
+        host.Submit(pages.back());
+    }
+    observe_until(due + 150ms);
+    if (after_loss) {
+        std::printf("RESULT scroll_frames=%u scroll_min_height=%u idle_native=%d final_psnr=%.2f\n",
+            scroll_frames, scroll_frames ? scroll_min_height : 0, latest.has_value(), latest.value_or(0));
+        return scroll_frames && latest && *latest >= 30.0 ? 0 : 1;
+    }
+    if (!latest) throw std::runtime_error("No idle page decoded");
+    const double idle = *latest;
+    const double resume_ms = MeasureScrollResume(host, viewer, pump, pages, true);
+    std::printf("Static text luma PSNR: first %.2f dB, refined %.2f dB, idle %.2f dB, resume %.1f ms\n",
+        *first, final, idle, resume_ms);
+    return (final >= *first + 1.0 || (*first >= 40 && final >= 40)) &&
+           (idle >= final - 1.0 || idle >= 40) ? 0 : 1;
+}
+
+void MeasureMotionBudget(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
+    const std::function<void()>& pump, const PeerState& receiver, bool recovery, bool relay) {
+    std::vector<std::uint8_t> document;
+    const auto pages = ScrollingPage(device, nullptr, &document);
+    winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
+    LARGE_INTEGER first{};
+    first.QuadPart = -10'000;
+    winrt::check_bool(SetWaitableTimer(timer.get(), &first, 1, nullptr, nullptr, FALSE));
+    struct Phase { int fps, mbps; };
+    const std::vector<Phase> phases = recovery ? std::vector<Phase>(4, Phase{60, 16})
+        : std::vector<Phase>{{60, 8}, {60, 16}, {60, 2}, {15, 8}, {15, 16}, {15, 2}};
+    bool missing_samples = false;
+    for (const auto [fps, mbps] : phases) {
+        if (!host.SetVideoBitrate(mbps * 1'000'000)) throw std::runtime_error("Could not apply test budget");
+        const auto start = QpcNow(), hz = QpcFrequency(), begin = start + (recovery ? 12 : 3) * hz, end = begin + 6 * hz;
+        auto next = start, next_stats = start, last = begin, last_update = start;
+        unsigned phase = 0, decoded = 0, reports = 0, loss_reports = 0, samples = 0;
+        double rates = 0, error = 0, gap = 0, phase_gap = 0, loss = 0;
+        unsigned min_height = height;
+        std::vector<double> update_gaps;
+        while (QpcNow() < end) {
+            winrt::check_bool(WaitForSingleObject(timer.get(), 100) == WAIT_OBJECT_0);
+            pump();
+            const auto now = QpcNow();
+            if (now >= next_stats) {
+                viewer.RequestStats();
+                pump();
+                if (now >= begin && receiver.stats.download_bps) {
+                    rates += *receiver.stats.download_bps;
+                    ++reports;
+                    if (receiver.stats.video_loss_fraction) {
+                        loss += *receiver.stats.video_loss_fraction;
+                        ++loss_reports;
+                    }
+                }
+                next_stats += hz;
+            }
+            if (now >= next) {
+                host.Submit(pages[phase++ % pages.size()]);
+                next = std::max(next + hz / fps, now + hz / (2 * fps));
+            }
+            const auto frame = viewer.TakeFrame();
+            if (!frame) continue;
+            // Healthy direct paths stay native. Recovery may use an even-sized
+            // 720p or 540p image, preserving the aspect ratio of this 1080p source.
+            const bool native = frame->width == width && frame->height == height;
+            const bool reduced = (frame->width == 1280 && frame->height == 720) ||
+                                 (frame->width == 960 && frame->height == 540);
+            if (!native && (!(recovery || relay) || !reduced))
+                throw std::runtime_error("Unexpected decoded size during motion test");
+            if (frame->queued_qpc < start) continue;
+            phase_gap = std::max(phase_gap, QpcMilliseconds(frame->queued_qpc - last_update));
+            last_update = frame->queued_qpc;
+            if (frame->queued_qpc < begin) continue;
+            const double update_gap = QpcMilliseconds(frame->queued_qpc - last);
+            if (decoded) update_gaps.push_back(update_gap);
+            min_height = std::min(min_height, static_cast<unsigned>(frame->height));
+            gap = std::max(gap, update_gap);
+            last = frame->queued_qpc;
+            if (++decoded % 6 != 1) continue;
+            std::vector<std::uint8_t> readback;
+            int stride{};
+            const auto* y = ReadLuma(*frame, readback, stride);
+            if (!y) throw std::runtime_error("No decoded luma");
+            const auto luma_at = [&](unsigned x, unsigned row) {
+                return y[(row * frame->height / height) * stride + x * frame->width / width];
+            };
+            unsigned marker = 0;
+            for (unsigned bit = 0; bit < 5; ++bit) {
+                if (luma_at(bit * 16 + 8, 16) > 128) marker |= 1u << bit;
+            }
+            for (unsigned row = 0; row < height; row += 4) {
+                const auto* ref = document.data() + ((row + marker * 16) % 512) * width;
+                for (unsigned x = 100; x < 1370; x += 4) {
+                    const int delta = luma_at(x, row) - ref[x];
+                    error += delta * delta;
+                    ++samples;
+                }
+            }
+        }
+        missing_samples |= !reports || !samples;
+        const double unknown = std::numeric_limits<double>::quiet_NaN();
+        const double psnr = samples ? 10 * std::log10(255.0 * 255 * samples / std::max(1.0, error)) : unknown;
+        std::ranges::sort(update_gaps);
+        const auto p95 = update_gaps.empty() ? unknown : update_gaps[(update_gaps.size() * 95 - 1) / 100];
+        std::printf("motion cap=%d input_fps=%d rx_mbps=%.2f decoded_fps=%.1f text_psnr=%.2f max_gap_ms=%.1f loss_pct=%.2f phase_max_gap_ms=%.1f p95_gap_ms=%.1f min_height=%u\n",
+            mbps, fps, reports ? rates / reports / 1e6 : unknown, decoded / 6.0, psnr,
+            std::max(gap, QpcMilliseconds(end - last)), loss_reports ? 100 * loss / loss_reports : unknown,
+            std::max(phase_gap, QpcMilliseconds(end - last_update)), p95, decoded ? min_height : 0);
+        std::fflush(stdout);
+    }
+    if (missing_samples) throw std::runtime_error("Missing motion probe samples");
+}
+
+std::string TestEnvironment(const char* name) {
+    const auto size = GetEnvironmentVariableA(name, nullptr, 0);
+    if (!size) return {};
+    std::string value(size, '\0');
+    const auto count = GetEnvironmentVariableA(name, value.data(), size);
+    if (!count || count >= size) throw std::runtime_error("Could not read TURN test configuration");
+    value.resize(count);
+    return value;
 }
 
 int Run(std::string_view mode) {
@@ -282,6 +491,15 @@ int Run(std::string_view mode) {
     const auto host_events = std::make_shared<StreamEvents>();
     const auto viewer_events = std::make_shared<StreamEvents>();
     ConnectionOptions options;
+    const bool motion_probe = mode == "--motion-budget" || mode == "--motion-recovery";
+    const auto url = TestEnvironment("P2PREMOTE_TEST_TURN_URL");
+    if (!url.empty()) {
+        const auto user = TestEnvironment("P2PREMOTE_TEST_TURN_USER");
+        const auto password = TestEnvironment("P2PREMOTE_TEST_TURN_PASSWORD");
+        if (user.empty() || password.empty()) throw std::runtime_error("Missing test TURN credentials");
+        options.relay_only = true;
+        options.ice_servers.push_back({{url}, user, password});
+    }
     options.ice_trace_dir = std::filesystem::temp_directory_path() / L"P2PRemote" / L"idle-scroll-test";
     MiniRtcCall host(true, host_events, options, false, 60, device.get());
     MiniRtcCall viewer(false, viewer_events, options, false, 60, device.get());
@@ -297,8 +515,26 @@ int Run(std::string_view mode) {
         std::this_thread::sleep_for(1ms);
     }
 
+    if (!motion_probe && mode != "--diagnostics-only") {
+        const auto initial = MakeFrame(device.get(), 32);
+        const auto start = Clock::now();
+        while (true) {
+            host.Submit(initial);
+            std::this_thread::sleep_for(25ms);
+            pump();
+            if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, 32)) break;
+            if (Clock::now() - start > 12s) throw std::runtime_error("No initial decoded video frame");
+        }
+        std::printf("Video ready after ICE connection: %.0f ms\n",
+            std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    }
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
-    if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
+    if (motion_probe) {
+        MeasureMotionBudget(device.get(), host, viewer, pump, viewer_state, mode == "--motion-recovery", options.relay_only);
+        return 0;
+    }
+    if (mode == "--static-detail" || mode == "--static-after-loss" || mode == "--resume-during-refinement")
+        return CheckStaticDetail(device.get(), host, viewer, pump, host_state, mode != "--static-detail", mode == "--resume-during-refinement");
     if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
@@ -442,9 +678,13 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
-                mode != "--lan-video" && mode != "--static-detail") {
-            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail]");
+                mode != "--lan-video" && mode != "--static-detail" && mode != "--static-after-loss" && mode != "--resume-during-refinement" &&
+                mode != "--motion-budget" && mode != "--motion-recovery") {
+            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --static-after-loss | --resume-during-refinement | --motion-budget | --motion-recovery]");
         }
+        const bool local_only = mode == "--lan-video" || mode == "--diagnostics-only" ||
+            TestEnvironment("P2PREMOTE_TEST_TURN_URL").empty();
+        winrt::check_bool(SetEnvironmentVariableW(L"P2PREMOTE_TEST_ICE_LOOPBACK", local_only ? L"1" : L"0"));
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();
         return mode == "--diagnostics-only" ? CheckDiagnosticsConnection() : Run(mode);

@@ -1,0 +1,263 @@
+diff --git a/src/media/video/decode/openh264/openh264_decoder.cpp b/src/media/video/decode/openh264/openh264_decoder.cpp
+--- a/src/media/video/decode/openh264/openh264_decoder.cpp
++++ b/src/media/video/decode/openh264/openh264_decoder.cpp
+@@ -50,6 +50,8 @@
+ }
+ 
+ int OpenH264Decoder::Init() {
++  displayed_still_ = {};
++  displayed_native_.Reset();
+ #ifdef SAVE_DECODED_NV12_STREAM
+   nv12_file_name_ = "decoded_nv12_stream_" +
+                     std::to_string(reinterpret_cast<uintptr_t>(this)) + ".yuv";
+@@ -157,6 +159,10 @@
+   }
+ 
+   if (sDstBufInfo.iBufferStatus == 1) {
++    const auto still = ReadStillPicture(data, size);
++    const bool keep = KeepDisplayedStill(displayed_still_, still) &&
++        frame_width_ == static_cast<unsigned>(sDstBufInfo.UsrData.sSystemBuffer.iWidth) &&
++        frame_height_ == static_cast<unsigned>(sDstBufInfo.UsrData.sSystemBuffer.iHeight);
+     frame_width_ = sDstBufInfo.UsrData.sSystemBuffer.iWidth;
+     frame_height_ = sDstBufInfo.UsrData.sSystemBuffer.iHeight;
+     frame_size_ = (size_t)frame_width_ * (size_t)frame_height_ * 3 / 2;
+@@ -203,7 +209,13 @@
+         native_decoded_frame.SetCapturedTimestamp(
+             received_frame->CapturedTimestamp());
+         native_decoded_frame.SetDecodedTimestamp(clock_->CurrentTime());
+-        native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
++        if (keep && displayed_native_.Get()) {
++          native_decoded_frame.SetNativeFrame(displayed_native_.Get());
++        } else {
++          native_decoded_frame.SetNativeFrame(native_frame->Descriptor());
++          displayed_native_ = NativeVideoFrameRef(still.capture ? native_frame->Descriptor() : nullptr);
++          displayed_still_ = still;
++        }
+ #ifdef SAVE_DECODED_NV12_STREAM
+         if (file_nv12_) {
+           fwrite(native_frame->Data(), 1, native_frame->Size(), file_nv12_);
+@@ -232,7 +244,10 @@
+           nv12_frame_.data() + frame_width_ * frame_height_, frame_width_,
+           frame_width_, frame_height_);
+ 
+-      decoded_frame_->UpdateBuffer(nv12_frame_.data(), frame_size_);
++      if (!keep) {
++        decoded_frame_->UpdateBuffer(nv12_frame_.data(), frame_size_);
++        displayed_still_ = still;
++      }
+       decoded_frame_->SetWidth(frame_width_);
+       decoded_frame_->SetHeight(frame_height_);
+       decoded_frame_->SetDecodedWidth(frame_width_);
+diff --git a/src/media/video/decode/openh264/openh264_decoder.h b/src/media/video/decode/openh264/openh264_decoder.h
+--- a/src/media/video/decode/openh264/openh264_decoder.h
++++ b/src/media/video/decode/openh264/openh264_decoder.h
+@@ -17,6 +17,8 @@
+ #include <vector>
+ 
+ #include "media_codec.h"
++#include "still_picture.h"
++#include "native_video_frame.h"
+ 
+ namespace minirtc {
+ 
+@@ -42,6 +44,8 @@
+  private:
+   std::shared_ptr<SystemClock> clock_ = nullptr;
+   bool native_video_output_ = false;
++  StillPicture displayed_still_{};
++  NativeVideoFrameRef displayed_native_;
+ #if defined(_WIN32) || defined(__linux__)
+   std::shared_ptr<NativeNv12FramePool> native_frame_pool_;
+ #endif
+diff --git a/src/media/video/encode/openh264/openh264_encoder.cpp b/src/media/video/encode/openh264/openh264_encoder.cpp
+--- a/src/media/video/encode/openh264/openh264_encoder.cpp
++++ b/src/media/video/encode/openh264/openh264_encoder.cpp
+@@ -10,7 +10,7 @@
+ 
+ namespace minirtc {
+ 
+-static void Nv12ToI420(unsigned char* Src_data, int src_width, int src_height,
++static void Nv12ToI420(const unsigned char* Src_data, int src_width, int src_height,
+                        unsigned char* Dst_data) {
+   // NV12
+   int NV12_Y_Size = src_width * src_height;
+@@ -21,8 +21,8 @@
+   int I420_V_Size = I420_U_Size;
+ 
+   // src: buffer address of Y channel and UV channel
+-  unsigned char* Y_data_Src = Src_data;
+-  unsigned char* UV_data_Src = Src_data + NV12_Y_Size;
++  const unsigned char* Y_data_Src = Src_data;
++  const unsigned char* UV_data_Src = Src_data + NV12_Y_Size;
+   int src_stride_y = src_width;
+   int src_stride_uv = src_width;
+ 
+@@ -161,12 +161,19 @@
+ 
+   // Restart the GOP so Encode() requests an IDR from the newly initialized
+   // encoder, rather than relying on a request made against the old instance.
++  skip_enabled_ = encoder_params_.bEnableFrameSkip;
+   seq_ = 0;
+ 
+   return 0;
+ }
+ 
+ int OpenH264Encoder::Init(const MediaCodecConfig& config) {
++  previous_capture_.Clear();
++  detail_.Clear();
++  still_ = {};
++  repeats_ = 0;
++  previous_timestamp_ = 0;
++  refresh_requested_ = false;
+   frame_width_ = config.init_width;
+   frame_height_ = config.init_height;
+   key_frame_interval_ = config.key_frame_interval;
+@@ -200,6 +207,7 @@
+     return -1;
+   }
+ 
++  skip_enabled_ = encoder_params_.bEnableFrameSkip;
+   video_format_ = EVideoFormatType::videoFormatI420;
+   ret = openh264_encoder_->SetOption(ENCODER_OPTION_DATAFORMAT, &video_format_);
+   if (ret != cmResultSuccess) {
+@@ -256,6 +264,7 @@
+     encoded_frame_ = new unsigned char[encoded_frame_capacity_];
+   }
+ 
++  const bool restored = raw_frame.Width() > frame_width_ || raw_frame.Height() > frame_height_;
+   if (raw_frame.Width() != frame_width_ ||
+       raw_frame.Height() != frame_height_) {
+     if (ResetEncodeResolution(raw_frame.Width(), raw_frame.Height()) != 0) {
+@@ -265,15 +274,46 @@
+     }
+   }
+ 
+-  Nv12ToI420((unsigned char*)raw_frame.Buffer(), raw_frame.Width(),
+-             raw_frame.Height(), yuv420p_frame_);
+-
+-  if (0 == seq_++ % key_frame_interval_) {
+-    if (ForceIdr() != 0) {
+-      LOG_ERROR("Failed to request OpenH264 IDR frame");
+-      return -1;
+-    }
+-  }
++  const auto* pixels = raw_frame.Buffer();
++  if (!pixels || raw_frame.Size() < needed_yuv_size) return -1;
++  const bool screen = video_content_type_ == VideoContentType::ScreenContent;
++  const bool narrow = screen && NeedsCompactRefresh(frame_width_, frame_height_, target_bitrate_);
++  const auto timestamp = raw_frame.CapturedTimestamp();
++  const bool slow = previous_timestamp_ && timestamp - previous_timestamp_ >= kStillRestoreIntervalUs;
++  previous_timestamp_ = timestamp;
++  const bool was_refining = still_.capture != 0;
++  bool repeated = false;
++  if (screen && (narrow || still_.capture))
++    repeated = previous_capture_.Observe(raw_frame);
++  else
++    previous_capture_.Clear();
++  if (!repeated) {
++    repeats_ = 0;
++    detail_.Clear();
++    still_ = {};
++  } else if (repeats_ < kStillRepeatThreshold) {
++    ++repeats_;
++  }
++
++  const bool entering = narrow && !still_.capture && (repeats_ >= kStillRepeatThreshold || (slow && restored));
++  if (0 == seq_++ % key_frame_interval_ || entering) {
++    if (ForceIdr() != 0) return -1;
++  }
++  const bool refresh = refresh_requested_.exchange(false);
++  if (ShouldStartStill(slow && restored, narrow, repeats_ >= kStillRepeatThreshold || still_.capture, refresh, still_)) {
++    if (detail_.Begin(pixels, frame_width_, frame_height_)) StartStill(still_, timestamp);
++  }
++
++  // OpenH264 otherwise spends the motion-rate budget per input and skips
++  // refinement bands. Submit every still picture and the first changed one.
++  const bool protect = still_.capture || was_refining;
++  const bool skip = !protect && encoder_params_.bEnableFrameSkip;
++  if (skip != skip_enabled_) {
++    bool value = skip;
++    if (openh264_encoder_->SetOption(ENCODER_OPTION_RC_FRAME_SKIP, &value) == cmResultSuccess)
++      skip_enabled_ = skip;
++  }
++  Nv12ToI420(detail_.Pixels() ? detail_.Pixels() : pixels, frame_width_, frame_height_, yuv420p_frame_);
+ 
+   raw_frame_ = {0};
+   raw_frame_.iPicWidth = encoder_params_.iPicWidth;
+@@ -351,7 +391,15 @@
+                                    &encoder_statistics) == cmResultSuccess;
+ 
+   if (on_encoded_image && encoded_frame_size_ > 0) {
+-    EncodedFrame encoded_frame(encoded_frame_, encoded_frame_size_,
++    std::vector<uint8_t> tagged;
++    if (still_.capture) {
++      AdvanceStill(still_);
++      tagged.assign(encoded_frame_, encoded_frame_ + encoded_frame_size_);
++      AddStillPicture(tagged, still_);
++      if (detail_.Pixels()) detail_.Advance(pixels, frame_width_, frame_height_);
++    }
++    EncodedFrame encoded_frame(tagged.empty() ? encoded_frame_ : tagged.data(),
++                               tagged.empty() ? encoded_frame_size_ : tagged.size(),
+                                raw_frame_.iPicWidth, raw_frame_.iPicHeight);
+     encoded_frame.SetFrameType(frame_type);
+     encoded_frame.SetEncodedWidth(raw_frame_.iPicWidth);
+@@ -375,7 +423,9 @@
+ 
+ int OpenH264Encoder::ForceIdr() {
+   if (openh264_encoder_) {
+-    return openh264_encoder_->ForceIntraFrame(true);
++    const int result = openh264_encoder_->ForceIntraFrame(true);
++    if (result == 0) refresh_requested_.store(true);
++    return result;
+   }
+ 
+   return 0;
+diff --git a/src/media/video/encode/openh264/openh264_encoder.h b/src/media/video/encode/openh264/openh264_encoder.h
+--- a/src/media/video/encode/openh264/openh264_encoder.h
++++ b/src/media/video/encode/openh264/openh264_encoder.h
+@@ -16,6 +16,10 @@
+ #include <vector>
+ 
+ #include "media_codec.h"
++#include "cpu_still_capture.h"
++#include "nv12_refinement.h"
++#include "still_picture.h"
++#include <atomic>
+ 
+ namespace minirtc {
+ 
+@@ -72,6 +76,13 @@
+   std::string nv12_file_name_;
+   unsigned char* nv12_data_ = nullptr;
+   unsigned int seq_ = 0;
++  CpuStillCapture previous_capture_;
++  Nv12Refinement detail_;
++  StillPicture still_{};
++  bool skip_enabled_ = false;
++  int repeats_ = 0;
++  int64_t previous_timestamp_ = 0;
++  std::atomic_bool refresh_requested_{false};
+ 
+   // openh264
+   ISVCEncoder* openh264_encoder_ = nullptr;
+diff --git a/src/media/video/encode/video_encoder_factory.cpp b/src/media/video/encode/video_encoder_factory.cpp
+--- a/src/media/video/encode/video_encoder_factory.cpp
++++ b/src/media/video/encode/video_encoder_factory.cpp
+@@ -67,7 +67,7 @@
+   LOG_INFO("Hardware H.264 encoding disabled; using the OpenH264 encoder");
+   return std::make_unique<OpenH264Encoder>(clock);
+ #elif defined(__linux__) && defined(__aarch64__)
+-  return std::make_unique<OpenH264Encoder>(OpenH264Encoder(clock));
++  return std::make_unique<OpenH264Encoder>(clock);
+ #else
+ #if USE_CUDA
+   if (hardware_acceleration) {
+@@ -78,7 +78,7 @@
+     }
+   } else {
+ #endif
+-    return std::make_unique<OpenH264Encoder>(OpenH264Encoder(clock));
++    return std::make_unique<OpenH264Encoder>(clock);
+ #if USE_CUDA
+   }
+ #endif
