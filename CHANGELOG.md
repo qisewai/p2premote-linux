@@ -2,6 +2,14 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.4.1
+
+- Start desktop streams at the selected quality budget on direct and TURN connections. Sustained packet loss lowers bitrate and frame rate while keeping the selected resolution.
+- Improve frame recovery on lossy networks and sharpen static text after scrolling. An idle desktop returns to roughly one video frame per second.
+- Recover Windows host video when DXGI stalls after display idle. The service can use GDI until DXGI resumes.
+- Capture remote mouse and keyboard input when the pointer enters the video on Windows and Linux. Leaving the video or pressing F12 releases input.
+- Improve file transfer folder navigation and queue handling in the desktop viewer.
+
 ## 0.4.0
 
 - Added file transfer and bidirectional text and file clipboard sharing to the Windows host service. Each remote connection uses an agent running as the signed-in console user.
