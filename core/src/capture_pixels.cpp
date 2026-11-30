@@ -50,6 +50,14 @@ std::pair<int, int> ScaledCaptureSize(int width, int height, int max_width, int 
     return {std::max(2, static_cast<int>(width * scale) & ~1), std::max(2, static_cast<int>(height * scale) & ~1)};
 }
 
+std::shared_ptr<Nv12Frame> ConvertBgraToNv12(const std::uint8_t* source, int pitch, int width, int height,
+    int output_width, int output_height) {
+    auto output = Nv12Frame::Create(output_width, output_height);
+    ConvertBgraToNv12Cpu(source, pitch, width, height, output->MutableDataY(), output->MutableDataUV(),
+        output_width, output_height);
+    return output;
+}
+
 CapturePixels::CapturePixels(ID3D11Device* device) : device_(device) { device->GetImmediateContext(context_.put()); }
 CapturePixels::~CapturePixels() {
     staging_ = nullptr;

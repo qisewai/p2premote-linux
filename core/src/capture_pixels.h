@@ -3,6 +3,7 @@
 #include <d3d11.h>
 #include <winrt/base.h>
 
+#include <cstdint>
 #include <memory>
 #include <utility>
 
@@ -13,6 +14,8 @@ class D3d11VideoConverter;
 struct Nv12Frame;
 
 std::pair<int, int> ScaledCaptureSize(int width, int height, int max_width, int max_height) noexcept;
+std::shared_ptr<Nv12Frame> ConvertBgraToNv12(const std::uint8_t* source, int pitch, int width, int height,
+    int output_width, int output_height);
 
 class CapturePixels {
 public:

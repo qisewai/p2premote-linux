@@ -7,12 +7,31 @@
 #include "desktop_switch.h"
 #include "dxgi_capturer.h"
 #include "qpc.h"
+#include "video_frame.h"
 #include "win_desktop_channel.h"
 
 #include <thread>
 
 namespace p2premote {
 namespace {
+
+class ConsoleDisplayRequest {
+public:
+    ConsoleDisplayRequest() noexcept {
+        SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+        previous_ = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+    }
+
+    ~ConsoleDisplayRequest() {
+        if (previous_) SetThreadExecutionState(ES_CONTINUOUS | previous_);
+    }
+
+    ConsoleDisplayRequest(const ConsoleDisplayRequest&) = delete;
+    ConsoleDisplayRequest& operator=(const ConsoleDisplayRequest&) = delete;
+
+private:
+    EXECUTION_STATE previous_{};
+};
 
 class ConsoleDesktop {
 public:
@@ -22,10 +41,98 @@ public:
 
     bool Sync() noexcept { return SyncThreadToInputDesktop(attached_, name_); }
 
+    bool OnDefaultInputDesktop() const noexcept {
+        if (_wcsicmp(name_.c_str(), L"Default") != 0) return false;
+        const auto input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!input) return false;
+        wchar_t name[32]{};
+        const bool is_default = GetUserObjectInformationW(input, UOI_NAME, name, sizeof(name), nullptr) &&
+            _wcsicmp(name, L"Default") == 0;
+        CloseDesktop(input);
+        return is_default;
+    }
+
 private:
     HDESK original_{GetThreadDesktop(GetCurrentThreadId())};
     HDESK attached_{};
     std::wstring name_;
+};
+
+class GdiDesktopCapture {
+public:
+    ~GdiDesktopCapture() { Reset(); }
+
+    std::shared_ptr<Nv12Frame> Capture(HMONITOR monitor, const std::pair<int, int>& limit, bool capture_cursor) {
+        MONITORINFO info{sizeof(info)};
+        if (!GetMonitorInfoW(monitor, &info)) return {};
+        const auto& bounds = info.rcMonitor;
+        const int width = bounds.right - bounds.left;
+        const int height = bounds.bottom - bounds.top;
+        if (width < 2 || height < 2) return {};
+        const auto screen = GetDC(nullptr);
+        if (!screen) return {};
+        const bool copied = Prepare(screen, width, height) &&
+            BitBlt(surface_, 0, 0, width, height, screen, bounds.left, bounds.top, SRCCOPY | CAPTUREBLT);
+        ReleaseDC(nullptr, screen);
+        if (!copied) return {};
+        if (capture_cursor) DrawCursor(bounds);
+        if (!GdiFlush()) return {};
+        const auto [output_width, output_height] = ScaledCaptureSize(width, height, limit.first, limit.second);
+        return ConvertBgraToNv12(static_cast<const std::uint8_t*>(pixels_), width * 4, width, height,
+            output_width, output_height);
+    }
+
+private:
+    bool Prepare(HDC screen, int width, int height) noexcept {
+        if (width_ == width && height_ == height) return true;
+        Reset();
+        surface_ = CreateCompatibleDC(screen);
+        if (!surface_) return false;
+        BITMAPINFO bitmap_info{};
+        auto& header = bitmap_info.bmiHeader;
+        header.biSize = sizeof(header);
+        header.biWidth = width;
+        header.biHeight = -height;
+        header.biPlanes = 1;
+        header.biBitCount = 32;
+        header.biCompression = BI_RGB;
+        bitmap_ = CreateDIBSection(surface_, &bitmap_info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
+        if (!bitmap_) return false;
+        previous_ = SelectObject(surface_, bitmap_);
+        if (!previous_ || previous_ == HGDI_ERROR) return false;
+        width_ = width;
+        height_ = height;
+        return true;
+    }
+
+    void Reset() noexcept {
+        if (previous_ && previous_ != HGDI_ERROR) SelectObject(surface_, previous_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (surface_) DeleteDC(surface_);
+        previous_ = nullptr;
+        bitmap_ = nullptr;
+        surface_ = nullptr;
+        width_ = height_ = 0;
+    }
+
+    void DrawCursor(const RECT& bounds) const noexcept {
+        CURSORINFO cursor{sizeof(cursor)};
+        if (!GetCursorInfo(&cursor) || !(cursor.flags & CURSOR_SHOWING) || !cursor.hCursor) return;
+        ICONINFO icon{};
+        if (!GetIconInfo(cursor.hCursor, &icon)) return;
+        DrawIconEx(surface_, cursor.ptScreenPos.x - bounds.left - static_cast<int>(icon.xHotspot),
+            cursor.ptScreenPos.y - bounds.top - static_cast<int>(icon.yHotspot), cursor.hCursor,
+            0, 0, 0, nullptr, DI_NORMAL);
+        if (icon.hbmMask) DeleteObject(icon.hbmMask);
+        if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    }
+
+    HDC surface_{};
+    HBITMAP bitmap_{};
+    HGDIOBJ previous_{};
+    void* pixels_{};
+    int width_{};
+    int height_{};
 };
 
 void RunConsoleCommands(WinDesktopChannel& channel, int monitor_index, DWORD session,
@@ -114,6 +221,8 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
     const auto frames = WinDesktopChannel::Open(channel);
     if (!frames) return false;
 
+    // Keep this request on the console capture thread across DXGI restarts.
+    const ConsoleDisplayRequest display_request;
     std::atomic_bool separate_cursor{};
     std::jthread commands([&](const std::stop_token& token) {
         try {
@@ -144,6 +253,12 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 // DXGI capture can still use CPU conversion on this adapter.
             }
             auto capture = StartDesktopDuplication(monitor, device.get());
+            const auto frequency = QpcFrequency();
+            auto next_fallback = QpcNow() + frequency;
+            std::optional<GdiDesktopCapture> fallback;
+            std::shared_ptr<Nv12Frame> last_fallback;
+            std::int64_t last_fallback_qpc{};
+            bool published_dxgi{};
             std::int64_t next_frame{};
             ULONGLONG next_desktop_check{};
             bool separate{};
@@ -167,10 +282,28 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     cursor_frame = cursor_sent = false;
                 }
                 if (cursor_frame) UpdateConsoleCursor(*frames, last_cursor, cursor_sent, cursor_visible);
-                if (result == WAIT_TIMEOUT || QpcNow() < next_frame) continue;
+                const auto capture_qpc = QpcNow();
+                if (result == WAIT_TIMEOUT || capture_qpc < next_frame) continue;
                 capture->Poll();
                 const auto frame = capture->TakeFrame();
-                if (!frame || !frame->metadata.width || !frame->metadata.height) continue;
+                if (!frame || !frame->metadata.width || !frame->metadata.height) {
+                    // Some outputs start DXGI duplication successfully but never deliver a first frame.
+                    if (published_dxgi || capture_qpc < next_fallback || capture->IsSourceClosed()) continue;
+                    next_fallback = capture_qpc + frequency / 15;
+                    if (!desktop.OnDefaultInputDesktop()) continue;
+                    if (!fallback) fallback.emplace();
+                    auto output = fallback->Capture(monitor, size, !separate);
+                    if (!output || !connected() || !desktop.OnDefaultInputDesktop()) continue;
+                    if (last_fallback && capture_qpc - last_fallback_qpc < frequency &&
+                        last_fallback->width == output->width && last_fallback->height == output->height &&
+                        last_fallback->data == output->data) continue;
+                    if (frames->Publish(*output, capture_qpc)) {
+                        cursor_frame |= separate;
+                        last_fallback = std::move(output);
+                        last_fallback_qpc = capture_qpc;
+                    }
+                    continue;
+                }
                 next_frame = frame->metadata.capture_qpc + interval;
                 const auto [width, height] = ScaledCaptureSize(frame->metadata.width, frame->metadata.height,
                     size.first, size.second);
@@ -184,7 +317,12 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     }
                 }
                 if (!output) output = pixels.ConvertNv12Cpu(*frame, width, height);
-                if (connected() && frames->Publish(*output, frame->metadata.capture_qpc)) cursor_frame |= separate;
+                if (connected() && frames->Publish(*output, frame->metadata.capture_qpc)) {
+                    cursor_frame |= separate;
+                    published_dxgi = true;
+                    fallback.reset();
+                    last_fallback.reset();
+                }
             }
         } catch (const winrt::hresult_error&) {
             // The desktop or display may be unavailable during a WTS transition.
