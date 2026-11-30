@@ -1,8 +1,8 @@
 #include "d3d11_preview.h"
-#include "desktop_refresh_cadence.h"
 #include "direct_signal.h"
 #include "minirtc_call.h"
 #include "qpc.h"
+#include "video_refinement.h"
 
 #include <winrt/Windows.Data.Json.h>
 #include <d3d11_4.h>
@@ -226,10 +226,8 @@ int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& view
     std::vector<std::uint8_t> reference;
     const auto pages = ScrollingPage(device, &reference);
     if (!host.SetVideoBitrate(2'000'000)) throw std::runtime_error("Cannot set test bitrate");
-    DesktopRefreshCadence cadence;
     for (unsigned i = 0; i < 90; ++i) {
         host.Submit(pages[i % 31]);
-        cadence.SubmitCapture(Clock::now(), true);
         std::this_thread::sleep_for(16ms);
         pump();
         viewer.TakeFrame();
@@ -258,15 +256,13 @@ int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& view
         throw std::runtime_error("Final page was not decoded");
     };
     host.Submit(pages.back());
-    cadence.SubmitCapture(Clock::now(), true);
     const double first = measure();
-    while (cadence.Refining()) {
-        std::this_thread::sleep_for(DesktopRefreshCadence::refinement_interval);
+    auto due = Clock::now();
+    for (unsigned remaining = video_refinement_frames; remaining; --remaining) {
+        due += VideoRepeatInterval(remaining);
+        std::this_thread::sleep_until(due);
         pump();
-        const auto now = Clock::now();
-        if (!cadence.RepeatDue(now)) continue;
-        host.Submit(pages.back(), cadence.KeyframeDue(now));
-        cadence.SubmitRepeat(now);
+        host.Submit(pages.back());
     }
     std::this_thread::sleep_for(150ms);
     const double final = measure();

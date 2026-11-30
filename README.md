@@ -237,7 +237,7 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 运行 `idle_scroll_test.exe --encoder-backlog` 可检查编码积压时的拖动回显。测试短暂阻塞 GPU，同时提交多个位置不同的画面，释放 GPU 后验证主控能收到最后一个位置。
 
-运行 `idle_scroll_test.exe --static-detail` 可检查静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和补帧结束时的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
+运行 `idle_scroll_test.exe --static-detail` 可检查编码器在低码率下的静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和连续提交 36 张静止源帧后的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
 
 ## 公网连接测试
 
