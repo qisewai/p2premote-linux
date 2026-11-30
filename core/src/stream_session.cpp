@@ -190,7 +190,7 @@ struct ActiveStream {
                 DesktopRefreshCadence::refinement_interval).count();
             LARGE_INTEGER due{};
             due.QuadPart = -10'000LL * interval;
-            const FILETIME first{due.LowPart, static_cast<DWORD>(due.HighPart)};
+            FILETIME first{due.LowPart, static_cast<DWORD>(due.HighPart)};
             SetThreadpoolTimer(refinement_timer, &first, static_cast<DWORD>(interval), 0);
         }
     }
