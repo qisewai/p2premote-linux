@@ -397,7 +397,7 @@ Linux x86-64 主控端与 Windows 共享 Qt 主窗口、设置、会话标签和
 
 两端使用相同的 Lua 脚本和插件协议。Linux 支持文本剪贴板、文件剪贴板、文件传输窗口、原生 TCP 端口转发、快捷宏、键盘锁定状态、自动码率、连接状态和会话秒表。账号和局域网凭据使用桌面的 Secret Service 密钥环，已保存的账号可在客户端启动时自动登录。
 
-Linux 作为被控端时，局域网和云端连接均支持文件传输及双向文本和文件剪贴板。桌面辅助进程以当前登录用户身份为每条已授权会话运行独立插件。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏时文件传输继续，剪贴板和键盘状态同步暂停，解锁后恢复。注销或切换用户会关闭原用户的插件并中止正在进行的文件传输。
+Linux 使用 Xorg 被控后端时，局域网和云端连接均支持文件传输及双向文本和文件剪贴板。桌面辅助进程以当前登录用户身份为每条已授权会话运行独立插件。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏时文件传输继续，剪贴板和键盘状态同步暂停，解锁后恢复。注销或切换用户会关闭原用户的插件并中止正在进行的文件传输。
 
 Linux 文件管理器和 Windows 资源管理器可以双向复制粘贴文件或文件夹。两侧均通过虚拟文件在粘贴时按需读取内容：Linux 接收时通过用户态 FUSE3 挂载只读虚拟目录（需要 `/dev/fuse` 与 `fusermount3`），复制时不提前下载文件内容，也不占用本地临时目录空间。
 
@@ -405,13 +405,19 @@ Linux 主控端开始绘制时取最新的解码帧。连接状态的 FPS 统计
 
 Linux 被控端默认以最高 30 fps 检查桌面变化。局域网和云端会话在画面变化后立即提交新帧，并在变化停止后短暂补帧以恢复画质。桌面持续静止时约每秒提交一次缓存画面，期间跳过重复画面的缩放和转色。
 
-运行 `p2premote_linux_host --backend=auto --probe` 可用 JSON 查看 X11 后端是否编译、是否发现活动的 Xorg 桌面以及当前进程是否能打开 `/dev/uinput`。显式选择 X11 时可传入 `--backend=x11`。只构建主控时可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`，也可用 `-DP2PREMOTE_LINUX_HOST_X11=OFF` 验证 Linux 服务和通用会话代码的无 X11 构建。
+Wayland 前台被控支持局域网直连。用当前登录的桌面用户启动 `p2premote_linux_host --backend=wayland --code <6 到 32 位验证码>`，在系统弹窗中选择显示器并确认共享及远程控制，然后从主控端连接。只授予屏幕共享时，会话以仅查看方式运行。锁屏、注销或者从系统撤销共享后，采集和键鼠控制会停止。再次共享需要重新启动进程并授权。
+
+在 Linux 客户端的「本机」开启「允许远程控制本机」后，被控服务自动跟随活动桌面选择后端。Xorg 使用 X11 采集，已登录的 Wayland 单显示器会话使用 DRM/KMS。开机时服务会等待活动桌面，锁屏和解锁可继续使用同一条 KMS 连接，注销或切换到其他 Wayland 登录会话会结束原连接。已授权的远程连接可唤醒显示器，并在 GNOME 锁屏界面中正常输入系统密码。
+
+KMS 已在 Intel UHD 630 和 GNOME 上验证，提供画面和键鼠。屏幕方向、显示平面和像素格式取决于驱动支持，显示配置不兼容时服务会等待可用桌面。系统服务使用已有的管理员授权，KMS 采集和键鼠由本机辅助进程处理。
+
+命令行的 `--backend=auto` 也使用上述桌面检测。普通用户启动 Wayland 前台被控时，自动选择 Portal 并按桌面权限提示进行共享。`p2premote_linux_host --backend=auto --probe` 可用于查看后端和启动条件，探测不会请求屏幕共享权限。只构建主控可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`。只编译 Wayland Portal 后端可设置 `-DP2PREMOTE_LINUX_HOST_X11=OFF -DP2PREMOTE_LINUX_HOST_WAYLAND=ON -DP2PREMOTE_LINUX_HOST_KMS=OFF`。
 
 Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 登录、设备列表、设备标识、移除设备和会话接口，以及类型化渲染目标和通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动。客户端、服务和核心库须使用相同的 ABI 版本。
 
 构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。
 
-Ubuntu 上还需安装 `libavcodec-dev libavutil-dev` 来构建 MiniRTC，安装 `zlib1g-dev libbz2-dev` 来构建更新模块，以及安装 `libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxau-dev libsystemd-dev libpulse-dev` 来构建被控服务。
+Ubuntu 上还需安装 `libavcodec-dev libavutil-dev` 来构建 MiniRTC，安装 `zlib1g-dev libbz2-dev` 来构建更新模块，以及安装 `libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxau-dev libsystemd-dev libpulse-dev` 来构建被控服务。安装 `libpipewire-0.3-dev` 可编译 Wayland Portal 后端。安装 `libdrm-dev libgbm-dev libegl-dev libgles-dev` 并设置 `-DP2PREMOTE_LINUX_HOST_KMS=ON` 可编译 KMS 后端。运行 Portal 后端需要 PipeWire 以及支持 `RemoteDesktop` 和 `ScreenCast` 的桌面 Portal。
 
 ```bash
 bash tools/minirtc_probe/Build-Linux.sh
@@ -425,7 +431,7 @@ p2premote
 
 MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时给脚本设置 `P2PREMOTE_LINUX_MINIRTC_DIR`，并把同一路径作为 CMake 的 `-DP2PREMOTE_LINUX_MINIRTC_DIR`。Xmake 可通过 `XMAKE_BIN` 指定。
 
-安装后，在「本机」打开「允许远程控制本机」，通过桌面的 PolicyKit 授权，再按需打开「允许局域网连接」。首次安装默认关闭被控。接收授权保存在当前安装的 `host.enabled` 标记中。Linux 被控支持 Xorg 同屏控制，采集跟随活动的虚拟终端，键鼠通过内核的 `/dev/uinput` 注入。登录界面和用户桌面都应运行 Xorg。
+安装后，在「本机」打开「允许远程控制本机」，通过桌面的 PolicyKit 授权，再按需打开「允许局域网连接」。首次安装默认关闭被控。接收授权保存在当前安装的 `host.enabled` 标记中。Xorg 被控跟随活动的虚拟终端，已登录的 Wayland 桌面按前述条件自动选择 KMS。
 
 默认情况下，退出或强制结束客户端会断开远程会话，服务进入休眠。关闭窗口到托盘会保留前台进程。虚拟机需要在客户端退出后或登录前继续接收时，可以单独开启「无人值守」。关闭「允许远程控制本机」会停止并移除被控服务。
 

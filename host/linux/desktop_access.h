@@ -21,7 +21,7 @@ public:
         return state == DesktopSessionState::ready && target_.valid() && target_ == target;
     }
     std::optional<DesktopTarget> UserTarget() const {
-        if (!target_.valid() || target_.session_id.empty()) return {};
+        if (!target_.valid() || !target_.unlocked || target_.session_id.empty()) return {};
         return target_;
     }
 

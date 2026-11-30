@@ -412,7 +412,8 @@ void X11ShmCapturer::UpdateDesktop() {
     // Login and lock screens remain valid Xorg capture targets, with no
     // user clipboard or audio attached to their desktop identity.
     DesktopTarget desktop{DisplayServer::x11, current_target_.uid, {}, vt, {}, current_desktop_.epoch, true};
-    if (const auto login = ActiveUserDesktop(); login && login->vt == vt && login->valid()) {
+    if (const auto login = ActiveUserDesktop(); login && login->server == DisplayServer::x11 &&
+        login->vt == vt && login->valid()) {
         desktop.uid = login->uid;
         desktop.session_id = login->session_id;
         desktop.runtime_dir = login->runtime_dir;

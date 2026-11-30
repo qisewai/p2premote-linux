@@ -25,6 +25,7 @@ TMPDIR="$work" "$1" --appimage-extract-and-run --install-and-enable-host
 )");
 
 QString describeDesktopStatus(const QString& state) {
+    if (state == QStringLiteral("waiting_backend")) return QStringLiteral("正在等待兼容的本机桌面");
     if (state == QStringLiteral("display")) return QStringLiteral("已连接，正在等待活动的桌面");
     if (state == QStringLiteral("permission")) return QStringLiteral("正在等待系统授予屏幕共享权限");
     if (state == QStringLiteral("revoked")) return QStringLiteral("屏幕共享已停止，请重新开启或授权");

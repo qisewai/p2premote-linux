@@ -3,6 +3,9 @@
 #include "desktop_audio.h"
 #include "service_support.h"
 #include "backend_factory.h"
+#if P2PREMOTE_LINUX_HOST_KMS
+#include "kms_desktop_session.h"
+#endif
 
 #include <charconv>
 #include <csignal>
@@ -31,7 +34,7 @@ std::string DefaultHostname() {
 
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " --code <6-32 chars> [--port 27887] [--fps 30] [--max-height 1080] [--name <hostname>] [--backend=auto|x11] [--probe]\n"
+              << " --code <6-32 chars> [--port 27887] [--fps 30] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms] [--probe]\n"
               << "  Environment fallback: P2PREMOTE_ACCESS_CODE\n";
 }
 
@@ -46,6 +49,9 @@ int ParseNumber(std::string_view text) {
 int main(int argc, char** argv) {
     using namespace p2premote::linux_host;
 
+#if P2PREMOTE_LINUX_HOST_KMS
+    if (argc == 2 && std::string_view(argv[1]) == "--wake-kms-display") return RunKmsDisplayWake();
+#endif
     if (argc == 2 && std::string_view(argv[1]) == "--capture-desktop-audio") return RunDesktopAudioCapture();
     if (argc == 2 && std::string_view(argv[1]) == "--enable-port-forward") return SetServicePortForward(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-port-forward") return SetServicePortForward(false);
@@ -129,13 +135,22 @@ int main(int argc, char** argv) {
 
     if (probe) {
         const auto capabilities = ProbeDesktop(cfg.backend);
-        std::cout << std::boolalpha << "{\"backend\":\"x11\",\"built\":" << capabilities.x11_built
+        std::cout << std::boolalpha << "{\"backend\":\"" << BackendName(capabilities.backend)
+                  << "\",\"built\":" << capabilities.built
                   << ",\"xorg_active\":" << capabilities.xorg_active
                   << ",\"uinput_writable\":" << capabilities.uinput_writable
+                  << ",\"wayland_active\":" << capabilities.wayland_active
+                  << ",\"unlocked\":" << capabilities.unlocked
+                  << ",\"portal_available\":" << capabilities.portal_available
+                  << ",\"kms_available\":" << capabilities.kms_available
                   << ",\"reason\":\"" << capabilities.reason << "\"}\n";
         return 0;
     }
     if (system_service) {
+        if (cfg.backend == BackendPreference::wayland) {
+            std::cerr << "Error: Wayland sharing must run as the graphical session user.\n";
+            return 2;
+        }
         return RunSystemService(argc, argv, std::move(cfg));
     }
     if (cfg.access_code.size() < 6 || cfg.access_code.size() > 32) {
@@ -148,6 +163,13 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, OnSignal);
     std::signal(SIGPIPE, SIG_IGN);
 
+    cfg.backend = ResolveBackend(cfg.backend);
+    auto desktop = CreateDesktopSession(cfg.backend, cfg.fps);
+    if (!desktop) {
+        std::cerr << "Error: could not open the " << BackendName(cfg.backend) << " desktop backend\n";
+        return 1;
+    }
+
     char temp_logs[] = "/tmp/p2premote-minirtc.XXXXXX";
     if (mkdtemp(temp_logs)) cfg.log_dir = temp_logs;
     else {
@@ -155,16 +177,20 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto session = std::make_unique<LinuxHostSession>(cfg, CreateDesktopSession(cfg.backend));
+    auto session = std::make_unique<LinuxHostSession>(cfg, std::move(desktop));
     if (!session->Valid()) {
         std::cerr << "Error: failed to initialize Linux host session.\n";
         return 1;
     }
 
-    std::cout << "[host] P2P Remote Linux Host running (backend=X11Shm+uinput, fps="
+    std::cout << "[host] P2P Remote Linux Host running (backend=" << BackendName(cfg.backend) << ", fps="
               << cfg.fps << ", max_height=" << cfg.max_height << ")\n" << std::flush;
 
     while (!g_stop.load(std::memory_order_acquire)) {
+        if (cfg.backend == BackendPreference::kms && session->DesktopRevoked()) {
+            std::cerr << "[kms] The console helper exited or the active login changed\n";
+            return 1;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     std::cout << "[host] shutting down...\n" << std::flush;

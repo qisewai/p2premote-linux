@@ -2,6 +2,16 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network WebSockets)
 option(P2PREMOTE_LINUX_HOST_X11 "Build the X11 desktop backend" ON)
+pkg_check_modules(LINUX_HOST_PIPEWIRE QUIET IMPORTED_TARGET libpipewire-0.3>=0.3.48)
+option(P2PREMOTE_LINUX_HOST_WAYLAND "Build the Wayland Portal and PipeWire backend" ${LINUX_HOST_PIPEWIRE_FOUND})
+if(P2PREMOTE_LINUX_HOST_WAYLAND AND NOT LINUX_HOST_PIPEWIRE_FOUND)
+    message(FATAL_ERROR "Wayland hosting requires libpipewire-0.3 development headers (0.3.48 or newer).")
+endif()
+pkg_check_modules(LINUX_HOST_KMS QUIET IMPORTED_TARGET libdrm>=2.4.110 gbm egl glesv2)
+option(P2PREMOTE_LINUX_HOST_KMS "Build the DRM/KMS console backend" ${LINUX_HOST_KMS_FOUND})
+if(P2PREMOTE_LINUX_HOST_KMS AND NOT LINUX_HOST_KMS_FOUND)
+    message(FATAL_ERROR "KMS hosting requires libdrm 2.4.110 or newer, GBM, EGL and OpenGL ES development headers.")
+endif()
 if(P2PREMOTE_LINUX_HOST_X11)
     pkg_check_modules(LINUX_HOST_X11 REQUIRED IMPORTED_TARGET xcb xcb-shm xcb-xfixes xau)
 endif()
@@ -50,7 +60,10 @@ qt6_add_executable(p2premote_linux_host
     host/linux/backend_factory.cpp
     host/linux/cloud_host.cpp
     viewer/linux/cloud_connection.cpp)
-target_compile_definitions(p2premote_linux_host PRIVATE P2PREMOTE_LINUX_HOST_X11=$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>)
+target_compile_definitions(p2premote_linux_host PRIVATE
+    P2PREMOTE_LINUX_HOST_X11=$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>
+    P2PREMOTE_LINUX_HOST_WAYLAND=$<BOOL:${P2PREMOTE_LINUX_HOST_WAYLAND}>
+    P2PREMOTE_LINUX_HOST_KMS=$<BOOL:${P2PREMOTE_LINUX_HOST_KMS}>)
 target_compile_options(p2premote_linux_host PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(p2premote_linux_host PRIVATE core core/src viewer/linux)
 target_link_libraries(p2premote_linux_host PRIVATE p2premote_linux_host_session p2premote_update_core
@@ -60,9 +73,28 @@ if(P2PREMOTE_LINUX_HOST_X11)
         host/linux/x11_desktop_session.cpp
         host/linux/x11_shm_capturer.cpp
         host/linux/uinput_injector.cpp
-        host/linux/cursor_packet.cpp
-        host/linux/linux_key_map.cpp)
+        host/linux/cursor_packet.cpp)
     target_link_libraries(p2premote_linux_host PRIVATE PkgConfig::LINUX_HOST_X11)
+endif()
+if(P2PREMOTE_LINUX_HOST_WAYLAND)
+    target_sources(p2premote_linux_host PRIVATE host/linux/wayland_desktop_session.cpp
+        host/linux/wayland_portal.cpp host/linux/pipewire_capture.cpp)
+    target_link_libraries(p2premote_linux_host PRIVATE PkgConfig::LINUX_HOST_PIPEWIRE)
+endif()
+if(P2PREMOTE_LINUX_HOST_X11 OR P2PREMOTE_LINUX_HOST_WAYLAND)
+    target_sources(p2premote_linux_host PRIVATE host/linux/linux_key_map.cpp)
+endif()
+if(P2PREMOTE_LINUX_HOST_KMS)
+    target_sources(p2premote_linux_host PRIVATE host/linux/kms_desktop_session.cpp)
+    pkg_check_modules(LINUX_HOST_SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+    add_executable(p2premote_kms_helper host/linux/kms_helper.cpp host/linux/desktop_target.cpp
+        host/linux/uinput_injector.cpp host/linux/linux_key_map.cpp proto/input_protocol.cpp)
+    target_compile_features(p2premote_kms_helper PRIVATE cxx_std_20)
+    target_compile_options(p2premote_kms_helper PRIVATE -Wall -Wextra -Wpedantic)
+    target_include_directories(p2premote_kms_helper PRIVATE core/include proto/include)
+    target_link_libraries(p2premote_kms_helper PRIVATE PkgConfig::LINUX_HOST_SYSTEMD PkgConfig::LINUX_HOST_KMS pthread)
+    add_dependencies(p2premote_linux_host p2premote_kms_helper)
+    install(TARGETS p2premote_kms_helper RUNTIME DESTINATION "${P2PREMOTE_LINUX_APP_DIR}")
 endif()
 set_target_properties(p2premote_linux_host PROPERTIES
     BUILD_RPATH "\$ORIGIN/lib"

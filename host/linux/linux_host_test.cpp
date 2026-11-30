@@ -404,6 +404,14 @@ void CheckDesktopAccess() {
     desktop.target.session_id.clear(); // Greeter remains controllable, with no user audio or clipboard.
     desktop.state = DesktopSessionState::ready;
     Check(access.Activate(desktop.Target()) && access.CanInject() && !access.UserTarget());
+
+    desktop.target = {DisplayServer::kms_console, 1000, "seat", 2, "/run/user/1000", 4, false};
+    Check(access.Activate(desktop.Target()) && access.ControlEnabled() && !access.UserTarget());
+    access.Apply(InputPacket{InputKind::key_down, 30, 0, 0, 1, 857}, 857);
+    Check(desktop.input.packets == 3);
+    desktop.target.server = DisplayServer::wayland;
+    Check(access.Recheck(desktop.State(), desktop.Target(), 858));
+    Check(!access.Activate(desktop.Target()) && !access.UserTarget());
     desktop.Stop();
 }
 
@@ -418,7 +426,7 @@ void CheckMockHostSession() {
     std::condition_variable changed;
     std::vector<std::string> states;
     LinuxHostSession::CloudCallbacks callbacks{
-        [](std::string, std::uint64_t) {}, [](std::uint64_t) {}, [&](std::string_view state) {
+        [](std::string, std::uint64_t) {}, [](std::uint64_t) {}, [&](std::string_view state, std::uint64_t) {
             std::lock_guard lock(mutex);
             states.emplace_back(state);
             changed.notify_one();
@@ -478,6 +486,55 @@ void CheckMockHostSession() {
     rmdir(directory);
 }
 
+void CheckKmsWake() {
+    using namespace p2premote;
+    using namespace p2premote::linux_host;
+    auto backend = std::make_unique<MockDesktopSession>();
+    auto* desktop = backend.get();
+    desktop->input.available = true;
+    char directory[] = "/tmp/p2premote-kms-test-XXXXXX";
+    Check(mkdtemp(directory));
+    HostConfig config;
+    config.backend = BackendPreference::kms;
+    config.log_dir = directory;
+    LinuxHostSession host(config, std::move(backend), LinuxHostSession::CloudCallbacks{
+        [](std::string, std::uint64_t) {}, [](std::uint64_t) {}, [](std::string_view, std::uint64_t) {}});
+    desktop->state = DesktopSessionState::waiting_desktop;
+    const auto move = EncodeInput({InputKind::move, 0, 1, 1, 1, 100});
+    const auto move_while_waiting = [&] {
+        const auto& peer = mock_peer.callbacks;
+        peer.on_connection_status(Connected, nullptr, 0, peer.user_data);
+        peer.on_receive_data_buffer(reinterpret_cast<const char*>(move.data()), move.size(), "viewer", 6,
+            "pointer", 7, peer.user_data);
+    };
+    Check(host.StartCloudPeer(TurnDisabled, false));
+    move_while_waiting();
+    Check(desktop->input.wakes == 0 && desktop->input.packets == 0);
+    host.StopCloudPeer();
+    Check(host.StartCloudPeer(TurnDisabled, true) && desktop->input.wakes == 1);
+    move_while_waiting();
+    Check(desktop->input.wakes == 2 && desktop->input.packets == 0);
+    host.StopCloudPeer();
+    unlink((config.log_dir + "/console.lock").c_str());
+    rmdir(directory);
+}
+
+void CheckAutomaticDesktopSelection() {
+    using namespace p2premote::linux_host;
+    Check(AutomaticBackend(DisplayServer::x11, true) == BackendPreference::x11);
+    Check(AutomaticBackend(DisplayServer::unknown, true) == BackendPreference::x11);
+    Check(AutomaticBackend(DisplayServer::wayland, true) == BackendPreference::kms);
+    Check(AutomaticBackend(DisplayServer::wayland, false) == BackendPreference::wayland);
+    const DesktopSelection before{BackendPreference::kms,
+        DesktopTarget{DisplayServer::wayland, 1000, "first", 2, "/run/user/1000", 1, true}};
+    auto after = before;
+    after.console->unlocked = false;
+    Check(before == after);
+    after.console->session_id = "next";
+    Check(before != after);
+    Check(before != DesktopSelection{BackendPreference::x11, {}});
+}
+
 } // namespace
 
 int main() {
@@ -486,6 +543,8 @@ int main() {
     CheckFrameFormatsAndActivity();
     CheckDesktopAccess();
     CheckMockHostSession();
+    CheckKmsWake();
+    CheckAutomaticDesktopSelection();
     CheckUserPluginRelay(RelayEnd::switch_user);
     CheckUserPluginRelay(RelayEnd::agent_exit);
     CheckUserPluginRelay(RelayEnd::logoff);

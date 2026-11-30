@@ -162,7 +162,7 @@ public:
             if (auto* reply = std::exchange(login_reply_, nullptr)) reply->abort();
             token_.clear();
             ice_ = {};
-            if (media_) media_->StopCloudPeer();
+            resetMedia();
             socket_.abort();
             Publish("standby");
         } else if (active && state_ == State::standby) {
@@ -173,15 +173,33 @@ public:
 
     bool inSession() const noexcept { return state_ == State::session; }
 
+    void refreshDesktop(BackendPreference backend, bool changed) {
+        media_config_.backend = backend;
+        if (!media_ || (!changed && !media_->DesktopRevoked())) return;
+        if (inSession()) endRoom();
+        resetMedia();
+    }
+
 private:
     enum class State { retry, login, opening, waiting, session, locked, standby };
 
+    void resetMedia() {
+        ++media_binding_;
+        media_.reset();
+    }
+
+    bool currentMedia(std::uint64_t binding, std::uint64_t generation) const {
+        return state_ == State::session && media_ && binding == media_binding_ && generation == media_->PeerGeneration();
+    }
+
     bool ensureMedia() {
+        refreshDesktop(media_config_.backend, false);
         if (media_) return true;
+        const auto binding = ++media_binding_;
         LinuxHostSession::CloudCallbacks callbacks;
-        callbacks.send_signal = [this](std::string payload, std::uint64_t generation) {
-            QMetaObject::invokeMethod(this, [this, payload = std::move(payload), generation] {
-                if (state_ != State::session || generation != media_->PeerGeneration()) return;
+        callbacks.send_signal = [this, binding](std::string payload, std::uint64_t generation) {
+            QMetaObject::invokeMethod(this, [this, binding, payload = std::move(payload), generation] {
+                if (!currentMedia(binding, generation)) return;
                 const auto body = QByteArray::fromStdString(payload);
                 const auto type = QJsonDocument::fromJson(body).object().value("type").toString();
                 if (type == "offer" || type == "new_candidate" || type == "new_candidate_mid") {
@@ -189,22 +207,21 @@ private:
                 }
             }, Qt::QueuedConnection);
         };
-        callbacks.disconnected = [this](std::uint64_t generation) {
-            QMetaObject::invokeMethod(this, [this, generation] {
-                if (state_ == State::session && generation == media_->PeerGeneration()) endRoom();
+        callbacks.disconnected = [this, binding](std::uint64_t generation) {
+            QMetaObject::invokeMethod(this, [this, binding, generation] {
+                if (currentMedia(binding, generation)) endRoom();
             }, Qt::QueuedConnection);
         };
-        callbacks.status = [this](std::string_view status) {
-            const auto generation = media_->PeerGeneration();
-            QMetaObject::invokeMethod(this, [this, status, generation] {
-                if (state_ != State::session || generation != media_->PeerGeneration()) return;
+        callbacks.status = [this, binding](std::string_view status, std::uint64_t generation) {
+            QMetaObject::invokeMethod(this, [this, binding, status, generation] {
+                if (!currentMedia(binding, generation)) return;
                 deadline_.stop();
                 Publish(status);
             }, Qt::QueuedConnection);
         };
         media_ = std::make_unique<LinuxHostSession>(
-            media_config_, CreateDesktopSession(media_config_.backend), std::move(callbacks));
-        if (!media_->Valid()) media_.reset();
+            media_config_, CreateDesktopSession(media_config_.backend, media_config_.fps, true), std::move(callbacks));
+        if (!media_->Valid()) resetMedia();
         return media_ != nullptr;
     }
 
@@ -355,6 +372,7 @@ private:
     QTimer retry_, deadline_, ping_timer_;
     int retry_ms_{500};
     State state_{State::retry};
+    std::uint64_t media_binding_{};
     std::unique_ptr<LinuxHostSession> media_;
 };
 
@@ -542,17 +560,24 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
 
     QCoreApplication app(argc, argv);
 
+    auto desktop = SelectDesktop(lan_base.backend);
     std::unique_ptr<LinuxHostSession> lan_session;
-    auto start_lan = [&]() -> bool {
-        auto next = std::make_unique<LinuxHostSession>(lan_cfg, CreateDesktopSession(lan_cfg.backend));
-        if (!next->Valid()) return false;
+    auto next_lan_start = std::chrono::steady_clock::now();
+    auto start_lan = [&]() -> std::string_view {
+        next_lan_start = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        lan_cfg.backend = desktop.backend;
+        auto capture = CreateDesktopSession(lan_cfg.backend, lan_cfg.fps, true);
+        if (!capture) return "waiting_backend";
+        auto next = std::make_unique<LinuxHostSession>(lan_cfg, std::move(capture));
+        if (!next->Valid()) return "error";
         lan_session = std::move(next);
-        return true;
+        return "waiting";
     };
 
     std::unique_ptr<CloudHost> cloud_service;
     if (cloud_cfg) {
         HostConfig media = lan_base;
+        media.backend = desktop.backend;
         media.access_code.clear();
         cloud_service = std::make_unique<CloudHost>(std::move(*cloud_cfg), std::move(media));
     }
@@ -562,15 +587,12 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
 
     if (lan_configured) {
         if (initial_active) {
-            if (start_lan()) {
-                NotifyHostState("waiting", lan_cfg.port, false);
-            } else if (!cloud_service) {
+            const auto status = start_lan();
+            if (status == "error" && !cloud_service) {
                 std::cerr << "[host] Failed to initialize Linux LAN host session\n";
                 return 1;
-            } else {
-                std::cerr << "[host] Failed to initialize Linux LAN host session; continuing with cloud channel\n";
-                NotifyHostState("error", lan_cfg.port, false);
             }
+            NotifyHostState(status, lan_cfg.port, false);
         } else {
             NotifyHostState("standby", lan_cfg.port, false);
         }
@@ -602,15 +624,30 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
             return;
         }
         const bool active = should_run();
+        bool changed{};
+        if (active) {
+            auto selected = SelectDesktop(lan_base.backend);
+            changed = selected != desktop;
+            if (changed) {
+                desktop = std::move(selected);
+                std::cout << "[host] Active desktop backend: " << BackendName(desktop.backend) << '\n' << std::flush;
+            }
+        }
         if (lan_configured) {
-            if (active && !lan_session) {
-                if (start_lan()) NotifyHostState("waiting", lan_cfg.port, false);
+            if (active && (changed || (lan_session && lan_session->DesktopRevoked()))) {
+                lan_session.reset();
+                next_lan_start = std::chrono::steady_clock::now();
+            }
+            if (active && !lan_session && std::chrono::steady_clock::now() >= next_lan_start) {
+                NotifyHostState(start_lan(), lan_cfg.port, false);
             } else if (!active && lan_session) {
                 lan_session.reset();
+                next_lan_start = std::chrono::steady_clock::now();
                 NotifyHostState("standby", lan_cfg.port, false);
             }
         }
         if (cloud_service) {
+            if (active) cloud_service->refreshDesktop(desktop.backend, changed);
             cloud_service->setActive(active);
         }
     });

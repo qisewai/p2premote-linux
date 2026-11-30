@@ -36,13 +36,19 @@ std::optional<DesktopTarget> ActiveUserDesktop() {
     char* type{};
     if (sd_session_get_type(id, &type) < 0) return {};
     const CString desktop_type(type, std::free);
-    const auto server = std::string_view(type) == "x11" ? DisplayServer::x11 : DisplayServer::unknown;
+    DisplayServer server = DisplayServer::unknown;
+    if (std::string_view(type) == "x11") server = DisplayServer::x11;
+    if (std::string_view(type) == "wayland") server = DisplayServer::wayland;
     if (server == DisplayServer::unknown) return {};
     char* role{};
     if (sd_session_get_class(id, &role) < 0) return {};
     const CString session_class(role, std::free);
     unsigned vt{};
-    if (std::string_view(role) != "user" || sd_session_get_vt(id, &vt) < 0 || !vt) return {};
+    if (std::string_view(role) != "user") return {};
+    if (sd_session_get_vt(id, &vt) < 0 || !vt) {
+        if (server == DisplayServer::x11) return {};
+        vt = 0;
+    }
     return DesktopTarget{server, uid, id, vt, "/run/user/" + std::to_string(uid), 1, Unlocked(id)};
 }
 

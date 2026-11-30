@@ -40,7 +40,7 @@ public:
     struct CloudCallbacks {
         std::function<void(std::string, std::uint64_t)> send_signal;
         std::function<void(std::uint64_t)> disconnected;
-        std::function<void(std::string_view)> status;
+        std::function<void(std::string_view, std::uint64_t)> status;
     };
 
     LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSession> desktop,
@@ -51,6 +51,7 @@ public:
     LinuxHostSession& operator=(const LinuxHostSession&) = delete;
 
     bool Valid() const noexcept { return capture_thread_.joinable(); }
+    bool DesktopRevoked() const { return desktop_ && desktop_->State() == DesktopSessionState::revoked; }
     bool SupportsControl() const { return desktop_access_.CanInject(); }
     bool PeerActive() const noexcept { return peer_active_.load(std::memory_order_acquire); }
     bool StartCloudPeer(TurnMode turn, bool control);

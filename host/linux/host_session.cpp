@@ -134,7 +134,7 @@ void LinuxHostSession::OnClientEnded(const std::string& reason) {
 }
 
 void LinuxHostSession::PublishState(std::string_view state) {
-    if (cloud_) cloud_->status(state);
+    if (cloud_) cloud_->status(state, PeerGeneration());
     else NotifyHostState(state, config_.port);
 }
 
@@ -189,7 +189,8 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         unlock();
         return false;
     }
-    const bool allow_tunnel = control && SupportsControl();
+    const bool kms_console = config_.backend == BackendPreference::kms;
+    const bool allow_tunnel = control && SupportsControl() && !kms_console;
     if (api_->add_video(peer, kVideoStream) != 0 ||
         AddAudioStream(peer, kAudioStream) != 0 ||
         api_->add_data(peer, kControlStream, true) != 0 ||
@@ -214,7 +215,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
                 api_->send_reliable(peer_, frame.data(), frame.size(), p2premote::tunnel_channel_name) == 0;
         }, false);
     }
-    if (control) {
+    if (control && desktop_->Capabilities().user_plugin_bridge) {
         const std::lock_guard guard(clipboard_mutex_);
         clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); }, [this] { return desktop_->Target(); },
             [this](std::string_view frame) {
@@ -229,6 +230,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         const std::lock_guard ilock(input_mutex_);
         desktop_access_.Clear();
         desktop_access_.SetPeerControl(control);
+        if (kms_console && desktop_access_.ControlEnabled()) desktop_->Input()->WakeDisplay();
         peer_active_.store(true, std::memory_order_release);
     }
     return true;
@@ -394,7 +396,14 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     if (label == kPointerStream && packet->kind != InputKind::move) return;
 
     const std::lock_guard ilock(input_mutex_);
-    if (connected_.load(std::memory_order_acquire) && DesktopCurrentLocked()) desktop_access_.Apply(*packet, now);
+    if (!connected_.load(std::memory_order_acquire)) return;
+    if (DesktopCurrentLocked()) {
+        desktop_access_.Apply(*packet, now);
+    } else if (config_.backend == BackendPreference::kms && desktop_access_.ControlEnabled() &&
+        desktop_->State() == DesktopSessionState::waiting_desktop && (packet->kind == InputKind::move ||
+            packet->kind == InputKind::button_down || packet->kind == InputKind::key_down)) {
+        desktop_->Input()->WakeDisplay();
+    }
 }
 
 bool LinuxHostSession::DesktopCurrentLocked() const {
