@@ -1,3 +1,5 @@
+includes("openh264-desktop-test.lua")
+
 target("p2premote_minirtc")
     set_kind("shared")
     set_default(false)

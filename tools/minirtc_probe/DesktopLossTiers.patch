@@ -1,0 +1,488 @@
+diff --git a/src/fec/fec_adaptation_controller.cpp b/src/fec/fec_adaptation_controller.cpp
+index 61a2e81..940dd67 100644
+--- a/src/fec/fec_adaptation_controller.cpp
++++ b/src/fec/fec_adaptation_controller.cpp
+@@ -5,84 +5,82 @@
+ 
+ namespace minirtc {
+-int64_t DesktopLossBudget::Update(int64_t available, const FecNetworkSnapshot& network) {
+-  const auto& f = network.feedback;
+-  const int64_t now = network.now_ms;
+-  available = std::max<int64_t>(0, available);
+-  if (last_sample_ms_ >= 0 && now - last_sample_ms_ > 2500) {
+-    packets_ = lost_ = 0;
+-    clean_since_ms_ = -1;
+-    random_stable_since_ms_ = -1;
++namespace {
++struct DesktopLossTier {
++  int bitrate_percent;
++  int max_fps;
++  double loss_to_lower;
++  double loss_to_raise;
++};
++
++constexpr std::array<DesktopLossTier, 4> kDesktopLossTiers{{
++    {100, 60, 0.03, 0.00},
++    {75, 30, 0.07, 0.01},
++    {50, 20, 0.12, 0.025},
++    {30, 12, 1.00, 0.05},
++}};
++constexpr int64_t kLossSampleIntervalMs = 1000;
++constexpr int64_t kLossDropHoldMs = 2000;
++constexpr int64_t kLossRecoveryHoldMs = 12000;
++constexpr int64_t kFailedRecoveryCooldownMs = 30000;
++}  // namespace
++
++bool DesktopLossBudget::Update(const FecNetworkSnapshot& network) {
++  const auto& feedback = network.feedback;
++  const auto now = network.now_ms;
++  if (last_sample_ms_ >= 0 && now - last_sample_ms_ > 2200) {
++    high_loss_since_ms_ = stable_since_ms_ = -1;
++    last_rtt_ms_ = 0;
+   }
+-  if (now - last_sample_ms_ < 1000 || f.feedback_generation == generation_ ||
+-      f.last_feedback_ms < 0 || now - f.last_feedback_ms > 500 || f.samples < 40)
+-    return std::min(limit_, available);
++  // Read at most one rolling one-second snapshot per second. Missing or stale
++  // feedback cannot start a downshift or confirm that losses have recovered.
++  if ((last_sample_ms_ >= 0 && now - last_sample_ms_ < kLossSampleIntervalMs) ||
++      feedback.feedback_generation == generation_ || feedback.samples < 24 ||
++      feedback.last_feedback_ms < 0 || now < feedback.last_feedback_ms ||
++      now - feedback.last_feedback_ms > 750) {
++    return false;
++  }
++  generation_ = feedback.feedback_generation;
+   last_sample_ms_ = now;
+-  generation_ = f.feedback_generation;
+-  // Two windows reduce the impact of a few unlucky packets on a quiet link.
+-  const bool have_previous = packets_ != 0;
+-  packets_ += f.samples;
+-  lost_ += f.lost;
+-  if (!have_previous || packets_ < 120) return std::min(limit_, available);
+-  const double loss = double(lost_) / packets_;
+-  const bool high_loss = lost_ >= 4 && loss >= 0.02;
+-  packets_ = lost_ = 0;
+-  const int64_t sent = f.sent_bps[static_cast<size_t>(FecPacketKind::kMedia)];
+-  const bool no_queue_pressure =
+-      !network.congested && !network.delay_congested && network.queue_ms < 25;
+-  if (high_loss && sent > 0) {
+-    // Try a modest reduction. Repeat only when it helped, or when loss has
+-    // materially worsened alongside queue/congestion. Stable random loss must
+-    // not drive repeated cuts or permanently trap recovered headroom.
+-    const bool effective = sent < sent_before_cut_ * 0.95 &&
+-                           loss < loss_before_cut_ * 0.70;
+-    if (sent_before_cut_ > 0 && sent < sent_before_cut_ * 0.95 &&
+-        !effective && no_queue_pressure) {
+-      baseline_random_loss_ = std::max(baseline_random_loss_, loss);
+-      random_loss_proven_ = true;
+-    }
+-    const bool worsened_with_pressure =
+-        loss > std::max(loss_before_cut_, baseline_random_loss_) + 0.04 &&
+-        (!no_queue_pressure || loss >= 0.15);
+-    const bool first_trial =
+-        !sent_before_cut_ && (!random_loss_proven_ || loss > baseline_random_loss_ + 0.02);
+-    if (first_trial || effective || worsened_with_pressure) {
+-      const int64_t current = std::min(limit_, available);
+-      if (current > 0) {
+-        const int64_t operating = std::clamp(sent, current * 8 / 10, current);
+-        limit_ = std::min(current, std::max<int64_t>(300000, operating * 9 / 10));
+-        sent_before_cut_ = sent;
+-        loss_before_cut_ = loss;
+-        clean_since_ms_ = -1;
+-        random_stable_since_ms_ = -1;
+-      }
+-    }
++  const bool rtt_unstable = last_rtt_ms_ > 0 && network.rtt_ms > 0 &&
++      std::abs(network.rtt_ms - last_rtt_ms_) > 35;
++  last_rtt_ms_ = network.rtt_ms;
++
++  const auto& current = kDesktopLossTiers[tier_];
++  const auto loss = feedback.loss_rate();
++  if (tier_ + 1 < kDesktopLossTiers.size() && loss >= current.loss_to_lower) {
++    if (high_loss_since_ms_ < 0) high_loss_since_ms_ = now;
++  } else {
++    high_loss_since_ms_ = -1;
+   }
+-  if (loss > 0.005 || !no_queue_pressure) {
+-    clean_since_ms_ = -1;
+-  } else if (clean_since_ms_ < 0) {
+-    clean_since_ms_ = now;
+-  } else if (now - clean_since_ms_ >= 6000 && limit_ < available && sent >= limit_ * 0.70) {
+-    limit_ = std::min(available, limit_ + std::max<int64_t>(50000, limit_ / 16));
+-    sent_before_cut_ = 0;
+-    baseline_random_loss_ = 0;
+-    random_loss_proven_ = false;
+-    clean_since_ms_ = now;
++  if (tier_ > 0 && loss <= current.loss_to_raise && !rtt_unstable &&
++      !network.congested && !network.delay_congested && network.queue_ms < 30) {
++    if (stable_since_ms_ < 0) stable_since_ms_ = now;
++  } else {
++    stable_since_ms_ = -1;
+   }
+ 
+-  // If random loss is proven rate-independent and the path is uncongested,
+-  // release transient low caps once available bandwidth rises again.
+-  const int64_t unlatch_target = available * 9 / 10;
+-  if (!no_queue_pressure || !random_loss_proven_ ||
+-      loss > baseline_random_loss_ + 0.015 ||
+-      limit_ >= available * 85 / 100) {
+-    random_stable_since_ms_ = -1;
+-  } else if (random_stable_since_ms_ < 0) {
+-    random_stable_since_ms_ = now;
+-  } else if (now - random_stable_since_ms_ >= 2000 && sent >= limit_ * 65 / 100) {
+-    limit_ = std::min(unlatch_target, limit_ + std::max<int64_t>(250000, limit_ / 3));
+-    if (limit_ >= available * 85 / 100) sent_before_cut_ = 0;
+-    random_stable_since_ms_ = now;
++  if (high_loss_since_ms_ >= 0 && now - high_loss_since_ms_ >= kLossDropHoldMs) {
++    ++tier_;
++    if (last_raise_ms_ >= 0 && now - last_raise_ms_ < kLossRecoveryHoldMs) {
++      recovery_hold_until_ms_ = now + kFailedRecoveryCooldownMs;
++    }
++    last_raise_ms_ = -1;
++  } else if (stable_since_ms_ >= 0 && now >= recovery_hold_until_ms_ &&
++             now - stable_since_ms_ >= kLossRecoveryHoldMs) {
++    --tier_;
++    last_raise_ms_ = now;
++  } else {
++    return false;
+   }
+-  return std::min(limit_, available);
++  high_loss_since_ms_ = stable_since_ms_ = -1;
++  return true;
++}
++
++int64_t DesktopLossBudget::LimitBitrate(int64_t available) const {
++  return std::max<int64_t>(0, available) * kDesktopLossTiers[tier_].bitrate_percent / 100;
++}
++
++int DesktopLossBudget::LimitFrameRate(int configured_fps) const {
++  return std::min(configured_fps, kDesktopLossTiers[tier_].max_fps);
+ }
+ 
+diff --git a/src/fec/fec_adaptation_controller.h b/src/fec/fec_adaptation_controller.h
+index d752e9f..c84959d 100644
+--- a/src/fec/fec_adaptation_controller.h
++++ b/src/fec/fec_adaptation_controller.h
+@@ -77,18 +77,19 @@ struct FecNetworkSnapshot {
+ };
+ 
+-// Per desktop stream. Sample non-overlapping primary-packet feedback windows
+-// after reordering grace, independently of individual transport reports.
++// Per desktop stream. Only fresh video loss samples select a lower tier;
++// delay variation and outgoing queue pressure can postpone recovery.
+ class DesktopLossBudget {
+  public:
+-  int64_t Update(int64_t available, const FecNetworkSnapshot& network);
++  bool Update(const FecNetworkSnapshot& network);
++  int64_t LimitBitrate(int64_t available) const;
++  int LimitFrameRate(int configured_fps) const;
++  size_t tier() const { return tier_; }
++
+  private:
+-  int64_t limit_ = INT64_MAX, last_sample_ms_ = -1, clean_since_ms_ = -1;
+-  int64_t random_stable_since_ms_ = -1;
+-  int64_t sent_before_cut_ = 0;
+-  double loss_before_cut_ = 0;
+-  double baseline_random_loss_ = 0;
+-  bool random_loss_proven_ = false;
++  size_t tier_ = 0;
++  int64_t last_sample_ms_ = -1, last_rtt_ms_ = 0;
++  int64_t high_loss_since_ms_ = -1, stable_since_ms_ = -1;
++  int64_t last_raise_ms_ = -1, recovery_hold_until_ms_ = -1;
+   uint64_t generation_ = 0;
+-  size_t packets_ = 0, lost_ = 0;
+ };
+ 
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 3ff63c9..f220200 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -61,19 +61,4 @@ bool ShouldApplyVideoBitrate(int target, std::optional<int> applied) {
+ }
+ 
+-std::pair<int, int> ChooseRecoveryDownscaleSize(int source_width, int source_height,
+-                                                int64_t media_bps) {
+-  if (source_width < 2 || source_height < 2) {
+-    return {source_width, source_height};
+-  }
+-  const int max_w = (media_bps > 0 && media_bps < 550'000) ? 960 : 1280;
+-  const int max_h = (media_bps > 0 && media_bps < 550'000) ? 540 : 720;
+-  auto [rw, rh] = FitVideoResolution(source_width, source_height, max_w, max_h);
+-  rw = std::max(2, rw & ~1);
+-  rh = std::max(2, rh & ~1);
+-  if (rw > source_width) rw = source_width;
+-  if (rh > source_height) rh = source_height;
+-  return {rw, rh};
+-}
+-
+ }  // namespace
+ 
+@@ -809,4 +794,5 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+     auto& cadence = video_frame_cadences_[channel_name];
+     const int64_t now_us = clock_->CurrentTimeUs();
++    cadence.SetFrameRateLimit(context->desktop_loss_budget.LimitFrameRate(media_config_.max_frame_rate));
+     const bool resume_desktop =
+         media_config_.video_content_type == VideoContentType::ScreenContent &&
+@@ -886,13 +872,4 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+       context->ResetEncodeQueueDelayTracking();
+       context->post_upgrade_protection_until_ms = 0;
+-      context->recovery_downscale_active = false;
+-      context->recovery_downscale_width = 0;
+-      context->recovery_downscale_height = 0;
+-      context->recovery_downscale_until_ms = 0;
+-      context->recovery_healthy_since_ms = 0;
+-      context->last_capture_submit_ms = 0;
+-      context->slow_capture_streak = 0;
+-      context->last_fir_ms = 0;
+-      context->recent_fir_count = 0;
+     }
+ 
+@@ -916,72 +893,4 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+         media_config_.video_content_type == VideoContentType::ScreenContent &&
+         media_config_.video_degradation_preference == VideoDegradationPreference::MaintainResolution;
+-    if (fixed_desktop_size) {
+-      const int64_t now_ms = clock_->CurrentTimeMs();
+-      const int64_t capture_gap_ms = context->last_capture_submit_ms > 0
+-                                         ? now_ms - context->last_capture_submit_ms
+-                                         : 0;
+-      context->last_capture_submit_ms = now_ms;
+-      if (capture_gap_ms >= 90) {
+-        ++context->slow_capture_streak;
+-      } else {
+-        context->slow_capture_streak = 0;
+-      }
+-      if (force_i_frame) {
+-        if (context->last_fir_ms > 0 && now_ms - context->last_fir_ms <= 5000) {
+-          ++context->recent_fir_count;
+-        } else {
+-          context->recent_fir_count = 1;
+-        }
+-        context->last_fir_ms = now_ms;
+-      }
+-
+-      int64_t media_bps = context->fec_protection.media_bitrate_bps;
+-      if (media_bps <= 0) media_bps = video_transport_bitrate_bps_.load();
+-      if (media_bps <= 0) media_bps = target_bitrate_;
+-      const float loss_ratio = std::max(video_loss_ratio_.load(std::memory_order_relaxed),
+-                                        context->last_feedback_loss_rate);
+-      const bool is_relay = relay_path_state_.load(std::memory_order_acquire) == 1;
+-      const int64_t queue_ms = paced_sender_ ? paced_sender_->OldestPacketWaitTime().ms() : 0;
+-
+-      if (force_i_frame && media_bps > 0 && media_bps < 1'400'000 &&
+-          (is_relay || loss_ratio >= 0.02f || context->recent_fir_count >= 2)) {
+-        const auto [rw, rh] = ChooseRecoveryDownscaleSize(source_width, source_height, media_bps);
+-        if (rw < source_width || rh < source_height) {
+-          if (!context->recovery_downscale_active ||
+-              context->recovery_downscale_width != rw ||
+-              context->recovery_downscale_height != rh) {
+-            LOG_INFO("Desktop recovery downscale active: channel={} {}x{} -> {}x{} media_bps={} loss={:.3f} relay={} firs={}",
+-                     channel_name, source_width, source_height, rw, rh,
+-                     media_bps, loss_ratio, is_relay ? 1 : 0, context->recent_fir_count);
+-          }
+-          context->recovery_downscale_active = true;
+-          context->recovery_downscale_width = rw;
+-          context->recovery_downscale_height = rh;
+-          context->recovery_downscale_until_ms = now_ms + 3000;
+-          context->recovery_healthy_since_ms = 0;
+-        }
+-      } else if (context->recovery_downscale_active) {
+-        const bool no_recent_fir = context->last_fir_ms <= 0 || now_ms - context->last_fir_ms >= 1500;
+-        const bool queue_clear = queue_ms < 40;
+-        const bool static_ready = context->slow_capture_streak >= 3 && queue_clear && no_recent_fir;
+-        const bool bw_healthy = media_bps >= 1'600'000 && loss_ratio < 0.08f && queue_clear && no_recent_fir;
+-        if (bw_healthy) {
+-          if (!context->recovery_healthy_since_ms) context->recovery_healthy_since_ms = now_ms;
+-        } else {
+-          context->recovery_healthy_since_ms = 0;
+-        }
+-        if (now_ms >= context->recovery_downscale_until_ms &&
+-            (static_ready || (bw_healthy && now_ms - context->recovery_healthy_since_ms >= 1500))) {
+-          context->recovery_downscale_active = false;
+-          context->recovery_downscale_width = 0;
+-          context->recovery_downscale_height = 0;
+-          context->recovery_healthy_since_ms = 0;
+-          LOG_INFO("Desktop recovery downscale restored to native: channel={} native={}x{} media_bps={} reason={}",
+-                   channel_name, source_width, source_height, media_bps,
+-                   static_ready ? "static" : "bandwidth");
+-        }
+-      }
+-    }
+-
+     if (UsesBoundedVideoQueue(media_config_)) {
+       int video_count = 0;
+@@ -1008,5 +917,5 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+           PrepareStartupKeyframe(context, frame_bitrate, &force_i_frame);
+ 
+-      if (!startup_keyframe && force_i_frame && resolution_adapter_) {
++      if (!fixed_desktop_size && !startup_keyframe && force_i_frame && resolution_adapter_) {
+         int width = 0;
+         int height = 0;
+@@ -1035,9 +944,5 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+     // display/viewport change. Scaling happens once, on the encode queue.
+     const auto target_resolution = fixed_desktop_size
+-        ? (context->recovery_downscale_active
+-               ? FitVideoResolution(source_width, source_height,
+-                                    context->recovery_downscale_width,
+-                                    context->recovery_downscale_height)
+-               : std::make_pair(source_width, source_height))
++        ? std::make_pair(source_width, source_height)
+         : FitVideoResolution(source_width, source_height,
+                              context->target_width.value_or(source_width),
+@@ -2291,30 +2196,8 @@ int IceTransportController::OnVideoEncoded(
+             media_bps > 0 ? static_cast<int64_t>(encoded_frame.Size()) * 8000 / media_bps
+                           : 0;
+-        const float loss_ratio = std::max(video_loss_ratio_.load(std::memory_order_relaxed),
+-                                          context->last_feedback_loss_rate);
+-        const bool is_relay = relay_path_state_.load(std::memory_order_acquire) == 1;
+-        LOG_INFO("Encoded keyframe: channel={} res={}x{} bytes={} media_bps={} serialize_ms={} recovery_downscale={}",
++        LOG_INFO("Encoded keyframe: channel={} res={}x{} bytes={} media_bps={} serialize_ms={} loss_tier={}",
+                  channel_name, encoded_frame.EncodedWidth(), encoded_frame.EncodedHeight(),
+                  encoded_frame.Size(), media_bps, serialize_ms,
+-                 context->recovery_downscale_active ? 1 : 0);
+-        if (serialize_ms > 350 && context->slow_capture_streak < 3 && (is_relay || loss_ratio >= 0.02f) &&
+-            context->source_width > 0 && context->source_height > 0) {
+-          const auto [rw, rh] = ChooseRecoveryDownscaleSize(
+-              context->source_width, context->source_height, media_bps);
+-          if (rw < context->source_width || rh < context->source_height) {
+-            if (!context->recovery_downscale_active ||
+-                context->recovery_downscale_width != rw ||
+-                context->recovery_downscale_height != rh) {
+-              LOG_INFO("Desktop recovery downscale pre-armed: channel={} {}x{} -> {}x{} serialize_ms={} media_bps={}",
+-                       channel_name, context->source_width, context->source_height,
+-                       rw, rh, serialize_ms, media_bps);
+-            }
+-            context->recovery_downscale_active = true;
+-            context->recovery_downscale_width = rw;
+-            context->recovery_downscale_height = rh;
+-            context->recovery_downscale_until_ms = now_ms + 3000;
+-            context->recovery_healthy_since_ms = 0;
+-          }
+-        }
++                 context->desktop_loss_budget.tier());
+       }
+     }
+@@ -2913,5 +2796,5 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+     if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
+     self->video_bitrate_limit_bps_ = max_bitrate_bps;
+-    {
++    if (max_bitrate_bps == 0) {
+       std::unique_lock lock(self->stream_senders_mutex_);
+       for (const auto& item : self->stream_senders_)
+@@ -3128,13 +3011,4 @@ int IceTransportController::UpdateVideoSettings(
+       context->regular_keyframe_size_budget_bytes = 0;
+       context->resolution_upgrade_network_blocked = false;
+-      context->recovery_downscale_active = false;
+-      context->recovery_downscale_width = 0;
+-      context->recovery_downscale_height = 0;
+-      context->recovery_downscale_until_ms = 0;
+-      context->recovery_healthy_since_ms = 0;
+-      context->last_capture_submit_ms = 0;
+-      context->slow_capture_streak = 0;
+-      context->last_fir_ms = 0;
+-      context->recent_fir_count = 0;
+       self->FullIntraRequest(name);
+     }
+@@ -4008,13 +3882,7 @@ void IceTransportController::ResetFecAdaptation() {
+     item.second->desktop_loss_budget = {};
+     item.second->rtx_bitrate_ewma = 0;
+-    item.second->last_feedback_loss_rate = 0.0f;
+     item.second->last_keyframe_bytes = 0;
+     item.second->last_keyframe_width = 0;
+     item.second->last_keyframe_height = 0;
+-    item.second->recovery_downscale_active = false;
+-    item.second->recovery_downscale_width = 0;
+-    item.second->recovery_downscale_height = 0;
+-    item.second->recovery_downscale_until_ms = 0;
+-    item.second->recovery_healthy_since_ms = 0;
+   }
+ }
+@@ -4103,5 +3971,4 @@ void IceTransportController::UpdateFecProtection() {
+       if (feedback != fec_feedback_snapshots_.end()) {
+         network.feedback = feedback->second;
+-        c->last_feedback_loss_rate = static_cast<float>(network.feedback.loss_rate());
+       }
+       if (new_snapshot) {
+@@ -4129,6 +3996,13 @@ void IceTransportController::UpdateFecProtection() {
+         config = c->fec_controller.Update(mode, network);
+         int64_t allocation = loss_budget_bps;
+-        if (limit > 0 && media_config_.video_content_type == VideoContentType::ScreenContent)
+-          allocation = c->desktop_loss_budget.Update(allocation, network);
++        if (limit > 0 && media_config_.video_content_type == VideoContentType::ScreenContent) {
++          if (c->desktop_loss_budget.Update(network)) {
++            LOG_INFO("Desktop loss tier changed: channel={} tier={} loss={:.3f} max_fps={} budget_bps={}",
++                     item.first, c->desktop_loss_budget.tier(), network.feedback.loss_rate(),
++                     c->desktop_loss_budget.LimitFrameRate(media_config_.max_frame_rate),
++                     c->desktop_loss_budget.LimitBitrate(allocation));
++          }
++          allocation = c->desktop_loss_budget.LimitBitrate(allocation);
++        }
+         loss_budget_bps = allocation;
+         config = AllocateFecBudget(config, allocation, network.feedback.payload_fraction);
+@@ -4142,7 +4016,5 @@ void IceTransportController::UpdateFecProtection() {
+             now_ms - c->fec_last_active_ms > 1000) {
+           c->fec_controller.Reset();
+-          c->desktop_loss_budget = {};
+           c->rtx_bitrate_ewma = 0;
+-          c->last_feedback_loss_rate = 0.0f;
+           c->fec_last_active_ms = -1;
+         }
+@@ -4161,5 +4033,5 @@ void IceTransportController::UpdateFecProtection() {
+                  "media_ceiling={} loss_budget_bps={} ratio={:.2f} kf_ratio={:.2f} "
+                  "media_bps={} fec_bps={} rtx_bps={} sent_media_bps={} "
+-                 "sent_fec_bps={} pacer_fec_dropped={} last_idr_bytes={} last_idr_res={}x{} downscale={}",
++                 "sent_fec_bps={} pacer_fec_dropped={} last_idr_bytes={} last_idr_res={}x{} loss_tier={} max_fps={}",
+                  item.first, int(mode), FecDecisionName(config.reason),
+                  network.feedback.samples, network.feedback.loss_rate(), rtt_ms,
+@@ -4176,5 +4048,6 @@ void IceTransportController::UpdateFecProtection() {
+                  sent_repairs, paced_sender_->FecDroppedPackets(),
+                  c->last_keyframe_bytes, c->last_keyframe_width, c->last_keyframe_height,
+-                 c->recovery_downscale_active ? 1 : 0);
++                 c->desktop_loss_budget.tier(),
++                 c->desktop_loss_budget.LimitFrameRate(media_config_.max_frame_rate));
+       }
+     }
+diff --git a/src/transport/ice_transport_controller.h b/src/transport/ice_transport_controller.h
+index 055c55d..90adf4b 100644
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -244,14 +244,4 @@ class IceTransportController
+     int64_t fec_last_active_ms = -1;
+     double rtx_bitrate_ewma = 0;
+-    float last_feedback_loss_rate = 0.0f;
+-    bool recovery_downscale_active = false;
+-    int recovery_downscale_width = 0;
+-    int recovery_downscale_height = 0;
+-    int64_t recovery_downscale_until_ms = 0;
+-    int64_t recovery_healthy_since_ms = 0;
+-    int64_t last_capture_submit_ms = 0;
+-    int slow_capture_streak = 0;
+-    int64_t last_fir_ms = 0;
+-    int recent_fir_count = 0;
+     int64_t last_keyframe_encoded_ms = 0;
+     size_t last_keyframe_bytes = 0;
+diff --git a/src/transport/video_frame_cadence.h b/src/transport/video_frame_cadence.h
+index 863d845..6c1bd2a 100644
+--- a/src/transport/video_frame_cadence.h
++++ b/src/transport/video_frame_cadence.h
+@@ -10,4 +10,5 @@
+ #include <algorithm>
+ #include <cstdint>
++#include <limits>
+ 
+ namespace minirtc {
+@@ -23,6 +24,8 @@ class VideoFrameCadence {
+   }
+ 
++  void SetFrameRateLimit(int limit) { frame_rate_limit_ = limit; }
++
+   bool Accept(int64_t now_us, int frame_rate, bool resume_desktop = false) {
+-    const int64_t interval_us = 1000000 / frame_rate;
++    const int64_t interval_us = 1000000 / std::min(frame_rate, frame_rate_limit_);
+     const int64_t jitter_us = std::min<int64_t>(4000, interval_us / 4);
+     if (resume_desktop) {
+@@ -42,4 +45,5 @@ class VideoFrameCadence {
+ 
+  private:
++  int frame_rate_limit_ = std::numeric_limits<int>::max();
+   int64_t next_frame_us_ = 0;
+   int64_t resume_until_us_ = 0;

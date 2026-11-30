@@ -1,8 +1,8 @@
 #pragma once
 
+#include "desktop_refresh_cadence.h"
 #include "video_frame_conversion.h"
 
-#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -12,7 +12,7 @@ enum class FrameSubmission { skip, convert, repeat };
 
 class VideoFrameCadence {
 public:
-    using Clock = std::chrono::steady_clock;
+    using Clock = DesktopRefreshCadence::Clock;
 
     FrameSubmission Next(const VideoFrameView& frame, int width, int height, Clock::time_point now) {
         if (!ValidFrame(frame)) return FrameSubmission::skip;
@@ -34,25 +34,26 @@ public:
             output_width_ = width;
             output_height_ = height;
             pending_ = true;
-            refinements_ = 4;
             return FrameSubmission::convert;
         }
 
-        // Match the Windows timing for post-motion refinement and idle refresh.
-        const auto interval = refinements_ ? std::chrono::microseconds(1'000'000 / 15) : std::chrono::milliseconds(900);
-        return pending_ || now - last_submission_ >= interval ? FrameSubmission::repeat : FrameSubmission::skip;
+        return pending_ || refresh_cadence_.RepeatDue(now) ? FrameSubmission::repeat : FrameSubmission::skip;
     }
 
     void Submitted(Clock::time_point now) noexcept {
-        if (!pending_ && refinements_) --refinements_;
+        if (pending_) refresh_cadence_.SubmitCapture(now, true);
+        else refresh_cadence_.SubmitRepeat(now);
         pending_ = false;
-        last_submission_ = now;
+    }
+
+    bool KeyframeDue(Clock::time_point now) const noexcept {
+        return !pending_ && refresh_cadence_.KeyframeDue(now);
     }
 
     void Reset() noexcept {
         pixels_.clear();
         pending_ = false;
-        refinements_ = 0;
+        refresh_cadence_.Reset();
     }
 
 private:
@@ -88,9 +89,8 @@ private:
     VideoPixelFormat format_{};
     int source_width_{}, source_height_{};
     int output_width_{}, output_height_{};
-    Clock::time_point last_submission_{};
+    DesktopRefreshCadence refresh_cadence_;
     bool pending_{};
-    unsigned refinements_{};
 };
 
 } // namespace p2premote::linux_host

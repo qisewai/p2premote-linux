@@ -20,6 +20,11 @@ patches=(
     "$tools_dir/MotionBandwidth.patch"
     "$tools_dir/RelayVideoRecovery.patch"
     "$tools_dir/LossyWanRecovery.patch"
+    "$tools_dir/DesktopLossTiers.patch"
+    "$tools_dir/DesktopOpenH264Cadence.patch"
+    "$tools_dir/DesktopSettledKeyframe.patch"
+    "$tools_dir/DesktopSettledKeyframeLinux.patch"
+    "$tools_dir/DesktopQualityFirstStartup.patch"
     "$tools_dir/LinuxFastIce.patch"
 )
 

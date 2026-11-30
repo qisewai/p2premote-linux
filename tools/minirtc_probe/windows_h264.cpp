@@ -228,6 +228,9 @@ public:
         force_idr_ = true;
         return 0;
     }
+    int ForceIdrForDesktopRefresh() override {
+        return software_ ? software_->ForceIdrForDesktopRefresh() : ForceIdr();
+    }
     int SetTargetBitrate(int bitrate) override {
         Apartment apartment;
         if (bitrate <= 0) return -1;

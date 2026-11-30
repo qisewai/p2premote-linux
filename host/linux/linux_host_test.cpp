@@ -218,7 +218,7 @@ void CheckVideoCadence() {
     // Retry a prepared frame immediately if send_video did not accept it.
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
     cadence.Submitted(now);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 6; ++i) {
         Check(cadence.Next(frame, 2, 2, now + 66ms) == FrameSubmission::skip);
         now += 67ms;
         Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
@@ -235,6 +235,26 @@ void CheckVideoCadence() {
     cadence.Submitted(now + 66ms);
     cadence.Reset();
     Check(cadence.Next(frame, 4, 4, now + 67ms) == FrameSubmission::convert);
+
+    p2premote::DesktopRefreshCadence isolated_update;
+    isolated_update.SubmitCapture(now, false);
+    Check(!isolated_update.Refining() && !isolated_update.RepeatDue(now + 67ms));
+    Check(isolated_update.RepeatDue(now + 900ms));
+    isolated_update.SubmitCapture(now + 500ms, true);
+    Check(!isolated_update.KeyframeDue(now + 750ms));
+
+    p2premote::DesktopRefreshCadence motion;
+    motion.SubmitCapture(now, true);
+    motion.SubmitCapture(now + 50ms, true);
+    motion.SubmitCapture(now + 100ms, true);
+    Check(!motion.KeyframeDue(now + 299ms));
+    motion.SubmitCapture(now + 240ms, true);
+    Check(!motion.KeyframeDue(now + 300ms));
+    Check(motion.KeyframeDue(now + 440ms));
+    motion.SubmitRepeat(now + 440ms);
+    Check(!motion.KeyframeDue(now + 1s));
+    motion.SubmitCapture(now + 1s, true);
+    Check(!motion.KeyframeDue(now + 1300ms));
 }
 
 void CheckFrameFormatsAndActivity() {

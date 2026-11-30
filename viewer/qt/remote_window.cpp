@@ -678,7 +678,7 @@ private:
 
         raw_status_text_ = snapshot.status ? QString::fromUtf8(snapshot.status) : QString{};
         status_text_ = raw_status_text_;
-        if (snapshot.input_ready && !waitingForVideo()) status_text_ += QStringLiteral("  ·  点击画面接管键鼠，F12 释放");
+        if (snapshot.input_ready && !waitingForVideo()) status_text_ += QStringLiteral("  ·  移入画面接管键鼠，F12 释放");
         notice_text_ = *snapshot.plugin_notice ? QString::fromUtf8(snapshot.plugin_notice) : QString{};
 
         updateStageOverlay();

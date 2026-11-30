@@ -1,3 +1,4 @@
+#include "congestion_control.h"
 #include "fec_adaptation_controller.h"
 #include "rtp_fec.h"
 #include "send_side_bandwidth_estimation.h"
@@ -11,6 +12,35 @@
 using namespace minirtc;
 
 namespace {
+
+void TestDesktopStartupBudget() {
+    using webrtc::TimeDelta;
+    using webrtc::Timestamp;
+
+    const auto now = Timestamp::Millis(10'000);
+    CongestionControl desktop(8'000'000);
+    desktop.SetRelayPath(true, now);
+    desktop.OnNetworkAvailability({now, true});
+    const auto initial = desktop.OnProcessInterval({now});
+    if (!initial.target_rate || initial.target_rate->target_rate.bps() != 8'000'000 ||
+        !initial.pacer_config || initial.pacer_config->data_rate().bps() != 8'000'000) {
+        throw std::runtime_error("desktop TURN did not start at the preset with bounded pacing");
+    }
+    const auto negotiated = desktop.SetVideoBudget(16'000'000, now + TimeDelta::Millis(150));
+    if (!negotiated.target_rate || negotiated.target_rate->target_rate.bps() != 16'000'000) {
+        throw std::runtime_error("initial viewer settings did not replace the default video budget");
+    }
+    if (desktop.SetVideoBudget(2'000'000, now + TimeDelta::Millis(300)).target_rate) {
+        throw std::runtime_error("subsequent settings reset the transport estimate");
+    }
+
+    CongestionControl standard;
+    standard.SetRelayPath(true, now);
+    const auto relay = standard.OnProcessInterval({now});
+    if (!relay.target_rate || relay.target_rate->target_rate.bps() != 650'000) {
+        throw std::runtime_error("default TURN startup changed for other media");
+    }
+}
 
 void TestBweRandomLossVsCongestion() {
     using minirtc::BandwidthUsage;
@@ -242,6 +272,7 @@ void TestKeyframeBurst3FecRecovery() {
 
 int main() {
     try {
+        TestDesktopStartupBudget();
         TestBweRandomLossVsCongestion();
         TestFecAdaptationController();
         TestKeyframeBurst3FecRecovery();

@@ -87,6 +87,11 @@ $patches=@(
     (Join-Path $PSScriptRoot 'MotionBandwidth.patch')
     (Join-Path $PSScriptRoot 'RelayVideoRecovery.patch')
     (Join-Path $PSScriptRoot 'LossyWanRecovery.patch')
+    (Join-Path $PSScriptRoot 'DesktopLossTiers.patch')
+    (Join-Path $PSScriptRoot 'DesktopOpenH264Cadence.patch')
+    (Join-Path $PSScriptRoot 'DesktopSettledKeyframe.patch')
+    (Join-Path $PSScriptRoot 'DesktopSettledKeyframeWindows.patch')
+    (Join-Path $PSScriptRoot 'DesktopQualityFirstStartup.patch')
 )
 # Clear sources that may still contain the optional relay or static picture patches.
 $patchedFiles=@(

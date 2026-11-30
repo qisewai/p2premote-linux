@@ -63,6 +63,8 @@ LinuxHostSession::LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSes
     : config_(std::move(config)),
       cloud_(std::move(cloud)),
       api_(P2PRemoteMiniRtcApi(p2premote::native_minirtc::abi_version)),
+      desktop_refresh_(static_cast<const p2premote::native_minirtc::DesktopRefreshApi*>(
+          P2PRemoteMiniRtcApi(p2premote::native_minirtc::desktop_refresh_api_version))),
       desktop_(std::move(desktop)),
       max_height_(config_.max_height) {
     if (!api_) {
@@ -492,11 +494,13 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                 vf.size = nv12_.Pixels().size();
                 vf.width = static_cast<std::uint32_t>(dst_w);
                 vf.height = static_cast<std::uint32_t>(dst_h);
+                const auto send = desktop_refresh_ && cadence.KeyframeDue(tick_start)
+                    ? desktop_refresh_->send_refresh : api_->send_video;
 
                 const std::lock_guard lock(peer_mutex_);
                 if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load() &&
                     desktop_->IsFrameCurrent(*frame) &&
-                    api_->send_video(peer_, &vf, kVideoStream) == 0) {
+                    send(peer_, &vf, kVideoStream) == 0) {
                     cadence.Submitted(tick_start);
                     desktop_->MarkFrameSent();
                     {

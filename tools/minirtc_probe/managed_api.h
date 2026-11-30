@@ -22,7 +22,13 @@ struct Api {
 };
 
 inline constexpr unsigned abi_version = 5;
+inline constexpr unsigned desktop_refresh_api_version = 6;
 using GetApi = const Api* (*)(unsigned);
+
+// The base table remains usable by clients that only need version 5.
+struct DesktopRefreshApi : Api {
+    decltype(&SendVideoFrame) send_refresh;
+};
 
 } // namespace p2premote::native_minirtc
 

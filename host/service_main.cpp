@@ -496,17 +496,23 @@ void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnSt
             waits[count] = event;
             kinds[count++] = P2P_WAIT_SESSION;
         }
-        if (const auto capture = p2p_stream_wait_handle(stream, P2P_WAIT_CAPTURE)) {
+        const auto capture = p2p_stream_wait_handle(stream, P2P_WAIT_CAPTURE);
+        if (capture) {
             waits[count] = capture;
             kinds[count++] = P2P_WAIT_CAPTURE;
         }
         auto now = GetTickCount64();
-        const auto timeout = next_tick > now ? static_cast<DWORD>(std::min<ULONGLONG>(next_tick - now, 50)) : 0;
+        const auto timeout = next_tick > now
+            ? static_cast<DWORD>(std::min<ULONGLONG>(next_tick - now, capture ? 25 : 50)) : 0;
         const auto waited = MsgWaitForMultipleObjectsEx(count, waits, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (waited == WAIT_OBJECT_0 || waited == WAIT_FAILED) break;
         if (waited > WAIT_OBJECT_0 && waited < WAIT_OBJECT_0 + count) {
             const auto kind = kinds[waited - WAIT_OBJECT_0];
             if ((kind != P2P_WAIT_CAPTURE || refresh_console()) && p2p_stream_dispatch(stream, kind) != P2P_OK) break;
+        } else if (waited == WAIT_TIMEOUT && capture && refresh_console()) {
+            // DXGI stops signaling when the desktop settles. Let capture send
+            // any scheduled cached-frame refresh before the 500 ms service tick.
+            if (p2p_stream_dispatch(stream, P2P_WAIT_CAPTURE) != P2P_OK) break;
         }
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {

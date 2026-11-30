@@ -28,11 +28,25 @@ bool CheckResume(int fps, bool desktop) {
         admit(later) && !admit(later + 1'000);
 }
 
+bool CheckFrameRateLimit(int configured_fps, int limit, int expected_fps) {
+    minirtc::VideoFrameCadence cadence;
+    cadence.SetFrameRateLimit(limit);
+    int accepted = 0;
+    for (int time = 1; time < 10'000'000; time += 1000) {
+        accepted += cadence.Accept(time, configured_fps);
+    }
+    // The admission tolerance can include the first frame of the next
+    // interval at the end of the measurement.
+    return accepted >= expected_fps * 10 && accepted <= expected_fps * 10 + 1;
+}
+
 } // namespace
 
 int main() {
     if (CheckResume(30, true) && CheckResume(60, true) &&
-        CheckResume(30, false) && CheckResume(60, false)) return 0;
+        CheckResume(30, false) && CheckResume(60, false) &&
+        CheckFrameRateLimit(60, 30, 30) && CheckFrameRateLimit(60, 20, 20) &&
+        CheckFrameRateLimit(60, 12, 12) && CheckFrameRateLimit(30, 60, 30)) return 0;
     std::fputs("Unexpected video frame admission after idle or during motion\n", stderr);
     return 1;
 }

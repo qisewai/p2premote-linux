@@ -458,8 +458,13 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     Check(wait(4s, [&] { return has_bitrate(VideoBitratePreset::economy); }), "Policy did not reduce bitrate on a weak route");
     viewer.UpdateMetrics({IcePath::host, 5, 0.001, {}});
     Check(wait(9s, [&] { return has_bitrate(VideoBitratePreset::detail); }), "Policy did not recover bitrate on a clear LAN");
-    viewer.UpdateMetrics({IcePath::relay, 50, 0.001, {}});
-    Check(wait(2s, [&] { return has_bitrate(VideoBitratePreset::automatic); }), "Policy retained the LAN preset after switching to relay");
+    viewer.UpdateMetrics({IcePath::relay, 150, 0.0, {}});
+    Check(!wait(3500ms, [&] {
+        for (const auto& action : viewer.TakeActions()) {
+            if (action.kind == PluginAction::Kind::bitrate) return true;
+        }
+        return false;
+    }), "Policy reduced bitrate after a route or RTT change without loss");
     viewer.Stop();
     Check(!viewer.CapturesLockKeys(), "Lock keys were still intercepted after disconnect");
 }

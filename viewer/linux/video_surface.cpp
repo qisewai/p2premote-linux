@@ -222,11 +222,9 @@ public:
         if (enabled && (!session_ || !session_->canControl() || !hasFrame())) return;
         capturing_ = enabled;
         if (enabled) {
-            setFocus(Qt::OtherFocusReason);
+            setFocus(Qt::MouseFocusReason);
             session_->sendInput(InputKind::heartbeat);
             heartbeat_.start();
-            const auto pos = mapFromGlobal(QCursor::pos());
-            pointer_in_video_ = hasFrame() && rect().contains(pos) && QRectF(videoRect()).contains(pos);
             updateSurfaceCursor();
         } else {
             heartbeat_.stop();
@@ -236,6 +234,7 @@ public:
             last_move_sent_.reset();
             pressed_.Clear();
             if (session_) session_->sendInput(InputKind::reset);
+            if (hasFocus()) clearFocus();
             updateSurfaceCursor();
         }
     }
@@ -243,6 +242,7 @@ public:
     void attach(ViewerSession* session) {
         cursor_separate_ = false;
         pointer_in_video_ = false;
+        pointer_suspended_ = false;
         first_frame_notified_ = false;
         remote_cursor_ = QCursor(Qt::ArrowCursor);
         setCapture(false);
@@ -363,7 +363,7 @@ void main() {
         const auto draw_at = new_frame ? FrameClock::now() : FrameClock::time_point{};
         if (new_frame) {
             frame_dirty_ = true;
-            if (capturing_ && (previous_width != frame_.width || previous_height != frame_.height)) {
+            if (underMouse() && (previous_width != frame_.width || previous_height != frame_.height)) {
                 updatePointerInVideo(mapFromGlobal(QCursor::pos()));
             }
         }
@@ -425,26 +425,30 @@ void main() {
         queueMove(event->position());
     }
 
+    void enterEvent(QEnterEvent* event) override {
+        updatePointerInVideo(event->position());
+        QOpenGLWidget::enterEvent(event);
+    }
+
     void leaveEvent(QEvent* event) override {
-        if (pointer_in_video_) {
-            pointer_in_video_ = false;
-            updateSurfaceCursor();
-        }
+        setPointerInVideo(false);
         QOpenGLWidget::leaveEvent(event);
     }
 
     void resizeEvent(QResizeEvent* event) override {
         QOpenGLWidget::resizeEvent(event);
-        if (capturing_) updatePointerInVideo(mapFromGlobal(QCursor::pos()));
+        if (underMouse()) updatePointerInVideo(mapFromGlobal(QCursor::pos()));
     }
 
     void mousePressEvent(QMouseEvent* event) override {
         updatePointerInVideo(event->position());
-        const auto button = event->button();
-        if (!capturing_ && button == Qt::LeftButton && pointer_in_video_) {
+        const auto code = pointerButton(event->button());
+        if (!code) return;
+        if (pointer_in_video_) {
+            pointer_suspended_ = false;
             setCapture(true);
         }
-        if (const auto code = pointerButton(button); code && !pressed_.buttons.test(code) &&
+        if (capturing_ && !pressed_.buttons.test(code) &&
                 sendPointerAction(InputKind::button_down, code, event->position())) {
             pressed_.buttons.set(code);
         }
@@ -455,6 +459,7 @@ void main() {
         if (const auto code = pointerButton(button); code && pressed_.buttons.test(code)) {
             if (sendPointerAction(InputKind::button_up, code, event->position())) {
                 pressed_.buttons.reset(code);
+                if (!pressed_.Dragging() && !pointer_in_video_) setCapture(false);
             } else {
                 setCapture(false);
             }
@@ -462,15 +467,18 @@ void main() {
     }
 
     void wheelEvent(QWheelEvent* event) override {
+        updatePointerInVideo(event->position());
         const auto amount = std::clamp(event->angleDelta().y(), -32768, 32767);
-        if (amount) {
-            sendPointerAction(InputKind::wheel, static_cast<std::uint16_t>(amount), event->position());
+        if (amount && sendPointerAction(InputKind::wheel, static_cast<std::uint16_t>(amount), event->position())) {
             event->accept();
+        } else {
+            QOpenGLWidget::wheelEvent(event);
         }
     }
 
     void keyPressEvent(QKeyEvent* event) override {
         if (event->key() == Qt::Key_F12 && capturing_) {
+            pointer_suspended_ = pointer_in_video_;
             setCapture(false);
             event->accept();
         } else if (event->key() == Qt::Key_F11 && capturing_) {
@@ -631,8 +639,12 @@ private:
         return std::pair{normalize(pos.x() - area.x(), area.width()), normalize(pos.y() - area.y(), area.height())};
     }
 
+    bool pointerInputEnabled() const {
+        return !pointer_suspended_ && session_ && session_->canControl();
+    }
+
     void queueMove(const QPointF& pos) {
-        if (!capturing_) return;
+        if (!pointerInputEnabled()) return;
         const auto point = normalizePoint(pos, pressed_.Dragging());
         if (!point) return;
         if (!pending_move_ && last_move_sent_ && *last_move_sent_ == *point) return;
@@ -641,7 +653,11 @@ private:
     }
 
     void flushPendingMove(bool force) {
-        if (!pending_move_ || !capturing_ || !session_) return;
+        if (!pending_move_) return;
+        if (!pointerInputEnabled()) {
+            pending_move_.reset();
+            return;
+        }
         if (!force && move_clock_.isValid()) {
             const auto elapsed = move_clock_.elapsed();
             if (elapsed < mouse_move_min_interval_ms) {
@@ -662,7 +678,7 @@ private:
     }
 
     bool sendPointerAction(InputKind kind, std::uint16_t code, const QPointF& pos) {
-        if (!capturing_ || !session_) return false;
+        if (!pointerInputEnabled()) return false;
         const auto point = normalizePoint(pos, pressed_.Dragging());
         if (!point) return false;
         pending_move_.reset();
@@ -703,14 +719,27 @@ private:
     }
 
     void updatePointerInVideo(const QPointF& pos) {
-        const bool inside = hasFrame() && rect().contains(pos.toPoint()) && QRectF(videoRect()).contains(pos);
+        setPointerInVideo(hasFrame() && rect().contains(pos.toPoint()) && QRectF(videoRect()).contains(pos));
+    }
+
+    void setPointerInVideo(bool inside) {
         if (inside == pointer_in_video_) return;
         pointer_in_video_ = inside;
+        if (inside) {
+            if (!pointer_suspended_) setCapture(true);
+        } else {
+            pointer_suspended_ = false;
+            if (!pressed_.Dragging()) {
+                pending_move_.reset();
+                move_flush_timer_.stop();
+                setCapture(false);
+            }
+        }
         updateSurfaceCursor();
     }
 
     void updateSurfaceCursor() {
-        if (!capturing_ || !pointer_in_video_) {
+        if (!pointer_in_video_ || !pointerInputEnabled()) {
             if (testAttribute(Qt::WA_SetCursor)) unsetCursor();
             return;
         }
@@ -752,6 +781,7 @@ private:
     bool frame_dirty_{};
     QCursor remote_cursor_{Qt::ArrowCursor};
     bool capturing_{};
+    bool pointer_suspended_{};
     bool cursor_separate_{};
     bool pointer_in_video_{};
     const bool xkb_;

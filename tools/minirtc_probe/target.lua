@@ -1,3 +1,5 @@
+includes("openh264-desktop-test.lua")
+
 target("p2premote_minirtc_probe")
     set_kind("binary")
     set_default(false)

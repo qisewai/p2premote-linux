@@ -32,7 +32,7 @@ $text=Replace-MiniRtcSource (Get-UpstreamText $file) '    case MiniRtcNativeVide
 Set-HardwareSource $file $text
 
 foreach ($file in 'src/pc/peer_connection.h','src/pc/connection_interface.h') {
-    $text=if ($file.EndsWith('peer_connection.h')) {[IO.File]::ReadAllText((Join-Path $source $file))} else {Get-UpstreamText $file}
+    $text=[IO.File]::ReadAllText((Join-Path $source $file))
     Set-HardwareSource $file (Replace-MiniRtcSource $text '  bool native_video_output;' "  bool native_video_output;`n  void* windows_d3d11_device;")
 }
 $file='src/rtc/minirtc_inner.cpp'

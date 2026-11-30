@@ -3,69 +3,89 @@
 #include <cstdio>
 #include <stdexcept>
 
+namespace {
+
+struct Link {
+    minirtc::DesktopLossBudget budget;
+    minirtc::FecNetworkSnapshot network;
+
+    void Sample(std::size_t lost, int rtt_ms = 100, std::size_t packets = 100,
+                int feedback_age_ms = 0, int queue_ms = 0) {
+        network.now_ms += 1000;
+        network.rtt_ms = rtt_ms;
+        network.queue_ms = queue_ms;
+        network.feedback.last_feedback_ms = network.now_ms - feedback_age_ms;
+        ++network.feedback.feedback_generation;
+        network.feedback.samples = packets;
+        network.feedback.lost = lost;
+        budget.Update(network);
+    }
+
+    void Repeat(int seconds, std::size_t lost) {
+        for (int i = 0; i < seconds; ++i) Sample(lost);
+    }
+
+    void Expect(std::size_t tier, int fps, int bitrate, const char* error) const {
+        if (budget.tier() != tier || budget.LimitFrameRate(60) != fps ||
+            budget.LimitBitrate(8'000'000) != bitrate) {
+            throw std::runtime_error(error);
+        }
+    }
+};
+
+void TestLossTiers() {
+    Link link;
+    link.Repeat(2, 3);
+    link.Sample(0);
+    link.Expect(0, 60, 8'000'000, "brief loss changed the tier");
+    link.Repeat(3, 3);
+    link.Expect(1, 30, 6'000'000, "sustained 3% loss did not reduce the tier");
+    link.Repeat(5, 6);
+    link.Expect(1, 30, 6'000'000, "loss below the next threshold changed the tier");
+    link.Repeat(3, 7);
+    link.Expect(2, 20, 4'000'000, "sustained 7% loss did not reduce the tier");
+    link.Repeat(3, 12);
+    link.Expect(3, 12, 2'400'000, "sustained 12% loss did not reduce the tier");
+    for (int i = 0; i < 6; ++i) {
+        link.Sample(0, 100, 10);
+        link.Sample(0, 100, 100, 1200);
+    }
+    link.Expect(3, 12, 2'400'000, "incomplete feedback was treated as recovery");
+    link.Repeat(12, 0);
+    link.Expect(3, 12, 2'400'000, "recovery hold was shortened");
+    link.Sample(0);
+    link.Expect(2, 20, 4'000'000, "clean delivery did not recover by one tier");
+}
+
+void TestRecoveryAfterJitterAndRollback() {
+    Link link;
+    link.Repeat(3, 3);
+    for (int i = 0; i < 16; ++i) link.Sample(0, i % 2 == 0 ? 80 : 140);
+    for (int i = 0; i < 16; ++i) link.Sample(0, 100, 100, 0, 40);
+    link.Expect(1, 30, 6'000'000, "a jittery link was promoted");
+    link.Repeat(16, 2);
+    link.Expect(1, 30, 6'000'000, "near-threshold loss caused a promotion");
+    if (link.budget.LimitBitrate(300'000) != 225'000 ||
+        link.budget.LimitFrameRate(24) != 24) {
+        throw std::runtime_error("tier did not respect transport or configured frame rate");
+    }
+    link.Repeat(13, 0);
+    link.Expect(0, 60, 8'000'000, "stable link did not recover");
+    link.Repeat(3, 4);
+    link.Expect(1, 30, 6'000'000, "a failed upgrade was not rolled back");
+    link.Repeat(29, 0);
+    link.Expect(1, 30, 6'000'000, "a failed upgrade was retried too early");
+    link.Sample(0);
+    link.Expect(0, 60, 8'000'000, "a stable link did not retry after cooldown");
+}
+
+}  // namespace
+
 int main() {
     try {
-        minirtc::DesktopLossBudget budget;
-        minirtc::FecNetworkSnapshot network;
-        auto sample = [&](size_t lost, int64_t sent, int64_t available = 16000000,
-                          bool delay_congested = false, int64_t queue_ms = 0) {
-            network.now_ms += 1000;
-            network.queue_ms = queue_ms;
-            network.delay_congested = delay_congested;
-            network.feedback.last_feedback_ms = network.now_ms;
-            ++network.feedback.feedback_generation;
-            network.feedback.samples = 1000;
-            network.feedback.lost = lost;
-            network.feedback.sent_bps[static_cast<size_t>(minirtc::FecPacketKind::kMedia)] = sent;
-            return budget.Update(available, network);
-        };
-        auto pair = [&](size_t lost, int64_t sent, int64_t available = 16000000,
-                        bool delay_congested = false, int64_t queue_ms = 0) {
-            sample(lost, sent, available, delay_congested, queue_ms);
-            return sample(lost, sent, available, delay_congested, queue_ms);
-        };
-
-        // 1. Rate-dependent congestion loss continues cutting.
-        const auto first = pair(40, 15000000);
-        if (first >= 15000000) throw std::runtime_error("high loss did not reduce budget");
-        const auto second = pair(24, first);
-        if (second >= first) throw std::runtime_error("effective reduction did not continue");
-        for (int i = 0; i < 20; ++i) {
-            if (sample(10, second) != second) throw std::runtime_error("unstable loss deadband");
-        }
-
-        // 2. Random WAN loss (noisy 3% -> 6% -> 4%) without congestion does not ratchet down.
-        budget = {};
-        const auto random = pair(30, 14000000);
-        for (int i = 0; i < 10; ++i) {
-            const size_t noisy = (i % 3 == 1) ? 60 : (i % 3 == 2 ? 40 : 30);
-            if (sample(noisy, random) < random) {
-                throw std::runtime_error("ratcheted down on non-congested random loss");
-            }
-        }
-
-        // 3. Transient low available bandwidth followed by recovery must unlatch even with 3% random loss.
-        budget = {};
-        const auto dip_cut = pair(30, 600000, 600000);
-        if (dip_cut >= 600000) throw std::runtime_error("dip did not cut");
-        pair(30, dip_cut, 600000);  // Proves random loss (loss stays 3% despite lower send rate).
-        int64_t unlatched = dip_cut;
-        for (int i = 0; i < 16; ++i) {
-            unlatched = sample(30, unlatched, 8000000);
-        }
-        if (unlatched <= 2000000) {
-            throw std::runtime_error("failed to unlatch after transient dip under random loss");
-        }
-
-        // 4. Clean delivery recovers up to available.
-        budget = {};
-        const auto cut = pair(30, 14000000);
-        network.now_ms += 5000;
-        if (budget.Update(16000000, network) != cut) throw std::runtime_error("stale feedback");
-        for (int i = 0; i < 10; ++i) sample(0, cut);
-        if (sample(0, cut) <= cut) throw std::runtime_error("no recovery on clean delivery");
-        if (budget.Update(2000000, network) > 2000000) throw std::runtime_error("exceeded transport budget");
-        std::puts("desktop loss budget passed");
+        TestLossTiers();
+        TestRecoveryAfterJitterAndRollback();
+        std::puts("desktop loss tiers passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "desktop_loss_budget_test failed: %s\n", e.what());

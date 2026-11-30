@@ -1,0 +1,36 @@
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 26550d1..e6c3a11 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -959,10 +959,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+     const int target_width = target_resolution.first;
+     const int target_height = target_resolution.second;
+     auto post_encode = [weak_self, weak_context, encode_queue, channel_name,
+-                        force_i_frame, target_width, target_height,
++                        force_i_frame, refresh_keyframe, target_width, target_height,
+                         settings_generation](RawFrame&& frame) mutable {
+       encode_queue->PostTask([weak_self, weak_context, encode_queue,
+-                              channel_name, force_i_frame, target_width,
++                              channel_name, force_i_frame, refresh_keyframe, target_width,
+                               target_height, settings_generation,
+                               frame = std::move(frame)]() mutable {
+         auto self = weak_self.lock();
+@@ -1024,6 +1024,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
+           } else {
+             LOG_DEBUG("Force I frame for stream [{}]", channel_name);
+           }
++        } else if (refresh_keyframe && context->codec->ForceIdrForDesktopRefresh() == 0) {
++          LOG_INFO("Desktop settled keyframe requested: channel={}", channel_name);
+         }
+         context->codec->Encode(
+             std::move(frame),
+@@ -3155,7 +3157,8 @@ int IceTransportController::CreateCodecs(std::shared_ptr<SystemClock> clock,
+     ret = CreateStreamCodecs(clock, false, VideoCodecType::AV1);
+ #endif
+   } else if (rtp::PAYLOAD_TYPE::H264 == video_pt) {
+-#if defined(__APPLE__) || defined(__ANDROID__)
++#if defined(__APPLE__) || defined(__ANDROID__) || \
++    (defined(__linux__) && !USE_CUDA)
+     ret = CreateStreamCodecs(clock, hardware_acceleration_,
+                              VideoCodecType::H264);
+ #elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)

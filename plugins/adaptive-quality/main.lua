@@ -9,13 +9,12 @@ local function sample()
     if not enabled then return end
     local stats = p2p.session.stats()
     if stats.route == "unknown" or not stats.rtt_ms then return end
-    if active == "detail" and stats.route ~= "lan" then choose("automatic") end
-    if (stats.loss and stats.loss >= 0.03) or stats.rtt_ms >= 120 then
+    if stats.loss and stats.loss >= 0.03 then
         bad, good = bad + 1, 0
         if bad >= 3 then choose("economy") end
     elseif stats.loss and stats.loss <= 0.005 and stats.rtt_ms <= 80 then
         bad, good = 0, good + 1
-        if good >= 8 then
+        if good >= 8 and active ~= "detail" then
             choose(stats.route == "lan" and stats.rtt_ms < 15 and "detail" or "automatic")
         end
     else

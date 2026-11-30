@@ -18,6 +18,8 @@ void ViewerInput::Attach(HWND surface) noexcept {
     if (surface_ == surface) return;
     EndDirectKeyboardInput();
     surface_ = surface;
+    pointer_in_video_ = false;
+    pointer_suspended_ = false;
 }
 
 void ViewerInput::BeginDirectKeyboardInput() {
@@ -118,7 +120,7 @@ void ViewerInput::RefreshLocalCursor() {
     last_local_cursor_active_ = active;
     last_local_cursor_ = cursor;
     POINT point{};
-    if (active && GetFocus() == surface_ && GetCursorPos(&point)
+    if (active && !pointer_suspended_ && IsWindowVisible(surface_) && GetCursorPos(&point)
             && (WindowFromPoint(point) == surface_ || GetCapture() == surface_) && ScreenToClient(surface_, &point)
             && PointInput(InputKind::move, 0, point, pressed_.Dragging())) {
         SetCursor(cursor);
@@ -143,6 +145,14 @@ std::optional<LRESULT> ViewerInput::OnSurfaceMessage(HWND hwnd, UINT message, WP
     case WM_CAPTURECHANGED:
         if (pressed_.Dragging()) ReleaseViewerInput();
         break;
+    case WM_MOUSELEAVE:
+        SetPointerInVideo(false);
+        break;
+    case WM_MOUSEWHEEL:
+        // The Qt viewer also forwards wheel messages from the containing
+        // window. Consume them here to avoid bubbling them back to it.
+        if (!input_ready_) return 0;
+        break;
     }
     if (!input_ready_) return std::nullopt;
 
@@ -151,7 +161,7 @@ std::optional<LRESULT> ViewerInput::OnSurfaceMessage(HWND hwnd, UINT message, WP
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
     case WM_SETCURSOR:
-        if (GetFocus() == hwnd && LOWORD(lparam) == HTCLIENT) {
+        if (!pointer_suspended_ && LOWORD(lparam) == HTCLIENT) {
             POINT cursor{};
             if (GetCursorPos(&cursor) && ScreenToClient(hwnd, &cursor)
                 && PointInput(InputKind::move, 0, cursor, pressed_.Dragging())) {
@@ -171,18 +181,24 @@ std::optional<LRESULT> ViewerInput::OnSurfaceMessage(HWND hwnd, UINT message, WP
     case WM_MBUTTONDOWN:
     case WM_MBUTTONDBLCLK: SetButton(InputButton::middle, true, point); return 0;
     case WM_MBUTTONUP: SetButton(InputButton::middle, false, point); return 0;
-    case WM_MOUSEMOVE:
-        if (GetFocus() == hwnd) {
-            if (const auto input = PointInput(InputKind::move, 0, point, pressed_.Dragging())) {
-                QueueMouseMove(*input);
-            }
-        }
+    case WM_MOUSEMOVE: {
+        auto input = PointInput(InputKind::move, 0, point, false);
+        SetPointerInVideo(input.has_value());
+        if (!input && pressed_.Dragging()) input = PointInput(InputKind::move, 0, point, true);
+        if (input && !pointer_suspended_) QueueMouseMove(*input);
         return 0;
+    }
     case WM_MOUSEWHEEL:
-        if (GetFocus() == hwnd && ScreenToClient(hwnd, &point)) {
-            FlushPendingMove(true);
+        if (!pointer_suspended_ && (WindowFromPoint(point) == hwnd || GetCapture() == hwnd)
+                && ScreenToClient(hwnd, &point)) {
             const auto code = static_cast<std::uint16_t>(GET_WHEEL_DELTA_WPARAM(wparam));
-            if (const auto input = PointInput(InputKind::wheel, code, point, pressed_.Dragging())) SendControl(*input);
+            auto input = PointInput(InputKind::wheel, code, point, false);
+            SetPointerInVideo(input.has_value());
+            if (!input && pressed_.Dragging()) input = PointInput(InputKind::wheel, code, point, true);
+            if (input && code) {
+                FlushPendingMove(true);
+                SendControl(*input);
+            }
         }
         return 0;
     case WM_KEYDOWN:
@@ -227,6 +243,22 @@ std::optional<InputPacket> ViewerInput::PointInput(InputKind kind, std::uint16_t
     return InputPacket{kind, code, normalized(x, right), normalized(y, bottom)};
 }
 
+void ViewerInput::SetPointerInVideo(bool inside) {
+    if (pointer_in_video_ == inside) return;
+    pointer_in_video_ = inside;
+    if (inside) {
+        TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, surface_, 0};
+        TrackMouseEvent(&tracking);
+        if (!pointer_suspended_ && GetFocus() != surface_) SetFocus(surface_);
+    } else {
+        pointer_suspended_ = false;
+        if (!pressed_.Dragging()) {
+            pending_move_.reset();
+            if (GetFocus() == surface_) SetFocus(GetAncestor(surface_, GA_ROOT));
+        }
+    }
+}
+
 void ViewerInput::SetButton(InputButton button, bool down, POINT point) {
     const auto code = static_cast<std::uint16_t>(button);
     if (pressed_.buttons.test(code) == down) return;
@@ -237,8 +269,10 @@ void ViewerInput::SetButton(InputButton button, bool down, POINT point) {
         return;
     }
     if (down) {
+        if (PointInput(InputKind::move, 0, point, false)) SetPointerInVideo(true);
         SetFocus(surface_);
         if (GetFocus() != surface_) return;
+        pointer_suspended_ = false;
         HCURSOR cursor{};
         session_.LocalCursor(cursor);
         SetCursor(cursor);
@@ -248,12 +282,18 @@ void ViewerInput::SetButton(InputButton button, bool down, POINT point) {
     last_move_sent_ = {input->x, input->y};
     pressed_.buttons.set(code, down);
     if (down) SetCapture(surface_);
-    else if (pressed_.buttons.none() && GetCapture() == surface_) ReleaseCapture();
+    else if (pressed_.buttons.none()) {
+        if (GetCapture() == surface_) ReleaseCapture();
+        if (!pointer_in_video_ && GetFocus() == surface_) SetFocus(GetAncestor(surface_, GA_ROOT));
+    }
 }
 
 void ViewerInput::SetKey(WPARAM key, LPARAM flags, bool down) {
     if (key == VK_F12) {
-        if (down) SetFocus(GetAncestor(surface_, GA_ROOT));
+        if (down) {
+            pointer_suspended_ = pointer_in_video_;
+            SetFocus(GetAncestor(surface_, GA_ROOT));
+        }
         return;
     }
     FlushPendingMove(true);
