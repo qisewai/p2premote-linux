@@ -17,6 +17,9 @@ patches=(
     "$tools_dir/TrafficStats.patch"
     "$tools_dir/AudioQuality.patch"
     "$tools_dir/FastIceMediaReady.patch"
+    "$tools_dir/MotionBandwidth.patch"
+    "$tools_dir/RelayVideoRecovery.patch"
+    "$tools_dir/LossyWanRecovery.patch"
     "$tools_dir/LinuxFastIce.patch"
 )
 
