@@ -138,17 +138,3 @@ index 1d16008..b918bec 100644
  #endif
    return std::make_unique<OpenH264Decoder>(clock, native_video_output);
  #endif
-diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
-index d151b7f..a44255a 100644
---- a/src/transport/ice_transport_controller.cpp
-+++ b/src/transport/ice_transport_controller.cpp
-@@ -3077,7 +3077,8 @@ int IceTransportController::CreateCodecs(std::shared_ptr<SystemClock> clock,
-     ret = CreateStreamCodecs(clock, false, VideoCodecType::AV1);
- #endif
-   } else if (rtp::PAYLOAD_TYPE::H264 == video_pt) {
--#if defined(__APPLE__) || defined(__ANDROID__)
-+#if defined(__APPLE__) || defined(__ANDROID__) || \
-+    (defined(__linux__) && !USE_CUDA)
-     ret = CreateStreamCodecs(clock, hardware_acceleration_,
-                              VideoCodecType::H264);
- #elif USE_CUDA && !defined(__aarch64__) && !defined(__arm__)

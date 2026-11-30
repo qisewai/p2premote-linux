@@ -1,0 +1,318 @@
+diff --git a/src/qos/congestion_control.h b/src/qos/congestion_control.h
+index 77e12ea..726485d 100644
+--- a/src/qos/congestion_control.h
++++ b/src/qos/congestion_control.h
+@@ -22,7 +22,7 @@ using namespace webrtc;
+ 
+ class CongestionControl {
+  public:
+-  CongestionControl();
++  explicit CongestionControl(int desktop_bitrate_bps = 0);
+   ~CongestionControl();
+ 
+  public:
+@@ -39,7 +39,7 @@ class CongestionControl {
+ 
+   void SetRepeatedInitialProbing(bool enable);
+ 
+-  void SetVideoBudget(int bitrate_bps);
++  NetworkControlUpdate SetVideoBudget(int bitrate_bps, Timestamp now);
+   bool IsDelayCongested(Timestamp now) const;
+   bool DesktopUnderPressure(Timestamp now) const { return now < pressure_until_; }
+   bool DesktopDeliveryFresh(Timestamp now) const {
+@@ -55,10 +55,16 @@ class CongestionControl {
+ 
+  private:
+   void ClampConstraints();
++  bool DesktopStartupOpen(Timestamp now) const;
++  NetworkControlUpdate ApplyStartingRate(DataRate rate, Timestamp now);
+   std::vector<ProbeClusterConfig> ResetConstraints(
+       TargetRateConstraints new_constraints);
+   PacerConfig GetPacingRates(Timestamp at_time) const;
+   DataRate video_budget_ = DataRate::Zero();
++  const bool quality_first_desktop_;
++  bool initial_desktop_budget_received_ = false;
++  bool desktop_startup_pacing_ = false;
++  Timestamp desktop_startup_until_ = Timestamp::PlusInfinity();
+   int64_t smooth_limit_bps_ = INT64_MAX;
+   bool refresh_after_loss_ = false;
+   Timestamp refresh_good_since_ = Timestamp::PlusInfinity();
+diff --git a/src/qos/congestion_control.cpp b/src/qos/congestion_control.cpp
+index 04fe373..c03d67b 100644
+--- a/src/qos/congestion_control.cpp
++++ b/src/qos/congestion_control.cpp
+@@ -26,6 +26,7 @@ constexpr double kProbeDropThroughputFraction = 0.85;
+ 
+ constexpr DataRate kDirectStartingRate = DataRate::BitsPerSec(2500000);
+ constexpr DataRate kRelayStartingRate = DataRate::BitsPerSec(650000);
++constexpr TimeDelta kDesktopStartupWindow = TimeDelta::Seconds(1);
+ constexpr TimeDelta kProbeEstimateSettleTime = TimeDelta::Millis(100);
+ 
+ }  // namespace
+@@ -56,8 +57,10 @@ BandwidthLimitedCause GetBandwidthLimitedCause(LossBasedState loss_based_state,
+   }
+ }
+ 
+-CongestionControl::CongestionControl()
+-    : packet_feedback_only_(true),
++CongestionControl::CongestionControl(int desktop_bitrate_bps)
++    : video_budget_(DataRate::BitsPerSec(desktop_bitrate_bps)),
++      quality_first_desktop_(desktop_bitrate_bps > 0),
++      packet_feedback_only_(true),
+       use_min_allocatable_as_lower_bound_(false),
+       ignore_probes_lower_than_network_estimate_(false),
+       limit_probes_lower_than_throughput_estimate_(false),
+@@ -83,7 +86,8 @@ CongestionControl::CongestionControl()
+   config.constraints.min_data_rate = DataRate::BitsPerSec(300000);
+   config.constraints.max_data_rate =
+       DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
+-  config.constraints.starting_rate = kDirectStartingRate;
++  config.constraints.starting_rate =
++      quality_first_desktop_ ? video_budget_ : kDirectStartingRate;
+ 
+   config.stream_based_config.at_time = Timestamp::PlusInfinity();
+   config.stream_based_config.requests_alr_probing = true;
+@@ -106,9 +110,22 @@ void CongestionControl::SetRepeatedInitialProbing(bool enable) {
+   probe_controller_->EnableRepeatedInitialProbing(enable);
+ }
+ 
+-void CongestionControl::SetVideoBudget(int bitrate_bps) {
++NetworkControlUpdate CongestionControl::SetVideoBudget(int bitrate_bps,
++                                                       Timestamp now) {
+   video_budget_ = DataRate::BitsPerSec(bitrate_bps);
+   refresh_after_loss_ = false;
++  if (initial_desktop_budget_received_ || !DesktopStartupOpen(now) ||
++      video_budget_.IsZero()) {
++    return {};
++  }
++  // Allow the viewer's first settings message to replace the default during
++  // connection setup. Later changes must respect the measured capacity.
++  initial_desktop_budget_received_ = true;
++  return ApplyStartingRate(video_budget_, now);
++}
++
++bool CongestionControl::DesktopStartupOpen(Timestamp now) const {
++  return quality_first_desktop_ && now < desktop_startup_until_;
+ }
+ 
+ bool CongestionControl::IsDelayCongested(Timestamp now) const {
+@@ -126,7 +143,7 @@ int64_t CongestionControl::DesktopMediaBudget(int64_t available_bps,
+   if (!fresh || queue_ms >= 25) quiet_since_ = now;
+   const bool pressure = DesktopUnderPressure(now) ||
+                         (IsDelayCongested(now) && queue_ms >= 60) ||
+-                        queue_ms >= 160;
++                        (queue_ms >= 160 && !DesktopStartupOpen(now));
+   if (pressure) {
+     quiet_since_ = now;
+     if (now >= next_change_) {
+@@ -176,6 +193,9 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
+   last_delivery_ = severe_loss_until_ = pressure_until_ = quiet_since_ = next_change_ = Timestamp::MinusInfinity();
+   relay_path_ = relay_path;
+   probe_controller_->SetRelayPath(relay_path);
++  // The first nominated ICE pair uses the desktop budget, including TURN.
++  if (DesktopStartupOpen(at_time)) return update;
++
+   const DataRate desired_starting_rate =
+       relay_path_ ? kRelayStartingRate : kDirectStartingRate;
+ 
+@@ -199,22 +219,39 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
+     return update;
+   }
+ 
+-  TargetRateConstraints constraints;
+-  constraints.at_time = at_time;
+-  constraints.min_data_rate = min_data_rate_;
+-  constraints.max_data_rate = max_data_rate_;
+-  constraints.starting_rate = desired_starting_rate;
+-  update.probe_cluster_configs = ResetConstraints(constraints);
+-  MaybeTriggerOnNetworkChanged(&update, at_time);
+   LOG_INFO("Congestion-control startup profile applied: path={} "
+            "starting_bitrate_bps={}",
+            relay_path_ ? "relay" : "direct",
+            desired_starting_rate.bps());
++  return ApplyStartingRate(desired_starting_rate, at_time);
++}
++
++NetworkControlUpdate CongestionControl::ApplyStartingRate(DataRate rate,
++                                                           Timestamp now) {
++  NetworkControlUpdate update;
++  if (initial_config_) {
++    initial_config_->constraints.starting_rate = rate;
++    return update;
++  }
++  TargetRateConstraints constraints;
++  constraints.at_time = now;
++  constraints.min_data_rate = min_data_rate_;
++  constraints.max_data_rate = max_data_rate_;
++  constraints.starting_rate = rate;
++  update.probe_cluster_configs = ResetConstraints(constraints);
++  MaybeTriggerOnNetworkChanged(&update, now);
+   return update;
+ }
+ 
+ NetworkControlUpdate CongestionControl::OnNetworkAvailability(
+     NetworkAvailability msg) {
++  if (quality_first_desktop_) {
++    if (msg.network_available && desktop_startup_until_.IsPlusInfinity()) {
++      desktop_startup_until_ = msg.at_time + kDesktopStartupWindow;
++    } else if (!msg.network_available && network_available_) {
++      desktop_startup_until_ = msg.at_time;
++    }
++  }
+   network_available_ = msg.network_available;
+   if (!network_available_) {
+     pending_probe_.reset();
+@@ -265,6 +302,11 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
+                                       probes.begin(), probes.end());
+   update.congestion_window = current_data_window_;
+ 
++  const bool startup_pacing = DesktopStartupOpen(msg.at_time);
++  if (desktop_startup_pacing_ != startup_pacing) {
++    desktop_startup_pacing_ = startup_pacing;
++    update.pacer_config = GetPacingRates(msg.at_time);
++  }
+   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
+   MaybeApplyPendingProbe(&update, msg.at_time);
+   return update;
+@@ -535,6 +577,11 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
+ 
+   if (video_budget_ > DataRate::Zero() && !report.packet_feedbacks.empty()) {
+     const size_t lost = report.packet_feedbacks.size() - feedbacks.size();
++    if (DesktopStartupOpen(report.feedback_time) &&
++        (result.delay_detector_state == BandwidthUsage::kBwOverusing ||
++         (lost >= 3 && lost * 100 >= report.packet_feedbacks.size() * 3))) {
++      desktop_startup_until_ = report.feedback_time;
++    }
+     if (!feedbacks.empty() && acknowledged_bitrate) {
+       if (!DesktopDeliveryFresh(report.feedback_time)) quiet_since_ = report.feedback_time;
+       last_delivery_ = report.feedback_time;
+@@ -714,7 +761,11 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
+ 
+   if (video_budget_ > DataRate::Zero()) {
+     const double loss_ratio = bandwidth_estimation_->fraction_loss() / 255.0;
+-    if (IsDelayCongested(at_time) || loss_ratio >= 0.15) {
++    if (DesktopStartupOpen(at_time)) {
++      // The initial estimate has no delivery samples yet. Pace the first
++      // reference at that rate without the usual overshoot allowance.
++      pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_);
++    } else if (IsDelayCongested(at_time) || loss_ratio >= 0.15) {
+       pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_ * 1.2);
+     } else if (loss_ratio >= 0.05) {
+       pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_ * 2.0);
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index 4580dda..01ade86 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -39,6 +39,13 @@ constexpr int64_t kDesktopRefreshCooldownMs = 1000;
+ constexpr int64_t kStartupKeyFrameBudgetMs = 600;
+ constexpr size_t kStartupKeyFrameMaxBytes = 128 * 1024;
+ constexpr int64_t kStartupKeyFrameTimeoutMs = 1500;
++constexpr int kDefaultDesktopVideoBudgetBps = 8'000'000;
++
++bool UsesQualityFirstDesktop(const MediaCodecConfig& config) {
++  return config.video_content_type == VideoContentType::ScreenContent &&
++         config.video_degradation_preference ==
++             VideoDegradationPreference::MaintainResolution;
++}
+ 
+ bool UsesBoundedVideoQueue(const MediaCodecConfig& config) {
+   return config.video_content_type == VideoContentType::ScreenContent &&
+@@ -149,15 +156,28 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
+   user_data_ = user_data;
+   native_video_output_ = native_video_output;
+ 
+-  if (video_fec_enabled_ && !video_codec_inited_) {
++  int desktop_bitrate_bps = 0;
++  if (UsesQualityFirstDesktop(media_config_)) {
++    std::shared_lock lock(stream_senders_mutex_);
++    if (std::any_of(stream_senders_.begin(), stream_senders_.end(),
++                    [](const auto& item) {
++                      return item.second && item.second->type == StreamType::kVideo;
++                    })) {
++      desktop_bitrate_bps = kDefaultDesktopVideoBudgetBps;
++    }
++  }
++  if (!video_codec_inited_ && desktop_bitrate_bps > 0) {
++    media_config_.init_bitrate = desktop_bitrate_bps;
++    video_bitrate_limit_bps_ = desktop_bitrate_bps;
++  }
++  if (!video_codec_inited_ && (video_fec_enabled_ || desktop_bitrate_bps > 0)) {
+     target_bitrate_ = media_config_.init_bitrate;
+     FecProtectionConfig initial;
+-    initial.source_ratio = fec_mode_.load() == FecMode::kOff ? 0 :
+-                           fec_mode_.load() == FecMode::kAdaptive ? 0.10 : 0.25;
++    const auto mode = video_fec_enabled_ ? fec_mode_.load() : FecMode::kOff;
++    initial.source_ratio = mode == FecMode::kOff ? 0 :
++                           mode == FecMode::kAdaptive ? 0.10 : 0.25;
+     initial.keyframe_source_ratio =
+-        fec_mode_.load() == FecMode::kOff
+-            ? 0.0
+-            : (fec_mode_.load() == FecMode::kFixed ? 0.50 : 0.38);
++        mode == FecMode::kOff ? 0.0 : (mode == FecMode::kFixed ? 0.50 : 0.38);
+     initial.recovery_window_ms = 350;
+     media_config_.init_bitrate = static_cast<int>(
+         AllocateFecBudget(initial, target_bitrate_, 0.94).media_bitrate_bps);
+@@ -177,7 +197,7 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
+   task_queue_trans_fb_ =
+       std::make_shared<TaskQueueLockFree>("transport feedback adapter");
+ 
+-  controller_ = std::make_unique<CongestionControl>();
++  controller_ = std::make_unique<CongestionControl>(desktop_bitrate_bps);
+   const int relay_path_state =
+       relay_path_state_.load(std::memory_order_acquire);
+   if (relay_path_state >= 0) {
+@@ -189,6 +209,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
+       ice_agent_, webrtc_clock_, task_queue_pacer_,
+       !DrainLargeVideoQueues(media_config_, relay_path_state == 1));
+   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
++  if (desktop_bitrate_bps > 0) {
++    paced_sender_->SetProbeBitrateLimit(desktop_bitrate_bps);
++  }
+   // Keep desktop relay bursts small enough for typical bottleneck queues.
+   paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
+       relay_path_state == 1 && media_config_.video_content_type == VideoContentType::ScreenContent ? 5 : 40));
+@@ -2823,11 +2846,12 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+       for (const auto& item : self->stream_senders_)
+         if (item.second) item.second->desktop_loss_budget = {};
+     }
+-    if (self->controller_) self->controller_->SetVideoBudget(max_bitrate_bps);
+     if (self->paced_sender_)
+       self->paced_sender_->SetProbeBitrateLimit(max_bitrate_bps);
+-    self->UpdateFecProtection();
+-    self->UpdateVideoBitrateAllocation();
++    if (self->controller_) {
++      self->PostUpdates(self->controller_->SetVideoBudget(
++          max_bitrate_bps, self->webrtc_clock_->CurrentTime()));
++    }
+   }) ? 0 : -1;
+ }
+ 
+@@ -4162,17 +4186,22 @@ void IceTransportController::UpdateVideoBitrateAllocation() {
+       }
+     }
+ 
+-    if (active_video_count == 0) {
+-      return;
+-    }
+-
+     for (const auto& [channel_name, context] : stream_senders_) {
+-      if (!is_active(context) || context->type != StreamType::kVideo ||
++      if (!context || context->type != StreamType::kVideo ||
+           !context->codec) {
+         continue;
+       }
+ 
+-      const int per_video_bitrate = static_cast<int>(context->fec_protection.media_bitrate_bps);
++      const bool active = is_active(context);
++      const bool startup = active_video_count == 0 &&
++                           context->last_keyframe_encoded_ms == 0 &&
++                           UsesQualityFirstDesktop(media_config_);
++      if (!active && !startup) continue;
++      // Apply negotiated settings on the encode queue even before the first
++      // capture. Inactive streams have no regular FEC allocation yet.
++      const int per_video_bitrate = static_cast<int>(
++          startup ? video_transport_bitrate_bps_.load()
++                  : context->fec_protection.media_bitrate_bps);
+       context->desired_target_bitrate = per_video_bitrate;
+       if (context->bitrate_update_queued ||
+           !ShouldApplyVideoBitrate(per_video_bitrate,

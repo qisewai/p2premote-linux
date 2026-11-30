@@ -35,7 +35,7 @@ public:
 
     void ReceiveSignal(const std::string& payload);
     static bool IsSessionSignal(const std::string& payload);
-    void Submit(const Nv12Frame& frame);
+    void Submit(const Nv12Frame& frame, bool request_desktop_keyframe = false);
     bool SetVideoBitrate(int max_bitrate_bps);
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }

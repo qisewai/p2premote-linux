@@ -26,6 +26,7 @@ private:
     void BeginDirectKeyboardInput();
     void EndDirectKeyboardInput() noexcept;
     void ReleaseViewerInput();
+    void SetPointerInVideo(bool inside);
     void QueueMouseMove(const InputPacket& input);
     std::optional<InputPacket> PointInput(InputKind kind, std::uint16_t code, POINT point, bool clamp) const;
     void SetButton(InputButton button, bool down, POINT point);
@@ -37,6 +38,8 @@ private:
     HKL previous_layout_{};
     HIMC previous_ime_{};
     bool input_ready_{};
+    bool pointer_in_video_{};
+    bool pointer_suspended_{};
     std::optional<InputPacket> pending_move_;
     std::optional<std::pair<std::uint16_t, std::uint16_t>> last_move_sent_;
     std::int64_t last_move_qpc_{};

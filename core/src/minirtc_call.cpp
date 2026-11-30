@@ -114,6 +114,7 @@ struct AudioApi {
 
 struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
+    const native_minirtc::DesktopRefreshApi* desktop_refresh{};
     AudioApi audio;
 };
 
@@ -131,6 +132,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
             if (const auto* result = get_api(native_minirtc::abi_version)) {
                 LoadedMiniRtc out;
                 out.api = result;
+                out.desktop_refresh = static_cast<const native_minirtc::DesktopRefreshApi*>(
+                    get_api(native_minirtc::desktop_refresh_api_version));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -520,7 +523,7 @@ void MiniRtcCall::Video(const MiniRtcVideoFrame* frame, const char*, size_t, con
     self.events_->Notify();
 }
 
-void MiniRtcCall::Submit(const Nv12Frame& frame) {
+void MiniRtcCall::Submit(const Nv12Frame& frame, bool request_desktop_keyframe) {
     if (!host_ || !connected_) return;
     const int width = frame.width, height = frame.height;
     if (width <= 0 || height <= 0 || ((width | height) & 1)) return;
@@ -529,12 +532,14 @@ void MiniRtcCall::Submit(const Nv12Frame& frame) {
     input.size = luma * 3 / 2;
     input.width = width;
     input.height = height;
+    const auto* refresh = request_desktop_keyframe ? LoadMiniRtc().desktop_refresh : nullptr;
+    const auto send = refresh ? refresh->send_refresh : api_->send_video;
     if (frame.texture) {
         using native_minirtc::DxgiNv12Frame;
         const auto native = std::unique_ptr<DxgiNv12Frame, decltype(&DxgiNv12Frame::Release)>(
             new DxgiNv12Frame(frame.texture.get(), 0, width, height), &DxgiNv12Frame::Release);
         input.native_frame = &native->descriptor;
-        api_->send_video(peer_, &input, video_name);
+        send(peer_, &input, video_name);
         return;
     }
     const char* payload = nullptr;
@@ -555,7 +560,7 @@ void MiniRtcCall::Submit(const Nv12Frame& frame) {
         payload = reinterpret_cast<const char*>(nv12_.data());
     }
     input.data = payload;
-    api_->send_video(peer_, &input, video_name);
+    send(peer_, &input, video_name);
 }
 
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {

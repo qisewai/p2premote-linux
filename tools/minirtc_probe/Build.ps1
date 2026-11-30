@@ -84,13 +84,24 @@ $patches=@(
     (Join-Path $PSScriptRoot 'DesktopLatestCapture.patch')
     (Join-Path $PSScriptRoot 'AudioQuality.patch')
     (Join-Path $PSScriptRoot 'FastIceMediaReady.patch')
+    (Join-Path $PSScriptRoot 'MotionBandwidth.patch')
+    (Join-Path $PSScriptRoot 'RelayVideoRecovery.patch')
+    (Join-Path $PSScriptRoot 'LossyWanRecovery.patch')
+    (Join-Path $PSScriptRoot 'DesktopLossTiers.patch')
+    (Join-Path $PSScriptRoot 'DesktopOpenH264Cadence.patch')
+    (Join-Path $PSScriptRoot 'DesktopSettledKeyframe.patch')
+    (Join-Path $PSScriptRoot 'DesktopSettledKeyframeWindows.patch')
+    (Join-Path $PSScriptRoot 'DesktopQualityFirstStartup.patch')
 )
-# A reused dependency checkout may contain the relay recovery experiment.
+# Clear sources that may still contain the optional relay or static picture patches.
 $patchedFiles=@(
     'src/qos/nack_requester.cc'
     'src/qos/nack_requester.h'
     'src/qos/video_recovery_timing.h'
     'src/transport/channel/rtp_video_receiver.h'
+    'src/media/video/decode/openh264/openh264_decoder.h'
+    'src/media/video/encode/openh264/openh264_encoder.cpp'
+    'src/media/video/encode/openh264/openh264_encoder.h'
 )
 $patchedFiles+=foreach ($patch in $patches) {
     if (!(Test-Path -LiteralPath $patch)) {throw "Cannot find MiniRTC patch $patch"}
