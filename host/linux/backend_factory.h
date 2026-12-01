@@ -4,7 +4,7 @@
 
 namespace p2premote::linux_host {
 
-enum class BackendPreference { automatic, x11, wayland, kms };
+enum class BackendPreference { automatic, x11, wayland, kms, x11_virtual };
 
 constexpr BackendPreference AutomaticBackend(DisplayServer server, bool privileged) noexcept {
     if (server == DisplayServer::wayland) {
@@ -40,7 +40,7 @@ std::optional<BackendPreference> ParseBackend(std::string_view name);
 BackendPreference ResolveBackend(BackendPreference preference);
 DesktopSelection SelectDesktop(BackendPreference preference);
 std::string_view BackendName(BackendPreference backend) noexcept;
-BackendProbe ProbeDesktop(BackendPreference preference);
+BackendProbe ProbeDesktop(BackendPreference preference, std::string_view virtual_profile = "auto");
 std::unique_ptr<DesktopSession> CreateDesktopSession(BackendPreference preference, unsigned fps, bool system_service = false);
 
 } // namespace p2premote::linux_host

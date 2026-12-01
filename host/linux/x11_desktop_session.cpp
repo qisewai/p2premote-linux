@@ -1,9 +1,19 @@
 #include "x11_desktop_session.h"
+#include "uinput_injector.h"
 
 namespace p2premote::linux_host {
 
+X11DesktopSession::X11DesktopSession() : input_(std::make_unique<UinputInjector>()) {}
+
+X11DesktopSession::X11DesktopSession(ActiveXorgTarget target, std::unique_ptr<InputSink> input)
+    : capture_(std::move(target)), input_(std::move(input)), console_(false) {}
+
+bool X11DesktopSession::Start() {
+    return console_ || capture_.GrabFrame().has_value();
+}
+
 void X11DesktopSession::Stop() noexcept {
-    input_.ReleaseAll();
+    input_->ReleaseAll();
     capture_.Disconnect();
 }
 
@@ -18,7 +28,7 @@ DesktopSessionState X11DesktopSession::State() const {
 }
 
 DesktopCapabilities X11DesktopSession::Capabilities() const {
-    return {true, input_.IsAvailable(), false, true};
+    return {true, input_->IsAvailable(), false, console_};
 }
 
 } // namespace p2premote::linux_host

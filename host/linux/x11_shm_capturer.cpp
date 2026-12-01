@@ -139,8 +139,14 @@ bool IsSystemXorg(const std::filesystem::path& process) {
         (attributes.st_mode & 0022) == 0;
 }
 
+bool IsDigits(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+} // namespace
+
 // libxcb copies the authentication record during connection setup.
-xcb_connection_t* ConnectXorg(const ActiveXorgTarget& target, int& screen) {
+xcb_connection_t* ConnectX11(const ActiveXorgTarget& target, int& screen) {
     if (target.authority.empty()) return xcb_connect(target.display.c_str(), &screen);
     const int fd = open(target.authority.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return nullptr;
@@ -176,12 +182,6 @@ xcb_connection_t* ConnectXorg(const ActiveXorgTarget& target, int& screen) {
     }
     return fallback ? connect(*fallback) : nullptr;
 }
-
-bool IsDigits(const std::string& s) {
-    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
-}
-
-} // namespace
 
 std::optional<ActiveXorgTarget> DiscoverActiveXorg() {
     const int active_vt = ReadActiveVt();
@@ -233,6 +233,8 @@ std::string EncodeXFixesCursor(unsigned width, unsigned height, unsigned hot_x, 
     }
     return EncodeRgbaCursorPacket(width, height, hot_x, hot_y, rgba);
 }
+
+X11ShmCapturer::X11ShmCapturer(ActiveXorgTarget target) : fixed_target_(std::move(target)) {}
 
 X11ShmCapturer::~X11ShmCapturer() {
     Disconnect();
@@ -302,7 +304,7 @@ bool X11ShmCapturer::AttachShm(int width, int height) {
 }
 
 bool X11ShmCapturer::EnsureConnected() {
-    const int active_vt = ReadActiveVt();
+    const int active_vt = fixed_target_ ? 0 : ReadActiveVt();
     if (display_ && (current_target_.vt != active_vt || xcb_connection_has_error(display_) ||
                      kill(current_target_.pid, 0) != 0)) {
         Disconnect();
@@ -312,9 +314,9 @@ bool X11ShmCapturer::EnsureConnected() {
     const auto now = std::chrono::steady_clock::now();
     if (now - last_discovery_ < std::chrono::milliseconds(500)) return display_ != nullptr;
     last_discovery_ = now;
-    if (active_vt == 0) return false;
+    if (!fixed_target_ && active_vt == 0) return false;
 
-    const auto next = DiscoverActiveXorg();
+    const auto next = fixed_target_ ? fixed_target_ : DiscoverActiveXorg();
     if (!next || next->vt != active_vt) {
         Disconnect();
         return false;
@@ -326,7 +328,7 @@ bool X11ShmCapturer::EnsureConnected() {
     Disconnect();
 
     int screen_index = 0;
-    display_ = ConnectXorg(*next, screen_index);
+    display_ = ConnectX11(*next, screen_index);
     if (!display_ || xcb_connection_has_error(display_)) {
         Disconnect();
         return false;
@@ -388,7 +390,7 @@ std::optional<VideoFrameView> X11ShmCapturer::GrabFrame() {
         Disconnect();
         return std::nullopt;
     }
-    if (ReadActiveVt() != current_target_.vt) {
+    if (!fixed_target_ && ReadActiveVt() != current_target_.vt) {
         ClearActiveTarget();
         return std::nullopt;
     }
@@ -399,7 +401,7 @@ std::optional<VideoFrameView> X11ShmCapturer::GrabFrame() {
 
 bool X11ShmCapturer::IsFrameCurrent(const VideoFrameView& frame) const {
     return frame.desktop_epoch == current_desktop_.epoch && current_desktop_.valid() &&
-        ReadActiveVt() == current_target_.vt;
+        (fixed_target_ || ReadActiveVt() == current_target_.vt);
 }
 
 bool X11ShmCapturer::HasPublishedTarget() const {
@@ -412,11 +414,13 @@ void X11ShmCapturer::UpdateDesktop() {
     // Login and lock screens remain valid Xorg capture targets, with no
     // user clipboard or audio attached to their desktop identity.
     DesktopTarget desktop{DisplayServer::x11, current_target_.uid, {}, vt, {}, current_desktop_.epoch, true};
-    if (const auto login = ActiveUserDesktop(); login && login->server == DisplayServer::x11 &&
-        login->vt == vt && login->valid()) {
-        desktop.uid = login->uid;
-        desktop.session_id = login->session_id;
-        desktop.runtime_dir = login->runtime_dir;
+    if (!fixed_target_) {
+        if (const auto login = ActiveUserDesktop(); login && login->server == DisplayServer::x11 &&
+            login->vt == vt && login->valid()) {
+            desktop.uid = login->uid;
+            desktop.session_id = login->session_id;
+            desktop.runtime_dir = login->runtime_dir;
+        }
     }
     if (desktop == current_desktop_) return;
     ClearActiveTarget();
@@ -436,7 +440,7 @@ void X11ShmCapturer::MarkFrameSent() {
 
 DesktopTarget X11ShmCapturer::ActiveTarget() const {
     const std::lock_guard lock(desktop_mutex_);
-    return active_desktop_.valid() && static_cast<int>(active_desktop_.vt) == ReadActiveVt()
+    return active_desktop_.valid() && (fixed_target_ || static_cast<int>(active_desktop_.vt) == ReadActiveVt())
         ? active_desktop_ : DesktopTarget{};
 }
 

@@ -42,9 +42,19 @@
 #include <windows.h>
 #include "../../host/service_protocol.h"
 #else
+#include "account.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
 #include <QSysInfo>
 #include <QLocalSocket>
 #include <QSocketNotifier>
+#include <csignal>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -68,6 +78,10 @@ constexpr int device_state_role = Qt::UserRole + 1;
 constexpr int device_name_role = Qt::UserRole + 2;
 constexpr int lan_port_role = Qt::UserRole + 3;
 constexpr int device_platform_role = Qt::UserRole + 4;
+#if defined(Q_OS_LINUX)
+constexpr int virtual_desktop_port = 27889;
+constexpr int virtual_desktop_stop_ms = 5000;
+#endif
 
 QString winText(const wchar_t* text) { return text ? QString::fromWCharArray(text) : QString{}; }
 
@@ -802,6 +816,9 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     host_vbox->addWidget(host_off_hint_);
 
     layout->addWidget(local_host_card_);
+#if defined(Q_OS_LINUX)
+    layout->addWidget(makeVirtualDesktopCard(page));
+#endif
 
     // Card 2: 本机信息与云端连接状态
     auto* info_card = new QFrame(page);
@@ -1205,6 +1222,9 @@ void AccountWindow::openSettings() {
 
 bool AccountWindow::isRemoteSessionBusy() const {
     if (device_sessions_.busy()) return true;
+#if defined(Q_OS_LINUX)
+    if (virtual_desktop_process_ && virtual_desktop_process_->state() != QProcess::NotRunning) return true;
+#endif
     if (service_info_.running &&
         ((service_info_.desktop_control && service_info_.state == P2P_STREAMING) ||
          (service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING))) {
@@ -1737,6 +1757,7 @@ void AccountWindow::updateControls() {
     } else {
         cloud_host_status_->setText(QStringLiteral("本机已添加到云端设备 · 开启「允许远程控制本机」后将自动上线"));
     }
+    updateVirtualDesktopCloud();
 #endif
 
     updateLocalPage();
@@ -1984,6 +2005,260 @@ void AccountWindow::connectLanFromCli(const QString& target, const QString& code
 }
 
 #if defined(Q_OS_LINUX)
+QWidget* AccountWindow::makeVirtualDesktopCard(QWidget* parent) {
+    auto* card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("accountCard"));
+    auto* layout = new QVBoxLayout(card);
+    layout->setContentsMargins(22, 18, 22, 18);
+    layout->setSpacing(10);
+    auto* row = new QHBoxLayout;
+    auto* title = new QLabel(QStringLiteral("独立桌面"), card);
+    title->setObjectName(QStringLiteral("cardTitle"));
+    row->addWidget(title, 1);
+    virtual_desktop_button_ = new QPushButton(QStringLiteral("开启独立桌面"), card);
+    virtual_desktop_button_->setObjectName(QStringLiteral("virtualDesktopButton"));
+    row->addWidget(virtual_desktop_button_);
+    layout->addLayout(row);
+    virtual_desktop_status_ = new QLabel(QStringLiteral("开启后可通过局域网连接，也可启用云端接收。退出客户端时关闭桌面。"), card);
+    virtual_desktop_status_->setObjectName(QStringLiteral("virtualDesktopStatus"));
+    virtual_desktop_status_->setTextFormat(Qt::PlainText);
+    virtual_desktop_status_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    virtual_desktop_status_->setWordWrap(true);
+    layout->addWidget(virtual_desktop_status_);
+
+    auto* cloud_row = new QHBoxLayout;
+    virtual_desktop_cloud_status_ = new QLabel(card);
+    virtual_desktop_cloud_status_->setObjectName(QStringLiteral("virtualDesktopCloudStatus"));
+    virtual_desktop_cloud_status_->setTextFormat(Qt::PlainText);
+    virtual_desktop_cloud_status_->setWordWrap(true);
+    cloud_row->addWidget(virtual_desktop_cloud_status_, 1);
+    virtual_desktop_cloud_button_ = new QPushButton(card);
+    virtual_desktop_cloud_button_->setObjectName(QStringLiteral("virtualDesktopCloudButton"));
+    cloud_row->addWidget(virtual_desktop_cloud_button_);
+    layout->addLayout(cloud_row);
+    updateVirtualDesktopCloud();
+    virtual_desktop_registration_timer_.setInterval(50);
+    connect(&virtual_desktop_registration_timer_, &QTimer::timeout, this, &AccountWindow::completeVirtualDesktopRegistration);
+    connect(virtual_desktop_cloud_button_, &QPushButton::clicked, this, &AccountWindow::toggleVirtualDesktopCloud);
+
+    auto* process = virtual_desktop_process_ = new QProcess(this);
+    process->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    const auto parent_pid = getpid();
+    process->setChildProcessModifier([parent_pid] {
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 || getppid() != parent_pid) _exit(127);
+    });
+    virtual_desktop_stop_timer_.setSingleShot(true);
+    connect(&virtual_desktop_stop_timer_, &QTimer::timeout, process, &QProcess::kill);
+    connect(virtual_desktop_button_, &QPushButton::clicked, this, &AccountWindow::toggleVirtualDesktop);
+    connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
+        constexpr auto prefix = "P2PREMOTE_VIRTUAL_DESKTOP_READY ";
+        constexpr QByteArrayView cloud_prefix("P2PREMOTE_VIRTUAL_DESKTOP_CLOUD ");
+        while (process->canReadLine()) {
+            const auto line = process->readLine().trimmed();
+            if (line.startsWith(cloud_prefix) && !virtual_desktop_device_id_.isEmpty()) {
+                const auto space = line.indexOf(' ', cloud_prefix.size());
+                if (space < 0 || line.sliced(cloud_prefix.size(), space - cloud_prefix.size()).toULongLong()
+                    != virtual_desktop_cloud_generation_) continue;
+                const auto state = line.sliced(space + 1);
+                if (state == "removed" || state == "credentials" || state == "error") {
+                    stopVirtualDesktopCloud();
+                }
+                if (virtual_desktop_cloud_state_ != state) {
+                    virtual_desktop_cloud_state_ = state;
+                    updateVirtualDesktopCloud();
+                }
+                continue;
+            }
+            if (!line.startsWith(prefix) || virtual_desktop_stop_timer_.isActive()) continue;
+            const auto desktop = line.endsWith("ubuntu") ? QStringLiteral("Ubuntu GNOME") : QStringLiteral("XFCE");
+            const auto ip = winText(p2p_lan_local_addresses()).section(u',', 0, 0).trimmed();
+            const auto address = ip.isEmpty() ? QStringLiteral("未检测到局域网 IP")
+                                             : QStringLiteral("%1:%2").arg(ip).arg(virtual_desktop_port);
+            virtual_desktop_status_->setText(QStringLiteral("%1 · %2\n连接验证码 %3")
+                .arg(desktop, address, virtual_desktop_code_));
+            virtual_desktop_button_->setText(QStringLiteral("关闭独立桌面"));
+            virtual_desktop_button_->setEnabled(true);
+            virtual_desktop_ready_ = true;
+            updateVirtualDesktopCloud();
+        }
+    });
+    connect(process, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        const bool requested = virtual_desktop_stop_timer_.isActive();
+        virtual_desktop_stop_timer_.stop();
+        virtual_desktop_ready_ = false;
+        stopVirtualDesktopCloud();
+        virtual_desktop_code_.clear();
+        virtual_desktop_button_->setText(QStringLiteral("开启独立桌面"));
+        virtual_desktop_button_->setEnabled(true);
+        virtual_desktop_status_->setText(requested || (code == 0 && status == QProcess::NormalExit)
+            ? QStringLiteral("独立桌面已关闭。")
+            : QStringLiteral("独立桌面启动失败或异常退出。请检查桌面依赖和局域网端口 %1。").arg(virtual_desktop_port));
+    });
+    connect(process, &QProcess::errorOccurred, this, [this, process](QProcess::ProcessError error) {
+        if (error != QProcess::FailedToStart) return;
+        virtual_desktop_code_.clear();
+        virtual_desktop_button_->setEnabled(true);
+        virtual_desktop_status_->setText(QStringLiteral("无法启动独立桌面：%1").arg(process->errorString()));
+    });
+    return card;
+}
+
+void AccountWindow::toggleVirtualDesktop() {
+    auto* process = virtual_desktop_process_;
+    if (process->state() != QProcess::NotRunning) {
+        virtual_desktop_ready_ = false;
+        stopVirtualDesktopCloud();
+        virtual_desktop_button_->setEnabled(false);
+        virtual_desktop_status_->setText(QStringLiteral("正在关闭独立桌面…"));
+        virtual_desktop_stop_timer_.start(virtual_desktop_stop_ms);
+        process->terminate();
+        return;
+    }
+
+    const QDir application_dir(QCoreApplication::applicationDirPath());
+    QString executable;
+    for (const auto& candidate : {application_dir.filePath(QStringLiteral("p2premote_linux_host")),
+            application_dir.filePath(QStringLiteral("../p2premote_linux_host")),
+            QString::fromUtf8(P2PREMOTE_LINUX_HOST_EXECUTABLE)}) {
+        if (!QFileInfo(candidate).isExecutable()) continue;
+        executable = candidate;
+        break;
+    }
+    if (executable.isEmpty()) {
+        virtual_desktop_status_->setText(QStringLiteral("未找到 Linux 被控程序。"));
+        return;
+    }
+
+    virtual_desktop_code_ = generateDefaultAccessCode();
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("P2PREMOTE_ACCESS_CODE"), virtual_desktop_code_);
+    process->setProcessEnvironment(environment);
+    virtual_desktop_button_->setEnabled(false);
+    virtual_desktop_status_->setText(QStringLiteral("正在开启独立桌面…"));
+    process->start(executable, {QStringLiteral("--backend=x11-virtual"), QStringLiteral("--virtual-desktop-control"),
+        QStringLiteral("--port"),
+        QString::number(virtual_desktop_port), QStringLiteral("--fps"), QStringLiteral("30"),
+        QStringLiteral("--name"), localComputerName() + QStringLiteral(" · 独立桌面")});
+}
+
+void AccountWindow::stopVirtualDesktop() {
+    virtual_desktop_ready_ = false;
+    stopVirtualDesktopCloud();
+    auto* process = virtual_desktop_process_;
+    if (!process || process->state() == QProcess::NotRunning) return;
+    process->terminate();
+    if (!process->waitForFinished(virtual_desktop_stop_ms)) {
+        process->kill();
+        process->waitForFinished(500);
+    }
+}
+
+void AccountWindow::toggleVirtualDesktopCloud() {
+    if (!virtual_desktop_ready_) return;
+    if (virtual_desktop_account_ || !virtual_desktop_device_id_.isEmpty()) {
+        stopVirtualDesktopCloud();
+        return;
+    }
+    if (!active_credentials_ || !p2p_account_signed_in(account_.get())) {
+        showLoginPopup();
+        return;
+    }
+    const auto& credentials = *active_credentials_;
+    virtual_desktop_cloud_error_.clear();
+    virtual_desktop_account_.reset(p2p_account_create());
+    const auto result = loginVirtualDesktop(virtual_desktop_account_.get(), credentials.server, credentials.user,
+        QString::fromStdWString(credentials.password), p2p_account_installation_id_v2(account_.get()),
+        localComputerName().left(24) + QStringLiteral(" · 独立桌面"));
+    if (result == P2P_OK) {
+        virtual_desktop_cloud_state_ = "registering";
+        virtual_desktop_registration_timer_.start();
+    } else {
+        stopVirtualDesktopCloud();
+        virtual_desktop_cloud_error_ = QString::fromUtf8(p2p_last_error_utf8());
+    }
+    updateVirtualDesktopCloud();
+}
+
+void AccountWindow::completeVirtualDesktopRegistration() {
+    auto* desktop_account = virtual_desktop_account_.get();
+    auto result = p2p_account_poll_events(desktop_account);
+    if (result == P2P_PENDING) return;
+    if (result == P2P_OK && !p2p_account_device_id_v2(desktop_account)) {
+        result = p2p_account_add_local_device(desktop_account);
+        if (result == P2P_OK) return;
+    }
+    if (result != P2P_OK || !active_credentials_ || !virtual_desktop_ready_) {
+        const auto error = QString::fromUtf8(p2p_last_error_utf8());
+        stopVirtualDesktopCloud();
+        virtual_desktop_cloud_error_ = error;
+        updateVirtualDesktopCloud();
+        return;
+    }
+
+    virtual_desktop_device_id_ = QString::fromUtf8(p2p_account_device_id_v2(desktop_account));
+    const auto installation = QString::fromUtf8(p2p_account_installation_id_v2(desktop_account));
+    virtual_desktop_registration_timer_.stop();
+    virtual_desktop_account_.reset();
+    const auto& credentials = *active_credentials_;
+    const QJsonObject config{{"server", credentials.server}, {"user", credentials.user},
+        {"password", QString::fromStdWString(credentials.password)}, {"installationId", installation},
+        {"deviceId", virtual_desktop_device_id_}, {"relayOnly", options_.relay_only},
+        {"activation", QString::number(++virtual_desktop_cloud_generation_)}};
+    auto command = QJsonDocument(config).toJson(QJsonDocument::Compact) + '\n';
+    const bool sent = virtual_desktop_process_->write(command) == command.size();
+    SecretStore::eraseTemporary(command);
+    if (sent) {
+        virtual_desktop_cloud_state_ = "login";
+        refresh();
+    } else {
+        stopVirtualDesktopCloud();
+        virtual_desktop_cloud_state_ = "error";
+    }
+    updateVirtualDesktopCloud();
+}
+
+void AccountWindow::stopVirtualDesktopCloud() {
+    virtual_desktop_registration_timer_.stop();
+    virtual_desktop_account_.reset();
+    if (!virtual_desktop_device_id_.isEmpty() && virtual_desktop_process_->state() == QProcess::Running) {
+        virtual_desktop_process_->write("{}\n");
+    }
+    virtual_desktop_device_id_.clear();
+    virtual_desktop_cloud_state_.clear();
+    virtual_desktop_cloud_error_.clear();
+    updateVirtualDesktopCloud();
+}
+
+void AccountWindow::updateVirtualDesktopCloud() {
+    if (!virtual_desktop_cloud_button_) return;
+    virtual_desktop_cloud_button_->setVisible(virtual_desktop_ready_);
+    virtual_desktop_cloud_status_->setVisible(virtual_desktop_ready_);
+    if (!virtual_desktop_ready_) return;
+    const bool signed_in = active_credentials_ && p2p_account_signed_in(account_.get());
+    if (virtual_desktop_account_) {
+        virtual_desktop_cloud_button_->setText(QStringLiteral("取消启用"));
+    } else if (!virtual_desktop_device_id_.isEmpty()) {
+        virtual_desktop_cloud_button_->setText(QStringLiteral("关闭云端接收"));
+    } else {
+        virtual_desktop_cloud_button_->setText(signed_in ? QStringLiteral("启用云端接收") : QStringLiteral("登录后启用云端接收"));
+    }
+
+    const auto& state = virtual_desktop_cloud_state_;
+    QString text;
+    if (!virtual_desktop_cloud_error_.isEmpty()) text = virtual_desktop_cloud_error_;
+    else if (state == "registering") text = QStringLiteral("正在绑定独立桌面…");
+    else if (state == "login") text = QStringLiteral("正在启用云端接收…");
+    else if (state == "waiting") text = QStringLiteral("云端已上线 · 可从「我的设备」连接");
+    else if (state == "reconnecting") text = QStringLiteral("正在重连云端…");
+    else if (state == "negotiating" || state == "display" || state == "streaming" || state == "viewing") {
+        text = QStringLiteral("云端会话进行中");
+    } else if (state == "removed") text = QStringLiteral("独立桌面已从账号移除");
+    else if (state == "credentials") text = QStringLiteral("账号凭据已失效，请重新登录");
+    else if (state == "error") text = QStringLiteral("启用云端接收失败");
+    else text = QStringLiteral("云端接收已关闭");
+    virtual_desktop_cloud_status_->setText(text);
+}
+
 void AccountWindow::setLanAllowEnabled(bool enabled) {
     if (!service_info_.installed) {
         updateLocalPage();
@@ -2521,6 +2796,9 @@ void AccountWindow::completeRequest() {
     } else {
         const auto error = QString::fromUtf8(p2p_last_error_utf8());
         if (result == P2P_LOGIN_EXPIRED) {
+#if defined(Q_OS_LINUX)
+            stopVirtualDesktopCloud();
+#endif
             closeCloudSessions();
             refresh_.stop();
             if (service_info_.installed && service_info_.cloud_enabled) {
@@ -2567,6 +2845,9 @@ void AccountWindow::closeCloudSessions() {
 }
 
 void AccountWindow::finishSignOut() {
+#if defined(Q_OS_LINUX)
+    stopVirtualDesktopCloud();
+#endif
     closeCloudSessions();
     refresh_.stop();
     p2p_account_cancel(account_.get());
@@ -2854,6 +3135,9 @@ void AccountWindow::refreshServiceStatus() {
 void AccountWindow::closeSessions() {
     refresh_.stop();
     status_clear_timer_.stop();
+#if defined(Q_OS_LINUX)
+    stopVirtualDesktop();
+#endif
     delete viewer_.data();
     device_sessions_.clear();
     stopClientAliveBeacon();

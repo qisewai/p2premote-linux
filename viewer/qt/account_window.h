@@ -21,6 +21,7 @@ class QLineEdit;
 class QListWidget;
 class QProgressBar;
 class QPushButton;
+class QProcess;
 class QStackedWidget;
 class QSocketNotifier;
 class QSystemTrayIcon;
@@ -101,6 +102,13 @@ private:
     void setHardwareEncodingEnabled(bool enabled);
     void changeLinuxHostService(bool enabled, QString code = {});
     void changeLinuxCloudReceiving(bool enabled, std::function<void(bool)> completed = {});
+    QWidget* makeVirtualDesktopCard(QWidget* parent);
+    void toggleVirtualDesktop();
+    void stopVirtualDesktop();
+    void toggleVirtualDesktopCloud();
+    void completeVirtualDesktopRegistration();
+    void stopVirtualDesktopCloud();
+    void updateVirtualDesktopCloud();
 #else
     bool installOrUpdateHostService(HostConfigUpdate update, bool enable_lan, bool enable_cloud, QString* error);
 #endif
@@ -170,6 +178,20 @@ private:
     QCheckBox* unattended_check_{};
 #if defined(Q_OS_LINUX)
     ToggleSwitch* hardware_encoding_switch_{};
+    QProcess* virtual_desktop_process_{};
+    QPushButton* virtual_desktop_button_{};
+    QLabel* virtual_desktop_status_{};
+    QPushButton* virtual_desktop_cloud_button_{};
+    QLabel* virtual_desktop_cloud_status_{};
+    QTimer virtual_desktop_stop_timer_;
+    QTimer virtual_desktop_registration_timer_;
+    std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> virtual_desktop_account_{nullptr, p2p_account_destroy};
+    QString virtual_desktop_device_id_;
+    QString virtual_desktop_cloud_error_;
+    QByteArray virtual_desktop_cloud_state_;
+    quint64 virtual_desktop_cloud_generation_{};
+    QString virtual_desktop_code_;
+    bool virtual_desktop_ready_{};
 #endif
     QLabel *local_ip_value_{}, *local_ip_extra_{}, *local_code_value_{};
     QPushButton *lan_toggle_code_btn_{}, *lan_copy_btn_{}, *lan_edit_btn_{};

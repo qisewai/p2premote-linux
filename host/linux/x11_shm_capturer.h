@@ -26,6 +26,7 @@ struct ActiveXorgTarget {
 // Discovers the active VT's Xorg process (including rootless GDM/user Xorg
 // started with -displayfd) by inspecting /sys/class/tty/tty0/active and /proc.
 std::optional<ActiveXorgTarget> DiscoverActiveXorg();
+xcb_connection_t* ConnectX11(const ActiveXorgTarget& target, int& screen);
 
 // Encodes an XFixes ARGB cursor image into the P2P Remote wire cursor packet.
 std::string EncodeXFixesCursor(unsigned width, unsigned height, unsigned hot_x, unsigned hot_y,
@@ -34,6 +35,7 @@ std::string EncodeXFixesCursor(unsigned width, unsigned height, unsigned hot_x, 
 class X11ShmCapturer final {
 public:
     X11ShmCapturer() = default;
+    explicit X11ShmCapturer(ActiveXorgTarget target);
     ~X11ShmCapturer();
 
     X11ShmCapturer(const X11ShmCapturer&) = delete;
@@ -55,6 +57,7 @@ private:
     void UpdateDesktop();
     void ClearActiveTarget() noexcept;
 
+    const std::optional<ActiveXorgTarget> fixed_target_;
     ActiveXorgTarget current_target_;
     xcb_connection_t* display_{};
     std::uint32_t root_{};

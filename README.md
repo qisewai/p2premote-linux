@@ -417,6 +417,12 @@ KMS 已在 Intel UHD 630 和 GNOME 上验证，提供画面和键鼠。屏幕方
 
 命令行的 `--backend=auto` 也使用上述桌面检测。普通用户启动 Wayland 前台被控时，自动选择 Portal 并按桌面权限提示进行共享。`p2premote_linux_host --backend=auto --probe` 可用于查看后端和启动条件，探测不会请求屏幕共享权限。只构建主控可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`。只编译 Wayland Portal 后端可设置 `-DP2PREMOTE_LINUX_HOST_X11=OFF -DP2PREMOTE_LINUX_HOST_WAYLAND=ON -DP2PREMOTE_LINUX_HOST_KMS=OFF`。
 
+在 Linux 客户端的「本机」选择「开启独立桌面」，启动后会显示局域网地址和临时验证码。独立桌面提供单屏 1920×1080 画面与键鼠。它优先使用支持内建会话管理的 Ubuntu GNOME，其他环境可使用 XFCE。应用在独立桌面内打开，两个桌面可访问该用户的文件。断开主控后会话保留，关闭独立桌面或退出客户端会结束会话。
+
+登录账号后，在独立桌面卡片点击「启用云端接收」。同一账号的主控可从「我的设备」连接「计算机名 · 独立桌面」，支持公网直连和 TURN 中继。每次只接受一个主控连接。关闭云端接收或退出账号会结束云端连接，仍可用局域网地址和验证码连接正在运行的独立桌面。关闭独立桌面后，已绑定的设备显示为离线。可在「我的设备」移除绑定，再次启用云端接收时可重新绑定。
+
+也可以使用普通用户运行 `p2premote_linux_host --backend=x11-virtual --port 27889 --code <连接验证码>`。支持通过 `--virtual-desktop=ubuntu` 或 `--virtual-desktop=xfce` 明确选择桌面。Ubuntu 运行依赖 `xvfb dbus libxcb-xtest0` 及可用的 `ubuntu-session` 或 `xfce4`，构建还需 `libxcb-xtest0-dev`。可用 `--backend=x11-virtual --probe` 检查运行条件。
+
 Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 登录、设备列表、设备标识、移除设备和会话接口，以及类型化渲染目标和通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动。客户端、服务和核心库须使用相同的 ABI 版本。
 
 构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。

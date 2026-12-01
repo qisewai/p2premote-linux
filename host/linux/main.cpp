@@ -35,7 +35,8 @@ std::string DefaultHostname() {
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0
               << " --code <6-32 chars> [--port 27887] [--fps " << p2premote::linux_host::kDefaultHostFps
-              << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms] [--probe]\n"
+              << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms|x11-virtual] [--probe]\n"
+              << "  With x11-virtual: --virtual-desktop=auto|ubuntu|xfce\n"
               << "  Environment fallback: P2PREMOTE_ACCESS_CODE\n";
 }
 
@@ -84,6 +85,8 @@ int main(int argc, char** argv) {
     HostConfig cfg;
     bool system_service = false;
     bool probe = false;
+    bool virtual_control = false;
+    std::string_view virtual_profile = "auto";
     cfg.display_name = DefaultHostname();
     if (const char* env_code = std::getenv("P2PREMOTE_ACCESS_CODE"); env_code && *env_code) {
         cfg.access_code = env_code;
@@ -102,6 +105,14 @@ int main(int argc, char** argv) {
             const auto backend = ParseBackend(std::string_view(arg).substr(10));
             if (!backend) { PrintUsage(argv[0]); return 2; }
             cfg.backend = *backend;
+        } else if (arg.starts_with("--virtual-desktop=")) {
+            virtual_profile = std::string_view(argv[i]).substr(std::string_view("--virtual-desktop=").size());
+            if (virtual_profile != "auto" && virtual_profile != "ubuntu" && virtual_profile != "xfce") {
+                PrintUsage(argv[0]);
+                return 2;
+            }
+        } else if (arg == "--virtual-desktop-control") {
+            virtual_control = true;
         } else if (arg == "--system-service") {
             system_service = true;
         } else if (arg == "--code") {
@@ -136,8 +147,13 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cfg.backend != BackendPreference::x11_virtual && (virtual_profile != "auto" || virtual_control)) {
+        std::cerr << "Error: Independent desktop options require --backend=x11-virtual.\n";
+        return 2;
+    }
+
     if (probe) {
-        const auto capabilities = ProbeDesktop(cfg.backend);
+        const auto capabilities = ProbeDesktop(cfg.backend, virtual_profile);
         std::cout << std::boolalpha << "{\"backend\":\"" << BackendName(capabilities.backend)
                   << "\",\"built\":" << capabilities.built
                   << ",\"xorg_active\":" << capabilities.xorg_active
@@ -150,8 +166,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (system_service) {
-        if (cfg.backend == BackendPreference::wayland) {
-            std::cerr << "Error: Wayland sharing must run as the graphical session user.\n";
+        if (cfg.backend == BackendPreference::wayland || cfg.backend == BackendPreference::x11_virtual) {
+            std::cerr << "Error: " << BackendName(cfg.backend) << " must run as a user process.\n";
             return 2;
         }
         return RunSystemService(argc, argv, std::move(cfg));
@@ -167,16 +183,21 @@ int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     cfg.backend = ResolveBackend(cfg.backend);
-    auto desktop = CreateDesktopSession(cfg.backend, cfg.fps);
-    if (!desktop) {
-        std::cerr << "Error: could not open the " << BackendName(cfg.backend) << " desktop backend\n";
-        return 1;
-    }
-
     char temp_logs[] = "/tmp/p2premote-minirtc.XXXXXX";
     if (mkdtemp(temp_logs)) cfg.log_dir = temp_logs;
     else {
         std::cerr << "Error: could not create a private MiniRTC log directory.\n";
+        return 1;
+    }
+
+#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
+    if (cfg.backend == BackendPreference::x11_virtual) {
+        return RunVirtualDesktop(argc, argv, std::move(cfg), virtual_profile, virtual_control);
+    }
+#endif
+    auto desktop = CreateDesktopSession(cfg.backend, cfg.fps);
+    if (!desktop) {
+        std::cerr << "Error: could not open the " << BackendName(cfg.backend) << " desktop backend\n";
         return 1;
     }
 

@@ -14,6 +14,7 @@ if(P2PREMOTE_LINUX_HOST_KMS AND NOT LINUX_HOST_KMS_FOUND)
 endif()
 if(P2PREMOTE_LINUX_HOST_X11)
     pkg_check_modules(LINUX_HOST_X11 REQUIRED IMPORTED_TARGET xcb xcb-shm xcb-xfixes xau)
+    pkg_check_modules(LINUX_HOST_XTEST QUIET xcb-xtest)
 endif()
 pkg_check_modules(LINUX_HOST_AUDIO REQUIRED IMPORTED_TARGET libpulse libsystemd)
 find_path(LIBYUV_INCLUDE_DIR libyuv.h REQUIRED)
@@ -62,6 +63,7 @@ qt6_add_executable(p2premote_linux_host
     viewer/linux/cloud_connection.cpp)
 target_compile_definitions(p2premote_linux_host PRIVATE
     P2PREMOTE_LINUX_HOST_X11=$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>
+    P2PREMOTE_LINUX_HOST_VIRTUAL_X11=$<AND:$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>,$<BOOL:${LINUX_HOST_XTEST_FOUND}>>
     P2PREMOTE_LINUX_HOST_WAYLAND=$<BOOL:${P2PREMOTE_LINUX_HOST_WAYLAND}>
     P2PREMOTE_LINUX_HOST_KMS=$<BOOL:${P2PREMOTE_LINUX_HOST_KMS}>)
 target_compile_options(p2premote_linux_host PRIVATE -Wall -Wextra -Wpedantic)
@@ -75,6 +77,10 @@ if(P2PREMOTE_LINUX_HOST_X11)
         host/linux/uinput_injector.cpp
         host/linux/cursor_packet.cpp)
     target_link_libraries(p2premote_linux_host PRIVATE PkgConfig::LINUX_HOST_X11)
+    if(LINUX_HOST_XTEST_FOUND)
+        target_sources(p2premote_linux_host PRIVATE host/linux/x11_virtual_desktop.cpp)
+        target_include_directories(p2premote_linux_host PRIVATE ${LINUX_HOST_XTEST_INCLUDE_DIRS})
+    endif()
 endif()
 if(P2PREMOTE_LINUX_HOST_WAYLAND)
     target_sources(p2premote_linux_host PRIVATE host/linux/wayland_desktop_session.cpp

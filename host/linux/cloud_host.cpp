@@ -5,6 +5,9 @@
 #include "service_support.h"
 #include "update/update_archive.h"
 #include "backend_factory.h"
+#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
+#include "x11_virtual_desktop.h"
+#endif
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -17,12 +20,14 @@
 #include <QNetworkReply>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QSocketNotifier>
 #include <QSysInfo>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QWebSocket>
 
 #include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -40,7 +45,7 @@ volatile std::sig_atomic_t stopping = 0;
 
 struct CloudConfig {
     QUrl origin;
-    QString user, password, installation, device;
+    QString user, password, installation, device, activation;
     bool relay_only{};
 };
 
@@ -48,7 +53,7 @@ std::optional<CloudConfig> ParseConfig(std::string_view data) {
     const auto json = QJsonDocument::fromJson(QByteArray(data.data(), data.size())).object();
     CloudConfig cfg{QUrl(json.value("server").toString(), QUrl::StrictMode), json.value("user").toString(),
         json.value("password").toString(), json.value("installationId").toString(),
-        json.value("deviceId").toString(), json.value("relayOnly").toBool()};
+        json.value("deviceId").toString(), json.value("activation").toString(), json.value("relayOnly").toBool()};
     static const QRegularExpression account_name(QStringLiteral("\\A[A-Za-z0-9._-]{3,32}\\z"));
     const auto password_size = cfg.password.toUtf8().size();
     if (!isCloudOrigin(cfg.origin) || !account_name.match(cfg.user).hasMatch() ||
@@ -97,8 +102,12 @@ bool EncryptedControl(const QString& sdp) {
 
 class CloudHost final : public QObject {
 public:
-    CloudHost(CloudConfig config, HostConfig media)
-        : config_(std::move(config)), device_(config_.device.toStdString()), media_config_(std::move(media)) {
+    using CreateMediaDesktop = std::function<std::unique_ptr<DesktopSession>()>;
+    using PublishState = std::function<void(std::string_view)>;
+
+    CloudHost(CloudConfig config, HostConfig media, CreateMediaDesktop create_desktop = {}, PublishState publish = {})
+        : config_(std::move(config)), device_(config_.device.toStdString()), media_config_(std::move(media)),
+          create_desktop_(std::move(create_desktop)), publish_(std::move(publish)) {
         retry_.setSingleShot(true);
         deadline_.setSingleShot(true);
         connect(&retry_, &QTimer::timeout, this, [this] {
@@ -145,7 +154,7 @@ public:
 
     void start(bool active) {
         if (active) {
-            NotifyCloudState("login", device_, false);
+            if (!publish_) NotifyCloudState("login", device_, false);
             login();
         } else {
             state_ = State::standby;
@@ -172,6 +181,11 @@ public:
     }
 
     bool inSession() const noexcept { return state_ == State::session; }
+
+    void stopForeground() {
+        if (inSession() && send("stop", {})) socket_.flush();
+        setActive(false);
+    }
 
     void refreshDesktop(BackendPreference backend, bool changed) {
         media_config_.backend = backend;
@@ -219,13 +233,17 @@ private:
                 Publish(status);
             }, Qt::QueuedConnection);
         };
-        media_ = std::make_unique<LinuxHostSession>(
-            media_config_, CreateDesktopSession(media_config_.backend, media_config_.fps, true), std::move(callbacks));
+        auto desktop = create_desktop_ ? create_desktop_()
+                                       : CreateDesktopSession(media_config_.backend, media_config_.fps, true);
+        media_ = std::make_unique<LinuxHostSession>(media_config_, std::move(desktop), std::move(callbacks));
         if (!media_->Valid()) resetMedia();
         return media_ != nullptr;
     }
 
-    void Publish(std::string_view status) { NotifyCloudState(status, device_); }
+    void Publish(std::string_view status) {
+        if (publish_) publish_(status);
+        else NotifyCloudState(status, device_);
+    }
 
     void login() {
         state_ = State::login;
@@ -364,6 +382,8 @@ private:
     CloudConfig config_;
     std::string device_;
     HostConfig media_config_;
+    CreateMediaDesktop create_desktop_;
+    PublishState publish_;
     QByteArray token_;
     QJsonArray ice_;
     QNetworkAccessManager network_;
@@ -519,6 +539,84 @@ private:
 } // namespace
 
 bool ValidCloudHostConfig(std::string_view data) { return ParseConfig(data).has_value(); }
+
+#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
+int RunVirtualDesktop(int argc, char** argv, HostConfig config, std::string_view profile, bool controlled) {
+    std::signal(SIGINT, [](int) { stopping = 1; });
+    std::signal(SIGTERM, [](int) { stopping = 1; });
+    QCoreApplication app(argc, argv);
+    X11VirtualDesktop desktop;
+    if (!desktop.Start(profile)) {
+        std::cerr << "[host] Could not start an independent X11 desktop\n";
+        return 1;
+    }
+    LinuxHostSession lan(config, desktop.CreateSession());
+    if (!lan.Valid() || !desktop.Running()) return 1;
+
+    std::unique_ptr<CloudHost> cloud;
+    const auto publish = [](quint64 activation, std::string_view state) {
+        const auto status = "P2PREMOTE_VIRTUAL_DESKTOP_CLOUD " + std::to_string(activation) + " " + std::string(state) + '\n';
+        [[maybe_unused]] const auto written = write(STDOUT_FILENO, status.data(), status.size());
+    };
+    const auto stop_cloud = [&] {
+        if (cloud) cloud->stopForeground();
+        cloud.reset();
+    };
+    QByteArray commands;
+    QSocketNotifier input(STDIN_FILENO, QSocketNotifier::Read);
+    input.setEnabled(controlled);
+    QObject::connect(&input, &QSocketNotifier::activated, &app, [&] {
+        char buffer[4096]{};
+        const auto size = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (size < 0 && errno == EINTR) return;
+        if (size <= 0) {
+            input.setEnabled(false);
+            app.exit(size == 0 ? 0 : 1);
+            return;
+        }
+        commands.append(buffer, size);
+        for (auto end = commands.indexOf('\n'); end >= 0; end = commands.indexOf('\n')) {
+            const auto line = commands.left(end);
+            commands.remove(0, end + 1);
+            stop_cloud();
+            if (line == "{}") continue;
+            if (auto cloud_config = ParseConfig(std::string_view(line.constData(), line.size()))) {
+                const auto activation = cloud_config->activation.toULongLong();
+                auto media = config;
+                media.access_code.clear();
+                // Both listeners use the same console.lock and the same X11 display.
+                cloud = std::make_unique<CloudHost>(std::move(*cloud_config), std::move(media),
+                    [&desktop] { return desktop.CreateSession(); },
+                    [publish, activation](std::string_view state) { publish(activation, state); });
+                cloud->start(true);
+            } else {
+                const auto command = QJsonDocument::fromJson(line).object();
+                publish(command.value("activation").toString().toULongLong(), "error");
+            }
+        }
+        if (commands.size() >= static_cast<qsizetype>(sizeof(buffer))) {
+            commands.clear();
+            stop_cloud();
+            input.setEnabled(false);
+        }
+    });
+
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &app, [&] {
+        if (stopping) app.quit();
+        else if (!desktop.Running()) {
+            std::cerr << "[host] Independent X11 desktop ended\n";
+            app.exit(1);
+        }
+    });
+    poll.start(250);
+    std::cout << "P2PREMOTE_VIRTUAL_DESKTOP_READY " << (desktop.UsesUbuntu() ? "ubuntu" : "xfce")
+              << '\n' << std::flush;
+    const auto result = app.exec();
+    stop_cloud();
+    return result;
+}
+#endif
 
 int RunSystemService(int argc, char** argv, HostConfig lan_base) {
     lan_base.system_service = true;

@@ -1,3 +1,4 @@
+#include "account.h"
 #include "cloud_connection.h"
 
 #include <p2premote/core_api.h>
@@ -132,7 +133,7 @@ void p2p_account_destroy(p2p_account* account) { delete account; }
 namespace {
 
 int32_t login(p2p_account* account, const QString& server, const QString& user, const QString& password,
-    int32_t create, int32_t relay_only) {
+    int32_t create, int32_t relay_only, const QString& device_name, QString installation = {}) {
     if (!account || account->reply || account->connection) {
         return badRequest(QStringLiteral("无法开始登录"));
     }
@@ -140,11 +141,11 @@ int32_t login(p2p_account* account, const QString& server, const QString& user, 
     if (!isCloudOrigin(origin)) {
         return badRequest(QStringLiteral("请填写 HTTPS 服务根地址。本机测试可使用 http://127.0.0.1:8788"));
     }
-    const auto installation = installationId();
+    if (installation.isEmpty()) installation = installationId();
     if (installation.isEmpty()) return badRequest(QStringLiteral("无法保存客户端标识"));
     const QJsonObject payload{{"username", user},
         {"password", password}, {"installationId", installation},
-        {"deviceName", QSysInfo::machineHostName()}, {"platform", QStringLiteral("Linux x64")}};
+        {"deviceName", device_name}, {"platform", QStringLiteral("Linux x64")}};
     account->origin = std::move(origin);
     account->installation_id = installation.toUtf8();
     account->relay_only = relay_only != 0;
@@ -162,7 +163,18 @@ int32_t p2p_account_login_utf8(p2p_account* account, const char* server, const c
         return badRequest(QStringLiteral("输入必须使用有效的 UTF-8"));
     }
     return login(account, QString::fromUtf8(server), QString::fromUtf8(user), QString::fromUtf8(password),
-        create, relay_only);
+        create, relay_only, QSysInfo::machineHostName());
+}
+
+int loginVirtualDesktop(p2p_account* account, const QString& server, const QString& user,
+    const QString& password, const char* local_installation, const QString& device_name) {
+    if (!local_installation || !validIdentifier(QString::fromLatin1(local_installation), 43)) {
+        return badRequest(QStringLiteral("无法读取本机标识"));
+    }
+    const auto installation = QCryptographicHash::hash(
+        QByteArray("p2premote-x11-virtual:") + local_installation, QCryptographicHash::Sha256)
+        .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+    return login(account, server, user, password, false, false, device_name, QString::fromLatin1(installation));
 }
 
 int32_t p2p_account_add_local_device(p2p_account* account) {
