@@ -14,8 +14,6 @@
 #include <xcb/xcb.h>
 #include <xcb/xtest.h>
 #include <fcntl.h>
-#include <signal.h>
-#include <sys/prctl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -171,28 +169,6 @@ bool WriteAuthority(const QString& path) {
     return XauWriteAuth(file.get(), &auth) && fflush(file.get()) == 0;
 }
 
-void PrepareProcess(QProcess& process, const QProcessEnvironment& environment) {
-    process.setProcessEnvironment(environment);
-    process.setUnixProcessParameters(QProcess::UnixProcessFlag::CreateNewSession |
-        QProcess::UnixProcessFlag::CloseFileDescriptors);
-    const auto parent = getpid();
-    process.setChildProcessModifier([parent] {
-        if (prctl(PR_SET_PDEATHSIG, SIGTERM, 0, 0, 0) != 0 || getppid() != parent) _exit(127);
-    });
-    process.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    process.setStandardInputFile(QProcess::nullDevice());
-}
-
-void StopProcess(QProcess& process) {
-    const auto pid = process.processId();
-    if (pid <= 0) return;
-    kill(-pid, SIGTERM);
-    if (!process.waitForFinished(1500)) {
-        kill(-pid, SIGKILL);
-        process.waitForFinished(1500);
-    }
-}
-
 QByteArray UbuntuSessionProfile() {
     QFile source(QStringLiteral("/usr/share/gnome-session/sessions/ubuntu.session"));
     if (!source.open(QIODevice::ReadOnly)) return {};
@@ -235,6 +211,34 @@ bool PrepareUbuntuProfile(const QString& config, const QByteArray& session) {
         profile.flush() && color.flush();
 }
 
+struct DesktopProfile {
+    std::string_view name;
+    QString executable;
+    QByteArray ubuntu_session;
+};
+
+std::optional<DesktopProfile> SelectProfile(std::string_view requested) {
+    struct Candidate { std::string_view name; const char* program; };
+    constexpr Candidate candidates[]{{"ubuntu", "gnome-session"}, {"ukui", "ukui-session"},
+        {"xfce", "xfce4-session"}};
+    for (const auto& candidate : candidates) {
+        if (requested != "auto" && requested != candidate.name) continue;
+        auto executable = QStandardPaths::findExecutable(QString::fromLatin1(candidate.program));
+        if (executable.isEmpty()) continue;
+        QByteArray ubuntu_session;
+        if (candidate.name == "ubuntu") {
+            ubuntu_session = UbuntuSessionProfile();
+            if (ubuntu_session.isEmpty() || !SupportsBuiltinSession(executable)) continue;
+        } else if (candidate.name == "ukui" &&
+            (QStandardPaths::findExecutable("ukui-panel").isEmpty() ||
+                QStandardPaths::findExecutable("peony-qt-desktop").isEmpty())) {
+            continue;
+        }
+        return DesktopProfile{candidate.name, std::move(executable), std::move(ubuntu_session)};
+    }
+    return std::nullopt;
+}
+
 std::string_view RuntimeAvailability() {
     if (geteuid() == 0 || geteuid() != getuid()) return "run_as_desktop_user";
     if (QStandardPaths::findExecutable("Xvfb").isEmpty()) return "xvfb_missing";
@@ -246,16 +250,17 @@ std::string_view RuntimeAvailability() {
 } // namespace
 
 X11VirtualDesktop::~X11VirtualDesktop() {
-    StopProcess(desktop_);
-    StopProcess(server_);
+    StopVirtualProcess(desktop_);
+    StopVirtualProcess(server_);
 }
 
 std::string_view X11VirtualDesktop::Availability(std::string_view profile) {
+    if (profile == "plasma") return "x11_profile_required";
     if (const auto runtime = RuntimeAvailability(); runtime != "ready") return runtime;
-    if (profile != "xfce" && !UbuntuSessionProfile().isEmpty() &&
-        SupportsBuiltinSession(QStandardPaths::findExecutable("gnome-session"))) return "ready";
+    if (SelectProfile(profile)) return "ready";
     if (profile == "ubuntu") return "ubuntu_session_missing";
-    return QStandardPaths::findExecutable("xfce4-session").isEmpty() ? "xfce_session_missing" : "ready";
+    if (profile == "ukui") return "ukui_session_missing";
+    return "xfce_session_missing";
 }
 
 bool X11VirtualDesktop::Start(std::string_view profile) {
@@ -264,11 +269,8 @@ bool X11VirtualDesktop::Start(std::string_view profile) {
         std::cerr << "[host] Independent X11 desktop: " << availability << '\n';
         return false;
     }
-    const auto gnome = QStandardPaths::findExecutable("gnome-session");
-    const auto session = profile == "xfce" ? QByteArray{} : UbuntuSessionProfile();
-    ubuntu_ = !session.isEmpty() && SupportsBuiltinSession(gnome);
-    const auto desktop_program = ubuntu_ ? gnome : QStandardPaths::findExecutable("xfce4-session");
-    if ((profile == "ubuntu" && !ubuntu_) || desktop_program.isEmpty()) {
+    const auto selected = SelectProfile(profile);
+    if (!selected) {
         std::cerr << "[host] Independent X11 desktop: compatible desktop session not found\n";
         return false;
     }
@@ -286,12 +288,13 @@ bool X11VirtualDesktop::Start(std::string_view profile) {
     environment.insert("XDG_RUNTIME_DIR", directory_.path());
     environment.insert("XDG_CONFIG_HOME", directory_.filePath("config"));
     environment.insert("XDG_CACHE_HOME", directory_.filePath("cache"));
-    if (ubuntu_ && !PrepareUbuntuProfile(environment.value("XDG_CONFIG_HOME"), session)) {
+    if (selected->name == "ubuntu" &&
+        !PrepareUbuntuProfile(environment.value("XDG_CONFIG_HOME"), selected->ubuntu_session)) {
         std::cerr << "[host] Could not create the private Ubuntu session profile\n";
         return false;
     }
 
-    PrepareProcess(server_, environment);
+    PrepareVirtualProcess(server_, environment);
     server_.start(QStandardPaths::findExecutable("Xvfb"), {"-displayfd", "1", "-screen", "0",
         "1920x1080x24", "-auth", authority, "-nolisten", "tcp", "-noreset", "-s", "0"});
     if (!server_.waitForStarted(5000)) return false;
@@ -323,24 +326,32 @@ bool X11VirtualDesktop::Start(std::string_view profile) {
     environment.insert("XDG_SESSION_TYPE", "x11");
     environment.insert("GDK_BACKEND", "x11");
     environment.insert("QT_QPA_PLATFORM", "xcb");
-    QStringList desktop_arguments{"--", desktop_program};
-    if (ubuntu_) {
+    QStringList desktop_arguments{"--", selected->executable};
+    if (selected->name == "ubuntu") {
         environment.insert("GNOME_SHELL_SESSION_MODE", "ubuntu");
         environment.insert("XDG_CURRENT_DESKTOP", "ubuntu:GNOME");
         environment.insert("XDG_SESSION_DESKTOP", "ubuntu");
         environment.insert("DESKTOP_SESSION", "ubuntu");
         environment.insert("LIBGL_ALWAYS_SOFTWARE", "1");
         desktop_arguments.append({"--builtin", "--session=p2premote-ubuntu", "--failsafe"});
+    } else if (selected->name == "ukui") {
+        environment.insert("XDG_CURRENT_DESKTOP", "UKUI");
+        environment.insert("XDG_SESSION_DESKTOP", "ukui");
+        environment.insert("DESKTOP_SESSION", "ukui");
+        // Xvfb supplies no hardware compositor for the independent display.
+        environment.insert("KWIN_COMPOSE", "N");
+        environment.insert("QT_QUICK_BACKEND", "software");
     } else {
         environment.insert("XDG_CURRENT_DESKTOP", "XFCE");
         environment.insert("XDG_SESSION_DESKTOP", "xfce");
         environment.insert("DESKTOP_SESSION", "xfce");
     }
-    PrepareProcess(desktop_, environment);
+    PrepareVirtualProcess(desktop_, environment);
     desktop_.setStandardOutputFile(QProcess::nullDevice());
     desktop_.start(QStandardPaths::findExecutable("dbus-run-session"), desktop_arguments);
     if (!desktop_.waitForStarted(5000)) return false;
     std::cout << "[host] Independent X11 desktop on " << target.display << " (1920x1080)\n" << std::flush;
+    profile_ = selected->name;
     target_ = std::move(target);
     return true;
 }

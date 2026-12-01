@@ -1,11 +1,11 @@
 #include "desktop_audio.h"
+#include "spawn_helper.h"
 
 #include <pulse/pulseaudio.h>
 
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
-#include <spawn.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -72,17 +72,8 @@ public:
             return;
         }
         fcntl(pipe[1], F_SETPIPE_SZ, 4096);
-        posix_spawn_file_actions_t actions;
-        if (posix_spawn_file_actions_init(&actions) == 0) {
-            if (posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
-                posix_spawn_file_actions_adddup2(&actions, pipe[1], STDOUT_FILENO) == 0 &&
-                posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0 &&
-                posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) == 0 &&
-                posix_spawn(&pid_, program, &actions, nullptr, args, env) == 0) {
-                fd_ = pipe[0];
-            }
-            posix_spawn_file_actions_destroy(&actions);
-        }
+        pid_ = SpawnHelper(program, args, env, pipe[1]);
+        if (pid_ > 0) fd_ = pipe[0];
         close(pipe[1]);
         if (fd_ < 0) close(pipe[0]);
     }

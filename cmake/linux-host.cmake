@@ -7,6 +7,17 @@ option(P2PREMOTE_LINUX_HOST_WAYLAND "Build the Wayland Portal and PipeWire backe
 if(P2PREMOTE_LINUX_HOST_WAYLAND AND NOT LINUX_HOST_PIPEWIRE_FOUND)
     message(FATAL_ERROR "Wayland hosting requires libpipewire-0.3 development headers (0.3.48 or newer).")
 endif()
+pkg_check_modules(LINUX_HOST_WAYLAND_CLIENT QUIET IMPORTED_TARGET wayland-client>=1.20)
+pkg_check_modules(LINUX_HOST_LIBEI QUIET IMPORTED_TARGET libei-1.0>=1.0)
+find_program(P2PREMOTE_WAYLAND_SCANNER wayland-scanner)
+set(linux_host_plasma_default OFF)
+if(LINUX_HOST_PIPEWIRE_FOUND AND LINUX_HOST_WAYLAND_CLIENT_FOUND AND LINUX_HOST_LIBEI_FOUND AND P2PREMOTE_WAYLAND_SCANNER)
+    set(linux_host_plasma_default ON)
+endif()
+option(P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND "Build the independent KDE Plasma Wayland desktop" ${linux_host_plasma_default})
+if(P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND AND NOT linux_host_plasma_default)
+    message(FATAL_ERROR "The independent Plasma desktop requires PipeWire, Wayland client headers, wayland-scanner and libei.")
+endif()
 pkg_check_modules(LINUX_HOST_KMS QUIET IMPORTED_TARGET libdrm>=2.4.110 gbm egl glesv2)
 option(P2PREMOTE_LINUX_HOST_KMS "Build the DRM/KMS console backend" ${LINUX_HOST_KMS_FOUND})
 if(P2PREMOTE_LINUX_HOST_KMS AND NOT LINUX_HOST_KMS_FOUND)
@@ -39,6 +50,7 @@ add_library(p2premote_linux_host_session STATIC
     core/src/tcp_tunnel.cpp
     viewer/linux/port_forward_policy.cpp
     host/linux/desktop_audio.cpp
+    host/linux/spawn_helper.cpp
     host/linux/lan_signal_server.cpp
     host/linux/host_session.cpp
     host/linux/video_frame_conversion.cpp
@@ -59,11 +71,13 @@ target_link_libraries(p2premote_linux_host_session PRIVATE p2premote_update_core
 qt6_add_executable(p2premote_linux_host
     host/linux/main.cpp
     host/linux/backend_factory.cpp
+    host/linux/virtual_desktop.cpp
     host/linux/cloud_host.cpp
     viewer/linux/cloud_connection.cpp)
 target_compile_definitions(p2premote_linux_host PRIVATE
     P2PREMOTE_LINUX_HOST_X11=$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>
     P2PREMOTE_LINUX_HOST_VIRTUAL_X11=$<AND:$<BOOL:${P2PREMOTE_LINUX_HOST_X11}>,$<BOOL:${LINUX_HOST_XTEST_FOUND}>>
+    P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=$<BOOL:${P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND}>
     P2PREMOTE_LINUX_HOST_WAYLAND=$<BOOL:${P2PREMOTE_LINUX_HOST_WAYLAND}>
     P2PREMOTE_LINUX_HOST_KMS=$<BOOL:${P2PREMOTE_LINUX_HOST_KMS}>)
 target_compile_options(p2premote_linux_host PRIVATE -Wall -Wextra -Wpedantic)
@@ -74,8 +88,7 @@ if(P2PREMOTE_LINUX_HOST_X11)
     target_sources(p2premote_linux_host PRIVATE
         host/linux/x11_desktop_session.cpp
         host/linux/x11_shm_capturer.cpp
-        host/linux/uinput_injector.cpp
-        host/linux/cursor_packet.cpp)
+        host/linux/uinput_injector.cpp)
     target_link_libraries(p2premote_linux_host PRIVATE PkgConfig::LINUX_HOST_X11)
     if(LINUX_HOST_XTEST_FOUND)
         target_sources(p2premote_linux_host PRIVATE host/linux/x11_virtual_desktop.cpp)
@@ -84,10 +97,29 @@ if(P2PREMOTE_LINUX_HOST_X11)
 endif()
 if(P2PREMOTE_LINUX_HOST_WAYLAND)
     target_sources(p2premote_linux_host PRIVATE host/linux/wayland_desktop_session.cpp
-        host/linux/wayland_portal.cpp host/linux/pipewire_capture.cpp)
+        host/linux/wayland_portal.cpp)
+endif()
+if(P2PREMOTE_LINUX_HOST_WAYLAND OR P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND)
+    target_sources(p2premote_linux_host PRIVATE host/linux/pipewire_capture.cpp)
     target_link_libraries(p2premote_linux_host PRIVATE PkgConfig::LINUX_HOST_PIPEWIRE)
 endif()
-if(P2PREMOTE_LINUX_HOST_X11 OR P2PREMOTE_LINUX_HOST_WAYLAND)
+if(P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND)
+    set(plasma_screencast_xml "${CMAKE_CURRENT_SOURCE_DIR}/host/linux/zkde-screencast-unstable-v1.xml")
+    set(plasma_screencast "${CMAKE_CURRENT_BINARY_DIR}/zkde-screencast-client")
+    add_custom_command(OUTPUT "${plasma_screencast}.h" "${plasma_screencast}.c"
+        COMMAND "${P2PREMOTE_WAYLAND_SCANNER}" client-header "${plasma_screencast_xml}" "${plasma_screencast}.h"
+        COMMAND "${P2PREMOTE_WAYLAND_SCANNER}" private-code "${plasma_screencast_xml}" "${plasma_screencast}.c"
+        DEPENDS "${plasma_screencast_xml}" VERBATIM)
+    target_sources(p2premote_linux_host PRIVATE host/linux/plasma_virtual_desktop.cpp host/linux/plasma_input.cpp
+        host/linux/plasma_cursor.cpp
+        "${plasma_screencast}.h" "${plasma_screencast}.c")
+    target_include_directories(p2premote_linux_host PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(p2premote_linux_host PRIVATE Qt6::Gui PkgConfig::LINUX_HOST_WAYLAND_CLIENT PkgConfig::LINUX_HOST_LIBEI)
+endif()
+if(P2PREMOTE_LINUX_HOST_X11 OR P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND)
+    target_sources(p2premote_linux_host PRIVATE host/linux/cursor_packet.cpp)
+endif()
+if(P2PREMOTE_LINUX_HOST_X11 OR P2PREMOTE_LINUX_HOST_WAYLAND OR P2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND)
     target_sources(p2premote_linux_host PRIVATE host/linux/linux_key_map.cpp)
 endif()
 if(P2PREMOTE_LINUX_HOST_KMS)

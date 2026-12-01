@@ -5,9 +5,7 @@
 #include "service_support.h"
 #include "update/update_archive.h"
 #include "backend_factory.h"
-#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
-#include "x11_virtual_desktop.h"
-#endif
+#include "virtual_desktop.h"
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -540,18 +538,20 @@ private:
 
 bool ValidCloudHostConfig(std::string_view data) { return ParseConfig(data).has_value(); }
 
-#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
 int RunVirtualDesktop(int argc, char** argv, HostConfig config, std::string_view profile, bool controlled) {
     std::signal(SIGINT, [](int) { stopping = 1; });
     std::signal(SIGTERM, [](int) { stopping = 1; });
     QCoreApplication app(argc, argv);
-    X11VirtualDesktop desktop;
-    if (!desktop.Start(profile)) {
-        std::cerr << "[host] Could not start an independent X11 desktop\n";
+    config.backend = SelectVirtualBackend(config.backend, profile);
+    const auto availability = VirtualDesktopAvailability(config.backend, profile);
+    if (availability != "ready") {
+        std::cerr << "[host] Independent desktop: " << availability << '\n';
         return 1;
     }
-    LinuxHostSession lan(config, desktop.CreateSession());
-    if (!lan.Valid() || !desktop.Running()) return 1;
+    auto desktop = CreateVirtualDesktop(config.backend);
+    if (!desktop || !desktop->Start(profile)) return 1;
+    LinuxHostSession lan(config, desktop->CreateSession());
+    if (!lan.Valid() || !desktop->Running()) return 1;
 
     std::unique_ptr<CloudHost> cloud;
     const auto publish = [](quint64 activation, std::string_view state) {
@@ -584,9 +584,9 @@ int RunVirtualDesktop(int argc, char** argv, HostConfig config, std::string_view
                 const auto activation = cloud_config->activation.toULongLong();
                 auto media = config;
                 media.access_code.clear();
-                // Both listeners use the same console.lock and the same X11 display.
+                // Both listeners share one desktop and one control lease.
                 cloud = std::make_unique<CloudHost>(std::move(*cloud_config), std::move(media),
-                    [&desktop] { return desktop.CreateSession(); },
+                    [&desktop] { return desktop->CreateSession(); },
                     [publish, activation](std::string_view state) { publish(activation, state); });
                 cloud->start(true);
             } else {
@@ -604,19 +604,17 @@ int RunVirtualDesktop(int argc, char** argv, HostConfig config, std::string_view
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
         if (stopping) app.quit();
-        else if (!desktop.Running()) {
-            std::cerr << "[host] Independent X11 desktop ended\n";
+        else if (!desktop->Running()) {
+            std::cerr << "[host] Independent desktop ended\n";
             app.exit(1);
         }
     });
     poll.start(250);
-    std::cout << "P2PREMOTE_VIRTUAL_DESKTOP_READY " << (desktop.UsesUbuntu() ? "ubuntu" : "xfce")
-              << '\n' << std::flush;
+    std::cout << "P2PREMOTE_VIRTUAL_DESKTOP_READY " << desktop->Profile() << '\n' << std::flush;
     const auto result = app.exec();
     stop_cloud();
     return result;
 }
-#endif
 
 int RunSystemService(int argc, char** argv, HostConfig lan_base) {
     lan_base.system_service = true;

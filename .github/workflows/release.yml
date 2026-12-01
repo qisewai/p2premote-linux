@@ -147,13 +147,13 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build nasm autoconf automake libtool pkg-config patchelf \
+          sudo apt-get install -y ninja-build nasm autoconf automake libtool pkg-config patchelf python3-jinja2 \
             libavcodec-dev libavutil-dev libyuv-dev libssl-dev liblua5.4-dev libsecret-1-dev \
-            libpulse-dev libpipewire-0.3-dev libfuse3-dev fuse3 libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xtest0-dev \
+            libpulse-dev libpipewire-0.3-dev libwayland-dev libfuse3-dev fuse3 libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xtest0-dev \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
             libxcb-render-util0 libxcb-shape0 libxcb-sync1 libxcb-xkb1 libxkbcommon-x11-0 \
             libxau-dev libsystemd-dev libgl1-mesa-dev libdrm-dev libgbm-dev libegl-dev libgles-dev zlib1g-dev libbz2-dev
-          python3 -m pip install --user 'meson==1.9.2'
+          python3 -m pip install --user 'meson==1.9.2' 'attrs==23.2.0'
           test -s "$QT_ROOT_DIR/lib/cmake/Qt6WebSockets/Qt6WebSocketsConfig.cmake"
           libraries=$(ldd "$QT_ROOT_DIR/plugins/platforms/libqxcb.so")
           if grep -Fq 'not found' <<<"$libraries"; then
@@ -175,6 +175,22 @@ jobs:
             ~/.local/share/p2premote/minirtc/include/minirtc.h
             ~/.local/share/p2premote/minirtc/lib/libp2premote_minirtc.so
           key: minirtc-ubuntu-22.04-${{ runner.arch }}-${{ env.XMAKE_VERSION }}-${{ steps.linux-toolchain.outputs.fingerprint }}-${{ hashFiles('tools/minirtc_probe/**') }}
+      - name: Build libei for the Ubuntu 22.04 runtime baseline
+        shell: bash
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          libei="$RUNNER_TEMP/libei"
+          mkdir -p "$libei/source"
+          curl --fail --silent --show-error --location \
+            https://archive.ubuntu.com/ubuntu/pool/main/libe/libei/libei_1.2.1.orig.tar.gz \
+            --output "$libei/source.tar.gz"
+          printf '%s  %s\n' 7e06f06aa4dd1f7d170a0e5194644fe5cc889adc9b7be16bed5f2c39145569a4 \
+            "$libei/source.tar.gz" | sha256sum --check
+          tar -xf "$libei/source.tar.gz" -C "$libei/source" --strip-components=1
+          meson setup "$libei/build" "$libei/source" --prefix="$libei/install" --libdir=lib \
+            --buildtype=release --default-library=static -Dtests=disabled -Dliboeffis=disabled
+          meson install -C "$libei/build"
+          printf 'PKG_CONFIG_PATH=%s\n' "$libei/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
       - name: Build and stage Linux
         shell: bash
         run: |
@@ -188,6 +204,7 @@ jobs:
           fi
           cmake --preset linux-x64 -DCMAKE_INSTALL_PREFIX=/usr/local \
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" \
+            -DP2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=ON \
             "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$GITHUB_REPOSITORY/releases/latest/download/update-linux-x64.json"
           cmake --build --preset linux-x64 --parallel 4
           ctest --preset linux-x64 --output-on-failure

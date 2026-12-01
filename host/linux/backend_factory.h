@@ -4,7 +4,7 @@
 
 namespace p2premote::linux_host {
 
-enum class BackendPreference { automatic, x11, wayland, kms, x11_virtual };
+enum class BackendPreference { automatic, x11, wayland, kms, x11_virtual, wayland_virtual, virtual_desktop };
 
 constexpr BackendPreference AutomaticBackend(DisplayServer server, bool privileged) noexcept {
     if (server == DisplayServer::wayland) {

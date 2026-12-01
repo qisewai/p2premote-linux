@@ -3,6 +3,7 @@
 #include "latest_frame_slot.h"
 
 #include <atomic>
+#include <functional>
 #include <pipewire/pipewire.h>
 #include <spa/param/video/raw.h>
 
@@ -10,7 +11,11 @@ namespace p2premote::linux_host {
 
 class PipeWireCapture {
 public:
-    explicit PipeWireCapture(LatestFrameSlot& frames) : frames_(frames) {}
+    using CursorCallback = std::function<void(const spa_meta&)>;
+    static constexpr int cursor_bitmap_limit = 256;
+
+    explicit PipeWireCapture(LatestFrameSlot& frames, CursorCallback cursor = {})
+        : frames_(frames), cursor_(std::move(cursor)) {}
     ~PipeWireCapture();
 
     // Consumes the descriptor, even when setup fails.
@@ -24,6 +29,7 @@ private:
     void StateChanged(pw_stream_state state);
 
     LatestFrameSlot& frames_;
+    CursorCallback cursor_;
     pw_thread_loop* loop_{};
     pw_context* context_{};
     pw_core* core_{};

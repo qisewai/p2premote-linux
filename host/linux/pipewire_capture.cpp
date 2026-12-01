@@ -145,32 +145,50 @@ void PipeWireCapture::FormatChanged(std::uint32_t id, const spa_pod* param) {
     spa_pod_builder builder = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
     const int row_bytes = static_cast<int>(format_.size.width) * 4;
     const int frame_bytes = row_bytes * static_cast<int>(format_.size.height);
-    const spa_pod* params[]{static_cast<const spa_pod*>(spa_pod_builder_add_object(&builder,
+    const spa_pod* params[2]{static_cast<const spa_pod*>(spa_pod_builder_add_object(&builder,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(8, 2, 16),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_CHOICE_RANGE_Int(frame_bytes, frame_bytes, std::numeric_limits<int>::max()),
         SPA_PARAM_BUFFERS_stride, SPA_POD_CHOICE_RANGE_Int(row_bytes, row_bytes, std::numeric_limits<int>::max()),
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))))};
-    if (!params[0] || pw_stream_update_params(stream_, params, 1) < 0) StateChanged(PW_STREAM_STATE_ERROR);
+    if (cursor_) {
+        constexpr int meta_header_size = sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap);
+        constexpr int meta_size = meta_header_size + cursor_bitmap_limit * cursor_bitmap_limit * 4;
+        params[1] = static_cast<const spa_pod*>(spa_pod_builder_add_object(&builder,
+            SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+            SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(meta_size, meta_header_size, meta_size)));
+    }
+    if (!params[0] || (cursor_ && !params[1]) ||
+        pw_stream_update_params(stream_, params, cursor_ ? 2 : 1) < 0) StateChanged(PW_STREAM_STATE_ERROR);
 }
 
 void PipeWireCapture::Process() {
-    pw_buffer* latest{};
-    while (auto* next = pw_stream_dequeue_buffer(stream_)) {
-        if (latest) pw_stream_queue_buffer(stream_, latest);
-        latest = next;
-    }
-    if (!latest) return;
     struct Requeue {
         pw_stream* stream;
-        pw_buffer* buffer;
-        ~Requeue() { pw_stream_queue_buffer(stream, buffer); }
-    } requeue{stream_, latest};
-    if (!format_.size.width || Failed() || !latest->buffer || latest->buffer->n_datas != 1) return;
+        pw_buffer* buffer{};
+        ~Requeue() { if (buffer) pw_stream_queue_buffer(stream, buffer); }
+    } latest{stream_};
+    while (auto* next = pw_stream_dequeue_buffer(stream_)) {
+        Requeue requeue{stream_, next};
+        if (!next->buffer || Failed() || !format_.size.width) continue;
+        if (cursor_) {
+            // A cursor-only buffer can carry the newest shape but no usable video.
+            auto* header = static_cast<spa_meta_header*>(
+                spa_buffer_find_meta_data(next->buffer, SPA_META_Header, sizeof(spa_meta_header)));
+            if (header && (header->flags & SPA_META_HEADER_FLAG_CORRUPTED)) continue;
+            if (const auto* meta = spa_buffer_find_meta(next->buffer, SPA_META_Cursor)) cursor_(*meta);
+        }
+        if (next->buffer->n_datas != 1) continue;
+        const auto* chunk = next->buffer->datas[0].chunk;
+        if (!chunk || !chunk->size || (chunk->flags & invalid_chunk_flags)) continue;
+        std::swap(latest.buffer, requeue.buffer);
+    }
+    if (!latest.buffer) return;
     const auto width = static_cast<int>(format_.size.width);
     const auto height = static_cast<int>(format_.size.height);
-    const auto packed = CopyPacked(latest->buffer->datas[0], width, height);
+    const auto packed = CopyPacked(latest.buffer->buffer->datas[0], width, height);
     if (!packed.bytes) return;
     const auto format = format_.format == SPA_VIDEO_FORMAT_BGRx ? VideoPixelFormat::bgrx32 : VideoPixelFormat::bgra32;
     const auto timestamp = std::chrono::duration_cast<std::chrono::microseconds>(

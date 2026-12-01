@@ -1,10 +1,8 @@
 #include "backend_factory.h"
+#include "virtual_desktop.h"
 
 #if P2PREMOTE_LINUX_HOST_X11
 #include "x11_desktop_session.h"
-#endif
-#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
-#include "x11_virtual_desktop.h"
 #endif
 #if P2PREMOTE_LINUX_HOST_WAYLAND
 #include "wayland_desktop_session.h"
@@ -21,6 +19,8 @@ std::optional<BackendPreference> ParseBackend(std::string_view name) {
     if (name == "auto") return BackendPreference::automatic;
     if (name == "x11") return BackendPreference::x11;
     if (name == "x11-virtual") return BackendPreference::x11_virtual;
+    if (name == "wayland-virtual") return BackendPreference::wayland_virtual;
+    if (name == "virtual") return BackendPreference::virtual_desktop;
     if (name == "wayland") return BackendPreference::wayland;
     if (name == "kms") return BackendPreference::kms;
     return {};
@@ -32,7 +32,7 @@ BackendPreference ResolveBackend(BackendPreference preference) {
 
 DesktopSelection SelectDesktop(BackendPreference preference) {
     if (preference == BackendPreference::x11 || preference == BackendPreference::wayland ||
-        preference == BackendPreference::x11_virtual) return {preference, {}};
+        IsVirtualBackend(preference)) return {preference, {}};
     auto target = ActiveUserDesktop();
     const auto server = target ? target->server : DisplayServer::unknown;
     const auto backend = preference == BackendPreference::automatic ? AutomaticBackend(server, geteuid() == 0) : preference;
@@ -46,20 +46,19 @@ std::string_view BackendName(BackendPreference backend) noexcept {
     case BackendPreference::wayland: return "wayland";
     case BackendPreference::kms: return "kms";
     case BackendPreference::x11_virtual: return "x11-virtual";
+    case BackendPreference::wayland_virtual: return "wayland-virtual";
+    case BackendPreference::virtual_desktop: return "virtual";
     default: return "x11";
     }
 }
 
 BackendProbe ProbeDesktop(BackendPreference preference, [[maybe_unused]] std::string_view virtual_profile) {
     BackendProbe probe;
-    probe.backend = ResolveBackend(preference);
-    if (probe.backend == BackendPreference::x11_virtual) {
-#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
-        probe.built = true;
-        probe.reason = X11VirtualDesktop::Availability(virtual_profile);
-#else
-        probe.reason = "x11_virtual_backend_not_built";
-#endif
+    probe.backend = SelectVirtualBackend(ResolveBackend(preference), virtual_profile);
+    if (IsVirtualBackend(probe.backend)) {
+        probe.reason = VirtualDesktopAvailability(probe.backend, virtual_profile);
+        probe.built = probe.reason != "x11_virtual_backend_not_built" &&
+            probe.reason != "wayland_virtual_backend_not_built";
         return probe;
     }
     if (probe.backend == BackendPreference::kms) {
@@ -104,7 +103,7 @@ BackendProbe ProbeDesktop(BackendPreference preference, [[maybe_unused]] std::st
 std::unique_ptr<DesktopSession> CreateDesktopSession(BackendPreference preference, [[maybe_unused]] unsigned fps,
     [[maybe_unused]] bool system_service) {
     const auto backend = ResolveBackend(preference);
-    if (backend == BackendPreference::x11_virtual) return {};
+    if (IsVirtualBackend(backend)) return {};
     if (backend == BackendPreference::kms) {
 #if P2PREMOTE_LINUX_HOST_KMS
         return OpenKmsDesktop(fps, system_service);

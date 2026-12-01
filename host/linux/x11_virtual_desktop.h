@@ -1,6 +1,6 @@
 #pragma once
 
-#include "desktop_session.h"
+#include "virtual_desktop.h"
 #include "x11_shm_capturer.h"
 
 #include <QProcess>
@@ -9,22 +9,22 @@
 namespace p2premote::linux_host {
 
 // Owned by the foreground host process, outside its capture and input threads.
-class X11VirtualDesktop final {
+class X11VirtualDesktop final : public VirtualDesktop {
 public:
-    ~X11VirtualDesktop();
+    ~X11VirtualDesktop() override;
 
     static std::string_view Availability(std::string_view profile);
-    bool Start(std::string_view profile);
-    std::unique_ptr<DesktopSession> CreateSession() const;
-    bool Running();
-    bool UsesUbuntu() const noexcept { return ubuntu_; }
+    bool Start(std::string_view profile) override;
+    std::unique_ptr<DesktopSession> CreateSession() const override;
+    bool Running() override;
+    std::string_view Profile() const noexcept override { return profile_; }
 
 private:
     QTemporaryDir directory_;
     QProcess server_;
     QProcess desktop_;
     std::optional<ActiveXorgTarget> target_;
-    bool ubuntu_{};
+    std::string_view profile_;
 };
 
 } // namespace p2premote::linux_host

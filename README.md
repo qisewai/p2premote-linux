@@ -415,13 +415,17 @@ KMS 已在 Intel UHD 630 和 GNOME 上验证，提供画面和键鼠。屏幕方
 
 使用系统被控服务时，可在「本机」开启「优先使用硬件编码」。该开关默认关闭，对下一次局域网或云端被控连接生效。软硬件能力不足时会使用软件编码。
 
-命令行的 `--backend=auto` 也使用上述桌面检测。普通用户启动 Wayland 前台被控时，自动选择 Portal 并按桌面权限提示进行共享。`p2premote_linux_host --backend=auto --probe` 可用于查看后端和启动条件，探测不会请求屏幕共享权限。只构建主控可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`。只编译 Wayland Portal 后端可设置 `-DP2PREMOTE_LINUX_HOST_X11=OFF -DP2PREMOTE_LINUX_HOST_WAYLAND=ON -DP2PREMOTE_LINUX_HOST_KMS=OFF`。
+命令行的 `--backend=auto` 也使用上述桌面检测。普通用户启动 Wayland 前台被控时，自动选择 Portal 并按桌面权限提示进行共享。`p2premote_linux_host --backend=auto --probe` 可用于查看后端和启动条件，探测不会请求屏幕共享权限。只构建主控可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`。只编译 Wayland Portal 后端可设置 `-DP2PREMOTE_LINUX_HOST_X11=OFF -DP2PREMOTE_LINUX_HOST_WAYLAND=ON -DP2PREMOTE_LINUX_HOST_KMS=OFF -DP2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=OFF`。
 
-在 Linux 客户端的「本机」选择「开启独立桌面」，启动后会显示局域网地址和临时验证码。独立桌面提供单屏 1920×1080 画面与键鼠。它优先使用支持内建会话管理的 Ubuntu GNOME，其他环境可使用 XFCE。应用在独立桌面内打开，两个桌面可访问该用户的文件。断开主控后会话保留，关闭独立桌面或退出客户端会结束会话。
+在 Linux 客户端的「本机」选择「开启独立桌面」，启动后会显示局域网地址和临时验证码。独立桌面提供单屏 1920×1080 画面与键鼠。KDE Wayland 会话优先使用独立 Plasma 桌面。X11 依次检测支持内建会话管理的 Ubuntu GNOME、UKUI 和 XFCE，使用第一个可用的桌面。麒麟 V10 SP1 可使用已安装的 UKUI 会话。应用在独立桌面内打开，两个桌面可访问该用户的文件。断开主控后会话保留，关闭独立桌面或退出客户端会结束会话。
 
 登录账号后，在独立桌面卡片点击「启用云端接收」。同一账号的主控可从「我的设备」连接「计算机名 · 独立桌面」，支持公网直连和 TURN 中继。每次只接受一个主控连接。关闭云端接收或退出账号会结束云端连接，仍可用局域网地址和验证码连接正在运行的独立桌面。关闭独立桌面后，已绑定的设备显示为离线。可在「我的设备」移除绑定，再次启用云端接收时可重新绑定。
 
-也可以使用普通用户运行 `p2premote_linux_host --backend=x11-virtual --port 27889 --code <连接验证码>`。支持通过 `--virtual-desktop=ubuntu` 或 `--virtual-desktop=xfce` 明确选择桌面。Ubuntu 运行依赖 `xvfb dbus libxcb-xtest0` 及可用的 `ubuntu-session` 或 `xfce4`，构建还需 `libxcb-xtest0-dev`。可用 `--backend=x11-virtual --probe` 检查运行条件。
+也可以使用普通用户运行 `p2premote_linux_host --backend=x11-virtual --port 27889 --code <连接验证码>`。可用 `--virtual-desktop=ubuntu`、`--virtual-desktop=ukui` 或 `--virtual-desktop=xfce` 明确选择桌面。独立桌面需要 Xvfb、`dbus-run-session`、XTEST 库和相应的 X11 桌面会话。以 Ubuntu 为例，XTEST 的运行和构建依赖分别为 `libxcb-xtest0` 和 `libxcb-xtest0-dev`。可用 `--backend=x11-virtual --probe` 检查运行条件。
+
+KDE 独立桌面运行单独的 KWin Wayland 合成器，使用独立的 D-Bus、PipeWire 和键鼠连接。本机显示器继续使用原来的会话，锁屏后仍可连接已经开启的独立桌面。运行需要 Plasma 6 的 `kwin_wayland` 和 `plasmashell`、D-Bus、PipeWire、WirePlumber 0.5 或更新版本。系统提供 `kwin_wayland_wrapper` 和 Xwayland 时，独立会话也可以运行 X11 应用。可用 `--backend=wayland-virtual --probe` 检查启动依赖，或使用 `--backend=virtual --virtual-desktop=plasma` 显式选择 Plasma。编译需要 Wayland 客户端开发库、`wayland-scanner`、libei 和 PipeWire 开发库，可用 `-DP2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=ON` 要求编入该后端。
+
+接管 KDE 独立桌面时，支持本地光标的主控直接绘制鼠标位置，被控端同步光标形状和热点。仅查看和视频光标模式在视频里保留远端光标。
 
 Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 登录、设备列表、设备标识、移除设备和会话接口，以及类型化渲染目标和通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动。客户端、服务和核心库须使用相同的 ABI 版本。
 

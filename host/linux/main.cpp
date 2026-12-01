@@ -3,6 +3,7 @@
 #include "desktop_audio.h"
 #include "service_support.h"
 #include "backend_factory.h"
+#include "virtual_desktop.h"
 #if P2PREMOTE_LINUX_HOST_KMS
 #include "kms_desktop_session.h"
 #endif
@@ -35,8 +36,8 @@ std::string DefaultHostname() {
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0
               << " --code <6-32 chars> [--port 27887] [--fps " << p2premote::linux_host::kDefaultHostFps
-              << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms|x11-virtual] [--probe]\n"
-              << "  With x11-virtual: --virtual-desktop=auto|ubuntu|xfce\n"
+              << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms|virtual|x11-virtual|wayland-virtual] [--probe]\n"
+              << "  Independent desktop profiles: --virtual-desktop=auto|ubuntu|ukui|xfce|plasma\n"
               << "  Environment fallback: P2PREMOTE_ACCESS_CODE\n";
 }
 
@@ -107,7 +108,8 @@ int main(int argc, char** argv) {
             cfg.backend = *backend;
         } else if (arg.starts_with("--virtual-desktop=")) {
             virtual_profile = std::string_view(argv[i]).substr(std::string_view("--virtual-desktop=").size());
-            if (virtual_profile != "auto" && virtual_profile != "ubuntu" && virtual_profile != "xfce") {
+            if (virtual_profile != "auto" && virtual_profile != "ubuntu" && virtual_profile != "ukui" &&
+                virtual_profile != "xfce" && virtual_profile != "plasma") {
                 PrintUsage(argv[0]);
                 return 2;
             }
@@ -147,8 +149,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (cfg.backend != BackendPreference::x11_virtual && (virtual_profile != "auto" || virtual_control)) {
-        std::cerr << "Error: Independent desktop options require --backend=x11-virtual.\n";
+    if (!IsVirtualBackend(cfg.backend) && (virtual_profile != "auto" || virtual_control)) {
+        std::cerr << "Error: Independent desktop options require --backend=virtual, x11-virtual or wayland-virtual.\n";
         return 2;
     }
 
@@ -166,7 +168,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (system_service) {
-        if (cfg.backend == BackendPreference::wayland || cfg.backend == BackendPreference::x11_virtual) {
+        if (cfg.backend == BackendPreference::wayland || IsVirtualBackend(cfg.backend)) {
             std::cerr << "Error: " << BackendName(cfg.backend) << " must run as a user process.\n";
             return 2;
         }
@@ -190,11 +192,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-#if P2PREMOTE_LINUX_HOST_VIRTUAL_X11
-    if (cfg.backend == BackendPreference::x11_virtual) {
+    if (IsVirtualBackend(cfg.backend)) {
         return RunVirtualDesktop(argc, argv, std::move(cfg), virtual_profile, virtual_control);
     }
-#endif
     auto desktop = CreateDesktopSession(cfg.backend, cfg.fps);
     if (!desktop) {
         std::cerr << "Error: could not open the " << BackendName(cfg.backend) << " desktop backend\n";

@@ -2051,7 +2051,7 @@ QWidget* AccountWindow::makeVirtualDesktopCard(QWidget* parent) {
     connect(&virtual_desktop_stop_timer_, &QTimer::timeout, process, &QProcess::kill);
     connect(virtual_desktop_button_, &QPushButton::clicked, this, &AccountWindow::toggleVirtualDesktop);
     connect(process, &QProcess::readyReadStandardOutput, this, [this, process] {
-        constexpr auto prefix = "P2PREMOTE_VIRTUAL_DESKTOP_READY ";
+        constexpr QByteArrayView prefix("P2PREMOTE_VIRTUAL_DESKTOP_READY ");
         constexpr QByteArrayView cloud_prefix("P2PREMOTE_VIRTUAL_DESKTOP_CLOUD ");
         while (process->canReadLine()) {
             const auto line = process->readLine().trimmed();
@@ -2070,7 +2070,12 @@ QWidget* AccountWindow::makeVirtualDesktopCard(QWidget* parent) {
                 continue;
             }
             if (!line.startsWith(prefix) || virtual_desktop_stop_timer_.isActive()) continue;
-            const auto desktop = line.endsWith("ubuntu") ? QStringLiteral("Ubuntu GNOME") : QStringLiteral("XFCE");
+            const auto profile = line.sliced(prefix.size());
+            auto desktop = QStringLiteral("独立桌面");
+            if (profile == "ubuntu") desktop = QStringLiteral("Ubuntu GNOME");
+            else if (profile == "ukui") desktop = QStringLiteral("UKUI");
+            else if (profile == "xfce") desktop = QStringLiteral("XFCE");
+            else if (profile == "plasma") desktop = QStringLiteral("KDE Plasma");
             const auto ip = winText(p2p_lan_local_addresses()).section(u',', 0, 0).trimmed();
             const auto address = ip.isEmpty() ? QStringLiteral("未检测到局域网 IP")
                                              : QStringLiteral("%1:%2").arg(ip).arg(virtual_desktop_port);
@@ -2135,7 +2140,7 @@ void AccountWindow::toggleVirtualDesktop() {
     process->setProcessEnvironment(environment);
     virtual_desktop_button_->setEnabled(false);
     virtual_desktop_status_->setText(QStringLiteral("正在开启独立桌面…"));
-    process->start(executable, {QStringLiteral("--backend=x11-virtual"), QStringLiteral("--virtual-desktop-control"),
+    process->start(executable, {QStringLiteral("--backend=virtual"), QStringLiteral("--virtual-desktop-control"),
         QStringLiteral("--port"),
         QString::number(virtual_desktop_port), QStringLiteral("--fps"), QStringLiteral("30"),
         QStringLiteral("--name"), localComputerName() + QStringLiteral(" · 独立桌面")});

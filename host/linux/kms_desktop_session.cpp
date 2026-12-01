@@ -2,6 +2,7 @@
 
 #include "kms_ipc.h"
 #include "latest_frame_slot.h"
+#include "spawn_helper.h"
 
 #include <array>
 #include <atomic>
@@ -14,7 +15,6 @@
 #include <iostream>
 #include <poll.h>
 #include <pwd.h>
-#include <spawn.h>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -121,14 +121,8 @@ void WakeMutterDisplay(std::uint32_t uid) {
     std::array<char*, 9> args{};
     for (std::size_t i = 0; i < command.size(); ++i) args[i] = command[i].data();
     char* env[]{nullptr};
-    posix_spawn_file_actions_t actions;
-    if (posix_spawn_file_actions_init(&actions) != 0) return;
-    pid_t child{};
-    const bool started = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0 &&
-        posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1) == 0 &&
-        posix_spawn(&child, args[0], &actions, nullptr, args.data(), env) == 0;
-    posix_spawn_file_actions_destroy(&actions);
-    if (started) WaitForHelper(child);
+    const auto child = SpawnHelper(args[0], args.data(), env);
+    if (child > 0) WaitForHelper(child);
 }
 
 class KmsDesktopSession final : public DesktopSession, public InputSink {
