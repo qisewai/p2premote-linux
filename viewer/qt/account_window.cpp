@@ -377,6 +377,9 @@ AccountWindow::AccountWindow(LaunchOptions options)
             local_nav_btn_->setIcon(makeSidebarDeviceIcon(local_status_pill_->property("state").toString()));
         }
         if (host_enable_switch_) host_enable_switch_->update();
+#if defined(Q_OS_LINUX)
+        if (hardware_encoding_switch_) hardware_encoding_switch_->update();
+#endif
         if (lan_allow_switch_) lan_allow_switch_->update();
         if (hero_widget_) hero_widget_->update();
     });
@@ -762,6 +765,28 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
         QStringLiteral("默认关闭：退出本软件后被控服务将自动休眠断网；勾选后即使软件退出或重启停在登录界面仍可被控。"));
     connect(unattended_check_, &QCheckBox::toggled, this, &AccountWindow::setUnattendedEnabled);
     lan_vbox->addWidget(unattended_check_);
+
+#if defined(Q_OS_LINUX)
+    auto* encoding_row = new QHBoxLayout;
+    encoding_row->setSpacing(16);
+    auto* encoding_labels = new QVBoxLayout;
+    encoding_labels->setSpacing(4);
+    auto* encoding_title = new QLabel(QStringLiteral("优先使用硬件编码"), host_active_area_);
+    encoding_title->setObjectName(QStringLiteral("summaryValue"));
+    encoding_labels->addWidget(encoding_title);
+    auto* encoding_hint = new QLabel(
+        QStringLiteral("对下一次被控连接生效。显卡或驱动不支持时使用软件编码。"), host_active_area_);
+    encoding_hint->setObjectName(QStringLiteral("muted"));
+    encoding_hint->setWordWrap(true);
+    encoding_labels->addWidget(encoding_hint);
+    encoding_row->addLayout(encoding_labels, 1);
+    hardware_encoding_switch_ = new ToggleSwitch(host_active_area_);
+    hardware_encoding_switch_->setObjectName(QStringLiteral("hostHardwareEncoding"));
+    hardware_encoding_switch_->setAccessibleName(encoding_title->text());
+    connect(hardware_encoding_switch_, &QAbstractButton::toggled, this, &AccountWindow::setHardwareEncodingEnabled);
+    encoding_row->addWidget(hardware_encoding_switch_, 0, Qt::AlignVCenter);
+    lan_vbox->addLayout(encoding_row);
+#endif
 
     host_vbox->addWidget(host_active_area_);
 
@@ -1443,6 +1468,15 @@ void AccountWindow::updateLocalPage() {
             unattended_check_->setChecked(service_info_.unattended);
         }
     }
+#if defined(Q_OS_LINUX)
+    if (hardware_encoding_switch_) {
+        hardware_encoding_switch_->setEnabled(host_enabled && service_controls_enabled);
+        if (hardware_encoding_switch_->isChecked() != service_info_.hardware_encoding) {
+            const QSignalBlocker blocker(hardware_encoding_switch_);
+            hardware_encoding_switch_->setChecked(service_info_.hardware_encoding);
+        }
+    }
+#endif
     if (tray_host_enable_) {
         tray_host_enable_->setEnabled(master_enabled);
         tray_host_enable_->setText(host_enabled ? QStringLiteral("关闭本机被控") : QStringLiteral("允许远程控制本机"));
@@ -1829,6 +1863,29 @@ void AccountWindow::setUnattendedEnabled(bool enabled) {
         refreshServiceStatus();
     });
 }
+
+#if defined(Q_OS_LINUX)
+void AccountWindow::setHardwareEncodingEnabled(bool enabled) {
+    if (!service_info_.installed || service_info_.needs_cleanup || service_operation_pending_) {
+        updateLocalPage();
+        return;
+    }
+    service_operation_pending_ = true;
+    ++service_status_generation_;
+    updateControls();
+    HostServiceAdapter::configure(this, HostConfigUpdate::hardware_encoding, enabled, {}, [this, enabled](const QString& error) {
+        service_operation_pending_ = false;
+        if (error.isEmpty()) {
+            service_info_.hardware_encoding = enabled;
+            setStatus(QStringLiteral("编码设置已保存，将在下一次被控连接时生效。"));
+        } else {
+            setStatus(error, true);
+        }
+        updateControls();
+        refreshServiceStatus();
+    });
+}
+#endif
 
 void AccountWindow::startClientAliveBeacon() {
 #if defined(Q_OS_WIN)

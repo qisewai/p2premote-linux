@@ -24,8 +24,8 @@ std::uint16_t ButtonToLinuxCode(std::uint16_t button) noexcept {
 
 } // namespace
 
-UinputInjector::UinputInjector() {
-    CreateKeyboard();
+UinputInjector::UinputInjector(bool keyboard_feedback) {
+    CreateKeyboard(keyboard_feedback);
     CreateMouse();
 }
 
@@ -41,8 +41,8 @@ UinputInjector::~UinputInjector() {
     }
 }
 
-bool UinputInjector::CreateKeyboard() {
-    const int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+bool UinputInjector::CreateKeyboard(bool keyboard_feedback) {
+    const int fd = open("/dev/uinput", (keyboard_feedback ? O_RDWR : O_WRONLY) | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     if (ioctl(fd, UI_SET_EVBIT, EV_KEY) < 0 || ioctl(fd, UI_SET_EVBIT, EV_SYN) < 0) {
         close(fd);
@@ -50,6 +50,11 @@ bool UinputInjector::CreateKeyboard() {
     }
     for (int key = 1; key <= 248; ++key) {
         ioctl(fd, UI_SET_KEYBIT, key);
+    }
+    if (keyboard_feedback && (ioctl(fd, UI_SET_EVBIT, EV_LED) < 0 ||
+            ioctl(fd, UI_SET_LEDBIT, LED_CAPSL) < 0 || ioctl(fd, UI_SET_LEDBIT, LED_NUML) < 0)) {
+        close(fd);
+        return false;
     }
 
     uinput_setup setup{};
@@ -123,6 +128,26 @@ void UinputInjector::Emit(int fd, std::uint16_t type, std::uint16_t code, std::i
 
 void UinputInjector::Sync(int fd) noexcept {
     Emit(fd, EV_SYN, SYN_REPORT, 0);
+}
+
+void UinputInjector::SetKeyboardLocks(bool caps, bool num) noexcept {
+    if (kbd_fd_ < 0) return;
+    for (;;) {
+        input_event event{};
+        const auto size = read(kbd_fd_, &event, sizeof(event));
+        if (size < 0 && errno == EINTR) continue;
+        if (size != static_cast<ssize_t>(sizeof(event))) break;
+        if (event.type == EV_LED && event.code < LED_CNT) keyboard_leds_.set(event.code, event.value != 0);
+    }
+    const auto toggle = [&](std::uint16_t led, std::uint16_t key, bool desired) {
+        if (keyboard_leds_.test(led) == desired || pressed_.keys.test(key)) return;
+        Emit(kbd_fd_, EV_KEY, key, 1);
+        Sync(kbd_fd_);
+        Emit(kbd_fd_, EV_KEY, key, 0);
+        Sync(kbd_fd_);
+    };
+    toggle(LED_CAPSL, KEY_CAPSLOCK, caps);
+    toggle(LED_NUML, KEY_NUMLOCK, num);
 }
 
 void UinputInjector::WakeDisplay() noexcept {
@@ -225,36 +250,7 @@ void UinputInjector::ApplyCommand(const InputCommand& command) noexcept {
         }
     } else if (command.kind == InputCommandKind::text) {
         for (const auto unit : command.units) {
-            bool shift = false;
-            std::uint16_t key = 0;
-            if (unit >= 'a' && unit <= 'z') {
-                key = WindowsVkToLinuxKey(static_cast<std::uint16_t>('A' + (unit - 'a')));
-            } else if (unit >= 'A' && unit <= 'Z') {
-                key = WindowsVkToLinuxKey(unit);
-                shift = true;
-            } else if (unit >= '0' && unit <= '9') {
-                key = WindowsVkToLinuxKey(unit);
-            } else if (unit == ' ') {
-                key = KEY_SPACE;
-            } else if (unit == '\n' || unit == '\r') {
-                key = KEY_ENTER;
-            } else if (unit == '\t') {
-                key = KEY_TAB;
-            } else if (unit == '-') {
-                key = KEY_MINUS;
-            } else if (unit == '_') {
-                key = KEY_MINUS;
-                shift = true;
-            } else if (unit == '.') {
-                key = KEY_DOT;
-            } else if (unit == ',') {
-                key = KEY_COMMA;
-            } else if (unit == '/') {
-                key = KEY_SLASH;
-            } else if (unit == ':') {
-                key = KEY_SEMICOLON;
-                shift = true;
-            }
+            const auto [key, shift] = TextUnitToLinuxKey(unit);
             if (!key) continue;
             if (shift) { Emit(kbd_fd_, EV_KEY, KEY_LEFTSHIFT, 1); Sync(kbd_fd_); }
             Emit(kbd_fd_, EV_KEY, key, 1);

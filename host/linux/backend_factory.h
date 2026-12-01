@@ -41,6 +41,6 @@ BackendPreference ResolveBackend(BackendPreference preference);
 DesktopSelection SelectDesktop(BackendPreference preference);
 std::string_view BackendName(BackendPreference backend) noexcept;
 BackendProbe ProbeDesktop(BackendPreference preference);
-std::unique_ptr<DesktopSession> CreateDesktopSession(BackendPreference preference, unsigned fps = 30, bool system_service = false);
+std::unique_ptr<DesktopSession> CreateDesktopSession(BackendPreference preference, unsigned fps, bool system_service = false);
 
 } // namespace p2premote::linux_host

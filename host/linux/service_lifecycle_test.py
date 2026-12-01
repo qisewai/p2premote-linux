@@ -26,6 +26,7 @@ def enter_namespace(binary, directory):
     ctl = directory / "systemctl"
     ctl.write_text("""#!/bin/sh
 set -eu
+printf '%s\n' "$1" >> /run/systemctl-actions
 case "$1" in
 daemon-reload) exit 0 ;;
 is-enabled) test -e "/run/$3.enabled" ;;
@@ -87,6 +88,16 @@ def exercise(host):
     lan = (config / "host.conf").read_bytes()
     run("--enable-unattended")
     assert (config / "host.unattended").exists()
+    encoder_preference = config / "host.hardware-encoding"
+    assert not encoder_preference.exists()
+    systemctl_actions = Path("/run/systemctl-actions")
+    host_actions = systemctl_actions.read_bytes()
+    run("--enable-hardware-encoding")
+    assert encoder_preference.read_bytes() == b"1\n"
+    run("--disable-hardware-encoding")
+    assert not encoder_preference.exists()
+    run("--enable-hardware-encoding")
+    assert systemctl_actions.read_bytes() == host_actions
 
     # Release an HTTP response after the foreground authorization has ended.
     # The service must stay disconnected, then log in again on a fresh grant.
@@ -142,8 +153,10 @@ def exercise(host):
     Path("/run/p2premote-host.service.enabled").touch()
     run("--disable-service", success=False)
     run("--enable-unattended", success=False)
+    run("--enable-hardware-encoding", success=False)
     run("--install-host-service", success=False)
     assert not (config / "host.enabled").exists() and not (config / "host.unattended").exists()
+    assert not encoder_preference.exists()
 
 
 if __name__ == "__main__":

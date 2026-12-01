@@ -376,6 +376,7 @@ void ViewerSession::teardownTransport() {
     {
         const std::lock_guard lock(frame_mutex_);
         pending_frame_ = {};
+        preceding_frame_ = {};
         recycled_frame_ = {};
         latest_frame_size_ = {};
         frame_wait_sum_ms_ = 0;
@@ -776,8 +777,18 @@ void ViewerSession::queueFrame(const char* data, int width, int height, std::siz
     bool notify{};
     {
         const std::lock_guard lock(frame_mutex_);
-        if (!pending_frame_.nv12.isEmpty() && recycled_frame_.nv12.isEmpty()) {
-            recycled_frame_ = std::move(pending_frame_);
+        if (!preceding_frame_.nv12.isEmpty() && recycled_frame_.nv12.isEmpty()) {
+            recycled_frame_ = std::move(preceding_frame_);
+        }
+        // Retain at most one earlier frame when fast arrivals share a paint.
+        // Resolution changes and slow streams keep the newest-frame behavior.
+        if (!pending_frame_.nv12.isEmpty() && generation == latest_frame_generation_ &&
+            pending_frame_.width == width && pending_frame_.height == height &&
+            decoded_at - pending_frame_.decoded_at <= std::chrono::milliseconds(22)) {
+            preceding_frame_ = std::move(pending_frame_);
+        } else {
+            preceding_frame_ = {};
+            if (recycled_frame_.nv12.isEmpty()) recycled_frame_ = std::move(pending_frame_);
         }
         pending_frame_ = std::move(buffer);
         latest_frame_size_ = {width, height};
@@ -787,7 +798,7 @@ void ViewerSession::queueFrame(const char* data, int width, int height, std::siz
     }
     if (!notify) return;
 
-    // Wake the UI without taking the frame. Painting selects the newest frame available at that point.
+    // Wake the UI without taking the frame. Painting consumes the pending buffers.
     QMetaObject::invokeMethod(this, [this] {
         QSize size;
         bool has_frame{};
@@ -813,13 +824,25 @@ void ViewerSession::queueFrame(const char* data, int width, int height, std::siz
     }, Qt::QueuedConnection);
 }
 
-bool ViewerSession::takeLatestFrame(VideoFrame& frame) {
+bool ViewerSession::takeNextFrame(VideoFrame& frame) {
     const std::lock_guard lock(frame_mutex_);
     if (latest_frame_generation_ != generation_ || pending_frame_.nv12.isEmpty()) return false;
-    std::swap(frame, pending_frame_);
-    if (recycled_frame_.nv12.isEmpty()) recycled_frame_ = std::move(pending_frame_);
-    pending_frame_ = {};
+    const bool timely = !preceding_frame_.nv12.isEmpty() &&
+        std::chrono::steady_clock::now() - preceding_frame_.decoded_at <= std::chrono::milliseconds(25);
+    if (!timely) {
+        if (recycled_frame_.nv12.isEmpty()) recycled_frame_ = std::move(preceding_frame_);
+        preceding_frame_ = {};
+    }
+    auto& next = timely ? preceding_frame_ : pending_frame_;
+    std::swap(frame, next);
+    if (recycled_frame_.nv12.isEmpty()) recycled_frame_ = std::move(next);
+    next = {};
     return true;
+}
+
+bool ViewerSession::hasPendingFrame() {
+    const std::lock_guard lock(frame_mutex_);
+    return latest_frame_generation_ == generation_ && !pending_frame_.nv12.isEmpty();
 }
 
 void ViewerSession::recordFrameSwapped(double wait_ms, double draw_to_swap_ms) {

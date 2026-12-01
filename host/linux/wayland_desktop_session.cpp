@@ -57,6 +57,17 @@ public:
     }
 
     void Apply(const InputCommand& command) {
+        if (command.kind == InputCommandKind::text) {
+            for (const auto unit : command.units) {
+                const auto [key, shift] = TextUnitToLinuxKey(unit);
+                if (!key || pressed_.keys.test(key)) continue;
+                const bool temporary_shift = shift && !pressed_.keys.test(KEY_LEFTSHIFT) &&
+                    !pressed_.keys.test(KEY_RIGHTSHIFT) && Key(KEY_LEFTSHIFT, true);
+                if (Key(key, true)) Key(key, false);
+                if (temporary_shift) Key(KEY_LEFTSHIFT, false);
+            }
+            return;
+        }
         if (command.kind != InputCommandKind::shortcut || command.units.size() > shortcut_limit) return;
         std::array<std::uint16_t, shortcut_limit> keys{};
         for (std::size_t i = 0; i < command.units.size(); ++i) {
@@ -195,7 +206,7 @@ void WaylandDesktopSession::Apply(const InputPacket& packet) noexcept {
 }
 
 void WaylandDesktopSession::ApplyCommand(const InputCommand& command) noexcept {
-    if (command.kind == InputCommandKind::shortcut) Queue(command);
+    Queue(command);
 }
 
 void WaylandDesktopSession::ReleaseAll() noexcept {

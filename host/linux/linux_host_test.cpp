@@ -1,6 +1,7 @@
 #include "lan_signal_server.h"
 #include "linux_key_map.h"
 #include "latest_frame_slot.h"
+#include "kms_scanout.h"
 #include "video_frame_cadence.h"
 #include "cursor_packet.h"
 #include "desktop_access.h"
@@ -84,16 +85,26 @@ void CheckListener() {
 
 enum class RelayEnd { switch_user, agent_exit, logoff };
 
-void CheckUserPluginRelay(RelayEnd ending) {
+void CheckUserPluginRelay(RelayEnd ending, bool kms = false) {
     using namespace p2premote;
     using namespace p2premote::linux_host;
     using namespace std::chrono_literals;
-    const DesktopTarget user{DisplayServer::x11, 1234, "test-login", 2, "/run/user/1234", 1, true};
+    const DesktopTarget user{kms ? DisplayServer::wayland : DisplayServer::x11,
+        1234, "test-login", 2, "/run/user/1234", 1, true};
     std::atomic_int state{};
     std::atomic_int attach{-1};
     std::mutex mutex;
     std::condition_variable arrived;
     std::vector<std::string> replies;
+    unsigned locks{};
+    ClipboardBridge::SetKeyboardLocks set_keyboard_locks;
+    if (kms) {
+        set_keyboard_locks = [&](bool caps, bool num) {
+            const std::lock_guard lock(mutex);
+            locks = caps && !num ? locks + 1 : 99;
+            arrived.notify_all();
+        };
+    }
     const auto lookup = [&]() -> std::optional<DesktopTarget> {
         auto current = user;
         switch (state.load()) {
@@ -111,7 +122,7 @@ void CheckUserPluginRelay(RelayEnd ending) {
             replies.emplace_back(bytes);
             arrived.notify_all();
             return true;
-        }, lookup, [&](const DesktopTarget&) { return attach.exchange(-1); });
+        }, lookup, [&](const DesktopTarget&) { return attach.exchange(-1); }, set_keyboard_locks);
     const auto request = [&](std::string_view id) {
         relay->Receive(*EncodePluginPacket({id, "hello", ""}));
     };
@@ -145,13 +156,31 @@ void CheckUserPluginRelay(RelayEnd ending) {
     send_agent(EncodeUserBridgeFrame(UserBridgeTag::agent_ready, "file-transfer,clipboard-sync"));
     request("keyboard-sync");
     expect("keyboard-sync", UserBridgeError::plugin_disabled);
+    if (kms) {
+        send_agent(EncodeUserBridgeFrame(UserBridgeTag::agent_ready, "file-transfer,clipboard-sync,file-clipboard,keyboard-sync"));
+        relay->Receive(*EncodePluginPacket({"file-clipboard", "hello", "2"}));
+        Check(read_agent() == EncodeUserBridgeFrame(UserBridgeTag::plugin_frame,
+            *EncodePluginPacket({"file-clipboard", "hello", "2"})));
+        relay->Receive(*EncodePluginPacket({"keyboard-sync", "state", "10-"}));
+        std::unique_lock lock(mutex);
+        Check(arrived.wait_for(lock, 950ms, [&] { return locks == 1; }));
+    }
     state = 2;
     Check(read_agent() == EncodeUserBridgeLock(false));
     request("clipboard-sync");
     expect("clipboard-sync", UserBridgeError::desktop_locked);
+    if (kms) {
+        request("file-clipboard");
+        expect("file-clipboard", UserBridgeError::desktop_locked);
+        relay->Receive(*EncodePluginPacket({"keyboard-sync", "state", "01-"}));
+    }
     request("file-transfer");
     Check(read_agent() == EncodeUserBridgeFrame(UserBridgeTag::plugin_frame,
         *EncodePluginPacket({"file-transfer", "hello", ""})));
+    if (kms) {
+        const std::lock_guard lock(mutex);
+        Check(locks == 1);
+    }
     // The viewer can be waiting for upload acknowledgements. It must learn
     // about the registration change without sending another command.
     send_agent(EncodeUserBridgeFrame(UserBridgeTag::agent_ready, "clipboard-sync"));
@@ -207,13 +236,37 @@ void CheckUserPluginSocket() {
     Check(lstat(path.c_str(), &socket_info) != 0 && errno == ENOENT);
 }
 
+void CheckKmsScanout() {
+    using namespace p2premote::linux_host::kms;
+    const Scanout sampled{.primary = {.id = 31, .framebuffer = 42, .width = 1920, .height = 1080},
+        .crtc = 18, .mode = 22, .supported = true};
+    auto current = sampled;
+    current.primary.framebuffer = 43;
+    current.cursor = {.id = 32, .framebuffer = 44, .x = 100, .y = 150};
+    Check(sampled.SameOutput(current));
+    current.mode++;
+    Check(!sampled.SameOutput(current));
+    current = sampled;
+    current.crtc++;
+    Check(!sampled.SameOutput(current));
+    current = sampled;
+    current.primary.id++;
+    Check(!sampled.SameOutput(current));
+    current = sampled;
+    current.primary.width--;
+    Check(!sampled.SameOutput(current));
+    current = sampled;
+    current.supported = false;
+    Check(!sampled.SameOutput(current));
+}
+
 void CheckVideoCadence() {
     using namespace p2premote::linux_host;
     using namespace std::chrono_literals;
     VideoFrameCadence cadence;
     auto now = VideoFrameCadence::Clock::time_point{};
     std::uint8_t pixels[16]{};
-    const VideoFrameView frame{2, 2, VideoPixelFormat::bgra32, pixels, 8, nullptr, 0, 0, 0, {}};
+    VideoFrameView frame{2, 2, VideoPixelFormat::bgra32, pixels, 8, nullptr, 0, 0, 0, {}};
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::convert);
     // Retry a prepared frame immediately if send_video did not accept it.
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
@@ -235,6 +288,26 @@ void CheckVideoCadence() {
     cadence.Submitted(now + 66ms);
     cadence.Reset();
     Check(cadence.Next(frame, 4, 4, now + 67ms) == FrameSubmission::convert);
+    cadence.Submitted(now + 67ms);
+    Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::skip);
+    // A cursor mode change must reach the viewer even with identical video pixels.
+    frame.local_cursor = true;
+    Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::convert);
+    cadence.Submitted(now + 68ms);
+    Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::skip);
+    frame.local_cursor = false;
+    Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::convert);
+    cadence.Submitted(now + 69ms);
+    frame.tracks_changes = true;
+    frame.sequence = 1;
+    Check(cadence.Next(frame, 4, 4, now + 70ms) == FrameSubmission::convert);
+    cadence.Submitted(now + 70ms);
+    Check(cadence.Next(frame, 4, 4, now + 71ms) == FrameSubmission::skip);
+    ++frame.sequence;
+    Check(cadence.Next(frame, 4, 4, now + 72ms) == FrameSubmission::convert);
+    cadence.Submitted(now + 72ms);
+    ++frame.desktop_epoch;
+    Check(cadence.Next(frame, 4, 4, now + 73ms) == FrameSubmission::convert);
 
     p2premote::DesktopRefreshCadence isolated_update;
     isolated_update.SubmitCapture(now, false);
@@ -349,9 +422,12 @@ public:
         return state == StateType::ready && frame.desktop_epoch == target.epoch;
     }
     std::optional<p2premote::linux_host::CursorUpdate> PollCursor(bool) override { return {}; }
-    void MarkFrameSent() override {}
+    void MarkFrameSent(const p2premote::linux_host::VideoFrameView&) override {}
     StateType State() const override { return state; }
     p2premote::linux_host::DesktopTarget Target() const override { return target; }
+    const p2premote::linux_host::DesktopTarget* BoundLogin() const noexcept override {
+        return login ? &*login : nullptr;
+    }
     p2premote::linux_host::DesktopCapabilities Capabilities() const override {
         return {true, permit_input, false, !target.session_id.empty()};
     }
@@ -360,6 +436,7 @@ public:
 
     std::atomic<StateType> state{};
     p2premote::linux_host::DesktopTarget target;
+    std::optional<p2premote::linux_host::DesktopTarget> login;
     p2premote::linux_host::LatestFrameSlot frames;
     std::atomic_bool permit_input{true};
     MockInputSink input;
@@ -406,11 +483,19 @@ void CheckDesktopAccess() {
     Check(access.Activate(desktop.Target()) && access.CanInject() && !access.UserTarget());
 
     desktop.target = {DisplayServer::kms_console, 1000, "seat", 2, "/run/user/1000", 4, false};
+    desktop.login = DesktopTarget{DisplayServer::wayland, 1000, "wayland-login", 2, "/run/user/1000", 1, true};
     Check(access.Activate(desktop.Target()) && access.ControlEnabled() && !access.UserTarget());
     access.Apply(InputPacket{InputKind::key_down, 30, 0, 0, 1, 857}, 857);
     Check(desktop.input.packets == 3);
+    desktop.target.epoch++;
+    desktop.target.unlocked = true;
+    Check(access.Recheck(desktop.State(), desktop.Target(), 858) && !access.UserTarget());
+    Check(access.Activate(desktop.Target()));
+    const auto user = access.UserTarget();
+    Check(user && user->SameLogin(*desktop.login) && user->unlocked && user->epoch == desktop.target.epoch);
     desktop.target.server = DisplayServer::wayland;
-    Check(access.Recheck(desktop.State(), desktop.Target(), 858));
+    desktop.target.unlocked = false;
+    Check(access.Recheck(desktop.State(), desktop.Target(), 859));
     Check(!access.Activate(desktop.Target()) && !access.UserTarget());
     desktop.Stop();
 }
@@ -445,6 +530,7 @@ void CheckMockHostSession() {
     Check(host.Valid() && host.SupportsControl() && !host.PeerActive());
     Check(host.StartCloudPeer(TurnDisabled, true));
     const auto& peer = mock_peer.callbacks;
+    Check(peer.video_frame_rate == 60);
     peer.on_connection_status(Connected, nullptr, 0, peer.user_data);
     expect("display");
     expect("permission");
@@ -540,6 +626,7 @@ void CheckAutomaticDesktopSelection() {
 int main() {
     using namespace p2premote::linux_host;
     CheckVideoCadence();
+    CheckKmsScanout();
     CheckFrameFormatsAndActivity();
     CheckDesktopAccess();
     CheckMockHostSession();
@@ -548,6 +635,7 @@ int main() {
     CheckUserPluginRelay(RelayEnd::switch_user);
     CheckUserPluginRelay(RelayEnd::agent_exit);
     CheckUserPluginRelay(RelayEnd::logoff);
+    CheckUserPluginRelay(RelayEnd::switch_user, true);
     CheckUserPluginSocket();
 
     // 1. Verify PS/2 Set 1 scancode mapping (standard + extended keys)

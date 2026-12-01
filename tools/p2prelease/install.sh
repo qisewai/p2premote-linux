@@ -601,6 +601,7 @@ uninstall_system() {
         /etc/systemd/system/p2premote-host.service \
         /etc/p2premote/port-forward.disabled \
         /etc/p2premote/host.unattended \
+        /etc/p2premote/host.hardware-encoding \
         /etc/p2premote/host.conf \
         /etc/p2premote/cloud-host.conf \
         /etc/p2premote/host.enabled \

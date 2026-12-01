@@ -12,4 +12,11 @@ std::uint16_t Ps2ScancodeToLinuxKey(std::uint16_t scancode) noexcept;
 // Maps a Windows Virtual-Key (VK_*) code used in InputCommand shortcuts to a Linux evdev KEY_* code.
 std::uint16_t WindowsVkToLinuxKey(std::uint16_t vk) noexcept;
 
+struct LinuxTextKey {
+    std::uint16_t key{};
+    bool shift{};
+};
+
+LinuxTextKey TextUnitToLinuxKey(std::uint16_t unit) noexcept;
+
 } // namespace p2premote::linux_host

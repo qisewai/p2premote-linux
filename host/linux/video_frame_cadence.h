@@ -21,18 +21,30 @@ public:
         const int row_bytes = frame.width * (planar ? 1 : 4);
         const auto luma_size = static_cast<std::size_t>(row_bytes) * frame.height;
         const auto size = luma_size + (planar ? luma_size / 2 : 0);
-        if (source_width_ != frame.width || source_height_ != frame.height || format_ != frame.format ||
-            output_width_ != width || output_height_ != height || pixels_.size() != size ||
-            !EqualPlane(frame.plane0, frame.stride0, pixels_.data(), row_bytes, frame.height, ignore_alpha) ||
-            (planar && !EqualPlane(frame.plane1, frame.stride1, pixels_.data() + luma_size, row_bytes, frame.height / 2))) {
-            pixels_.resize(size);
-            CopyPlane(frame.plane0, frame.stride0, pixels_.data(), row_bytes, frame.height);
-            if (planar) CopyPlane(frame.plane1, frame.stride1, pixels_.data() + luma_size, row_bytes, frame.height / 2);
+        const bool tracks_changes = frame.tracks_changes && frame.sequence;
+        const bool same_layout = source_width_ == frame.width && source_height_ == frame.height && format_ == frame.format &&
+            output_width_ == width && output_height_ == height && local_cursor_ == frame.local_cursor;
+        const bool same_content = same_layout && (tracks_changes ? sequence_ == frame.sequence && epoch_ == frame.desktop_epoch :
+            pixels_.size() == size &&
+            EqualPlane(frame.plane0, frame.stride0, pixels_.data(), row_bytes, frame.height, ignore_alpha) &&
+            (!planar || EqualPlane(frame.plane1, frame.stride1, pixels_.data() + luma_size, row_bytes, frame.height / 2)));
+        if (!same_content) {
+            if (tracks_changes) {
+                // KMS publishes only changed content; the same sequence reuses the last conversion.
+                pixels_.clear();
+            } else {
+                pixels_.resize(size);
+                CopyPlane(frame.plane0, frame.stride0, pixels_.data(), row_bytes, frame.height);
+                if (planar) CopyPlane(frame.plane1, frame.stride1, pixels_.data() + luma_size, row_bytes, frame.height / 2);
+            }
+            sequence_ = tracks_changes ? frame.sequence : 0;
+            epoch_ = frame.desktop_epoch;
             source_width_ = frame.width;
             source_height_ = frame.height;
             format_ = frame.format;
             output_width_ = width;
             output_height_ = height;
+            local_cursor_ = frame.local_cursor;
             pending_ = true;
             return FrameSubmission::convert;
         }
@@ -52,6 +64,7 @@ public:
 
     void Reset() noexcept {
         pixels_.clear();
+        sequence_ = 0;
         pending_ = false;
         refresh_cadence_.Reset();
     }
@@ -86,9 +99,11 @@ private:
         }
     }
     std::vector<std::uint8_t> pixels_;
+    std::uint64_t sequence_{}, epoch_{};
     VideoPixelFormat format_{};
     int source_width_{}, source_height_{};
     int output_width_{}, output_height_{};
+    bool local_cursor_{};
     DesktopRefreshCadence refresh_cadence_;
     bool pending_{};
 };

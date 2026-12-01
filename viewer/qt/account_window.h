@@ -98,6 +98,7 @@ private:
     void connectSelectedDevice(DeviceAction action = DeviceAction::desktop);
     void refreshServiceStatus();
 #if defined(Q_OS_LINUX)
+    void setHardwareEncodingEnabled(bool enabled);
     void changeLinuxHostService(bool enabled, QString code = {});
     void changeLinuxCloudReceiving(bool enabled, std::function<void(bool)> completed = {});
 #else
@@ -167,6 +168,9 @@ private:
     QLabel* local_lan_desc_{};
     QWidget *lan_info_area_{}, *lan_off_hint_{};
     QCheckBox* unattended_check_{};
+#if defined(Q_OS_LINUX)
+    ToggleSwitch* hardware_encoding_switch_{};
+#endif
     QLabel *local_ip_value_{}, *local_ip_extra_{}, *local_code_value_{};
     QPushButton *lan_toggle_code_btn_{}, *lan_copy_btn_{}, *lan_edit_btn_{};
     QComboBox* screens_{};

@@ -59,7 +59,8 @@ public:
     void setQuality(int resolution, int bitrate);
     void setAudio(p2p_audio_options_v1 options);
     void tick();
-    bool takeLatestFrame(VideoFrame& frame);
+    bool takeNextFrame(VideoFrame& frame);
+    bool hasPendingFrame();
     void recordFrameSwapped(double wait_ms, double draw_to_swap_ms);
     std::uint64_t decodedFrames() const { return decoded_frames_.load(std::memory_order_relaxed); }
     double drawToPresentMs() const { return metrics_.presented ? draw_to_present_ms_ : -1.0; }
@@ -192,6 +193,7 @@ private:
 
     std::mutex frame_mutex_;
     VideoFrame pending_frame_;
+    VideoFrame preceding_frame_;
     VideoFrame recycled_frame_;
     QSize latest_frame_size_;
     std::uint64_t latest_frame_generation_{};

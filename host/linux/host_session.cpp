@@ -174,7 +174,8 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
     params.turn_mode = turn;
     params.enable_srtp = true;
     ConfigureMiniRtcDesktopVideo(params, config_.fps);
-    params.hardware_acceleration = false;
+    params.hardware_acceleration = config_.system_service ? IsServiceHardwareEncodingEnabled()
+        : config_.backend == BackendPreference::kms && config_.fps > 30;
     params.native_video_output = false;
     params.on_signal_status = [](SignalStatus, const char*, size_t, void*) {};
     params.on_signal_message = [](const char*, size_t, void*) {};
@@ -190,7 +191,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         return false;
     }
     const bool kms_console = config_.backend == BackendPreference::kms;
-    const bool allow_tunnel = control && SupportsControl() && !kms_console;
+    const bool allow_tunnel = control && SupportsControl();
     if (api_->add_video(peer, kVideoStream) != 0 ||
         AddAudioStream(peer, kAudioStream) != 0 ||
         api_->add_data(peer, kControlStream, true) != 0 ||
@@ -216,12 +217,28 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         }, false);
     }
     if (control && desktop_->Capabilities().user_plugin_bridge) {
+        ClipboardBridge::SetKeyboardLocks set_keyboard_locks;
+        if (kms_console) {
+            set_keyboard_locks = [this](bool caps, bool num) {
+                const std::lock_guard lock(input_mutex_);
+                if (connected_.load(std::memory_order_acquire) && DesktopCurrentLocked() &&
+                    desktop_access_.ControlEnabled() && desktop_access_.UserTarget()) {
+                    desktop_->Input()->SetKeyboardLocks(caps, num);
+                }
+            };
+        }
         const std::lock_guard guard(clipboard_mutex_);
-        clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); }, [this] { return desktop_->Target(); },
+        clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); },
+            [this] { return desktop_->UserTarget(desktop_->Target()).value_or(DesktopTarget{}); },
             [this](std::string_view frame) {
-            const std::lock_guard lock(peer_mutex_);
-            return peer_ && ClipboardAllowed() && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
-        });
+                const std::lock_guard lock(peer_mutex_);
+                return peer_ && ClipboardAllowed() && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
+            }, [this] {
+                auto active = ActiveUserDesktop();
+                const auto* bound = desktop_->BoundLogin();
+                if (bound && active && !bound->SameLogin(*active)) active.reset();
+                return active;
+            }, {}, std::move(set_keyboard_locks));
     }
     connected_.store(false, std::memory_order_release);
     cursor_ready_.store(false, std::memory_order_release);
@@ -241,7 +258,7 @@ void LinuxHostSession::StopPeer() {
         const std::lock_guard ilock(input_mutex_);
         peer_active_.store(false, std::memory_order_release);
         connected_.store(false, std::memory_order_release);
-        cursor_ready_.store(false, std::memory_order_release);
+        if (cursor_ready_.exchange(false, std::memory_order_acq_rel)) desktop_->SetSeparateCursor(false);
         ++peer_generation_;
         speaker_enabled_ = false;
         ++audio_revision_;
@@ -377,7 +394,11 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     }
 
     if (packet->kind == InputKind::cursor_ready && label == kControlStream) {
-        cursor_ready_.store(true, std::memory_order_release);
+        const auto generation = peer_generation_.load(std::memory_order_acquire);
+        const std::lock_guard lock(input_mutex_);
+        if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load() ||
+            !desktop_access_.ControlEnabled()) return;
+        if (!cursor_ready_.exchange(true, std::memory_order_acq_rel)) desktop_->SetSeparateCursor(true);
         force_cursor_.store(true, std::memory_order_release);
         return;
     }
@@ -435,6 +456,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
     auto last_stats_log = std::chrono::steady_clock::now();
     std::uint64_t frames_sent = 0;
     std::uint64_t previous_generation = 0;
+    bool submitted_frame = false;
     bool logged_first_frame = false;
     std::string_view published_status = "display";
 
@@ -442,6 +464,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         const auto generation = peer_generation_.load(std::memory_order_acquire);
         if (previous_generation != generation) {
             previous_generation = generation;
+            submitted_frame = false;
             logged_first_frame = false;
             published_status = "display";
             frames_sent = 0;
@@ -463,6 +486,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             const bool display_lost = desktop_access_.Recheck(state, desktop_->Target(), MonotonicMs());
             if (display_lost) {
                 cadence.Reset();
+                submitted_frame = false;
                 force_cursor_.store(true, std::memory_order_release);
             }
             if (desktop_access_.Target().valid()) {
@@ -482,7 +506,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         const bool can_capture = recheck_desktop();
         const auto frame = can_capture ? desktop_->AcquireLatestFrame() : std::nullopt;
         const bool desktop_allowed = can_capture && recheck_desktop();
-        if (frame && desktop_allowed && ValidFrame(*frame)) {
+        if (frame && desktop_allowed && (!frame->local_cursor || cursor_ready_.load(std::memory_order_acquire)) &&
+            ValidFrame(*frame)) {
             const int cap_h = max_height_.load(std::memory_order_acquire);
             int dst_w = frame->width;
             int dst_h = frame->height;
@@ -511,7 +536,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                     desktop_->IsFrameCurrent(*frame) &&
                     send(peer_, &vf, kVideoStream) == 0) {
                     cadence.Submitted(tick_start);
-                    desktop_->MarkFrameSent();
+                    desktop_->MarkFrameSent(*frame);
+                    submitted_frame = true;
                     {
                         const std::lock_guard ilock(input_mutex_);
                         if (connected_.load(std::memory_order_acquire) &&
@@ -535,7 +561,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             }
         }
 
-        if (desktop_allowed && cursor_ready_.load(std::memory_order_acquire) &&
+        if (desktop_allowed && submitted_frame && cursor_ready_.load(std::memory_order_acquire) &&
             (tick_start - last_cursor_poll >= std::chrono::milliseconds(33) ||
              force_cursor_.load(std::memory_order_acquire))) {
             last_cursor_poll = tick_start;
@@ -543,7 +569,9 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (const auto cursor = desktop_->PollCursor(force)) {
                 const std::lock_guard lock(peer_mutex_);
                 if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load()) {
-                    api_->send_reliable(peer_, cursor->packet.data(), cursor->packet.size(), kCursorStream);
+                    if (api_->send_reliable(peer_, cursor->packet.data(), cursor->packet.size(), kCursorStream) != 0) {
+                        force_cursor_.store(true, std::memory_order_release);
+                    }
                 }
             }
         }

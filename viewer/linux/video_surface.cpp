@@ -172,6 +172,7 @@ public:
             if (timing && session_ && isVisible()) {
                 session_->recordFrameSwapped(FrameMilliseconds(timing->draw_at - timing->decoded_at).count(),
                     FrameMilliseconds(FrameClock::now() - timing->draw_at).count());
+                if (session_->hasPendingFrame()) update();
             }
         });
         heartbeat_.setInterval(p2premote::input_heartbeat_ms);
@@ -359,7 +360,7 @@ void main() {
     void paintGL() override {
         const auto previous_width = frame_.width;
         const auto previous_height = frame_.height;
-        const bool new_frame = session_ && session_->takeLatestFrame(frame_);
+        const bool new_frame = session_ && session_->takeNextFrame(frame_);
         const auto draw_at = new_frame ? FrameClock::now() : FrameClock::time_point{};
         if (new_frame) {
             frame_dirty_ = true;

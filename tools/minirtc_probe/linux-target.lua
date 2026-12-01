@@ -9,7 +9,8 @@ target("p2premote_minirtc")
     add_syslinks("avcodec", "avutil")
     -- Hide bundled OpenSSL and codec symbols from Qt and other system libraries.
     add_shflags("-Wl,--version-script=" .. path.join(os.scriptdir(), "linux-exports.map"), {force = true})
-    add_files(path.join(os.scriptdir(), "managed_dll.cpp"), path.join(os.scriptdir(), "linux_h264.cpp"))
+    add_files(path.join(os.scriptdir(), "managed_dll.cpp"), path.join(os.scriptdir(), "linux_h264.cpp"),
+        path.join(os.scriptdir(), "linux_h264_encoder.cpp"))
     add_includedirs(
         path.join(os.projectdir(), "src/rtc"),
         path.join(os.projectdir(), "src/api"),

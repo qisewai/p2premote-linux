@@ -1,4 +1,6 @@
 #include "kms_ipc.h"
+#include "kms_nv12.h"
+#include "kms_scanout.h"
 #include "desktop_target.h"
 #include "uinput_injector.h"
 
@@ -12,6 +14,7 @@
 #include <xf86drmMode.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -21,10 +24,14 @@
 #include <fcntl.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <systemd/sd-bus.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -33,23 +40,13 @@ namespace p2premote::linux_host {
 namespace {
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
+constexpr auto login_check_interval = 80ms;
 
 template<class T, auto Free>
 using DrmPtr = std::unique_ptr<T, decltype(Free)>;
 
-using Properties = std::map<std::string, std::uint64_t>;
-Properties ReadProperties(int fd, std::uint32_t id, std::uint32_t kind) {
-    DrmPtr<drmModeObjectProperties, drmModeFreeObjectProperties> properties(
-        drmModeObjectGetProperties(fd, id, kind), drmModeFreeObjectProperties);
-    Properties result;
-    if (!properties) return result;
-    for (std::uint32_t i = 0; i < properties->count_props; ++i) {
-        DrmPtr<drmModePropertyRes, drmModeFreeProperty> property(
-            drmModeGetProperty(fd, properties->props[i]), drmModeFreeProperty);
-        if (property) result.emplace(property->name, properties->prop_values[i]);
-    }
-    return result;
-}
+using kms::Plane;
+using kms::Scanout;
 
 template<class T>
 T EglProc(const char* name) {
@@ -57,16 +54,6 @@ T EglProc(const char* name) {
     if (!proc) throw std::runtime_error(name);
     return proc;
 }
-
-struct Plane {
-    std::uint32_t id{}, framebuffer{};
-    int x{}, y{}, width{}, height{}, source_x{}, source_y{};
-};
-struct Scanout {
-    Plane primary{}, cursor{};
-    std::uint32_t crtc{};
-    bool supported{};
-};
 
 struct Display {
     std::string card;
@@ -112,6 +99,8 @@ std::optional<Display> FindDisplay() {
 
 class KmsCapture {
 public:
+    enum class ReadResult { captured, changed, unavailable };
+
     bool Open(const Display& display) {
         fd_ = open(display.card.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0 || drmSetClientCap(fd_, DRM_CLIENT_CAP_ATOMIC, 1)) return false;
@@ -144,6 +133,7 @@ public:
 
     ~KmsCapture() {
         if (context_ != EGL_NO_CONTEXT) {
+            nv12_.Destroy();
             glDeleteFramebuffers(1, &target_);
             glDeleteTextures(1, &texture_);
             eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -155,15 +145,18 @@ public:
         if (fd_ >= 0) close(fd_);
     }
 
-    Scanout Query() const {
+    Scanout Query() try {
         Scanout scanout;
         DrmPtr<drmModeConnector, drmModeFreeConnector> connector(
             drmModeGetConnectorCurrent(fd_, connector_id_), drmModeFreeConnector);
         if (!connector || connector->connection != DRM_MODE_CONNECTED) return {};
-        const auto properties = ReadProperties(fd_, connector_id_, DRM_MODE_OBJECT_CONNECTOR);
+        const auto properties = ReadProperties(connector_id_, DRM_MODE_OBJECT_CONNECTOR);
         if (const auto content = properties.find("Content Protection"); content != properties.end() && content->second > 0) return {};
         scanout.crtc = static_cast<std::uint32_t>(properties.at("CRTC_ID"));
-        if (!scanout.crtc || !ReadProperties(fd_, scanout.crtc, DRM_MODE_OBJECT_CRTC).at("ACTIVE")) return {};
+        if (!scanout.crtc) return {};
+        const auto crtc_properties = ReadProperties(scanout.crtc, DRM_MODE_OBJECT_CRTC);
+        if (!crtc_properties.at("ACTIVE")) return {};
+        scanout.mode = static_cast<std::uint32_t>(crtc_properties.at("MODE_ID"));
         DrmPtr<drmModeCrtc, drmModeFreeCrtc> crtc(drmModeGetCrtc(fd_, scanout.crtc), drmModeFreeCrtc);
         if (!crtc || !crtc->mode_valid || crtc->width < 64 || crtc->height < 64 ||
             crtc->width > kms::max_width || crtc->height > kms::max_height) return {};
@@ -171,16 +164,17 @@ public:
         DrmPtr<drmModePlaneRes, drmModeFreePlaneResources> planes(drmModeGetPlaneResources(fd_), drmModeFreePlaneResources);
         if (!planes) return {};
         for (std::uint32_t i = 0; i < planes->count_planes; ++i) {
-            DrmPtr<drmModePlane, drmModeFreePlane> plane(drmModeGetPlane(fd_, planes->planes[i]), drmModeFreePlane);
-            if (!plane || plane->crtc_id != scanout.crtc || !plane->fb_id) continue;
-            const auto p = ReadProperties(fd_, plane->plane_id, DRM_MODE_OBJECT_PLANE);
+            const auto plane = planes->planes[i];
+            const auto p = ReadProperties(plane, DRM_MODE_OBJECT_PLANE);
+            const auto framebuffer = static_cast<std::uint32_t>(p.at("FB_ID"));
+            if (p.at("CRTC_ID") != scanout.crtc || !framebuffer) continue;
             const auto type = p.at("type");
             const int width = p.at("CRTC_W"), height = p.at("CRTC_H");
             if (width <= 0 || height <= 0 ||
                 p.at("SRC_W") != (static_cast<std::uint64_t>(width) << 16) ||
                 p.at("SRC_H") != (static_cast<std::uint64_t>(height) << 16)) return {};
             if (const auto rotation = p.find("rotation"); rotation != p.end() && rotation->second != DRM_MODE_ROTATE_0) return {};
-            Plane v{plane->plane_id, plane->fb_id, static_cast<std::int32_t>(p.at("CRTC_X")),
+            Plane v{plane, framebuffer, static_cast<std::int32_t>(p.at("CRTC_X")),
                 static_cast<std::int32_t>(p.at("CRTC_Y")), width, height,
                 static_cast<int>(p.at("SRC_X") >> 16), static_cast<int>(p.at("SRC_Y") >> 16)};
             if (type == DRM_PLANE_TYPE_PRIMARY && !scanout.primary.id && !v.x && !v.y &&
@@ -194,11 +188,14 @@ public:
         }
         scanout.supported = scanout.primary.id != 0;
         return scanout;
+    } catch (const std::out_of_range&) {
+        return {};
     }
 
-    bool Read(const Plane& plane, std::vector<std::uint8_t>& pixels, bool cursor) {
+    ReadResult Read(const Plane& plane, std::vector<std::uint8_t>& pixels, std::uint32_t crtc, bool cursor,
+        bool* packed = nullptr) {
         DrmPtr<drmModeFB2, drmModeFreeFB2> fb(drmModeGetFB2(fd_, plane.framebuffer), drmModeFreeFB2);
-        if (!fb) return false;
+        if (!fb) return ReadResult::unavailable;
         struct CloseHandles {
             int fd;
             const drmModeFB2& fb;
@@ -211,13 +208,16 @@ public:
                 }
             }
         } close_handles{fd_, *fb};
+        const auto format = fb->pixel_format;
+        const bool supported_format = cursor ? format == DRM_FORMAT_ARGB8888
+            : format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888 ||
+              format == DRM_FORMAT_XBGR8888 || format == DRM_FORMAT_ABGR8888;
         if (!fb->handles[0] || fb->width > kms::max_width || fb->height > kms::max_height || plane.source_x < 0 || plane.source_y < 0 ||
             static_cast<unsigned>(plane.source_x + plane.width) > fb->width ||
             static_cast<unsigned>(plane.source_y + plane.height) > fb->height ||
-            (cursor ? fb->pixel_format != DRM_FORMAT_ARGB8888
-                    : fb->pixel_format != DRM_FORMAT_XRGB8888 && fb->pixel_format != DRM_FORMAT_ARGB8888)) return false;
+            !supported_format) return ReadResult::unavailable;
         EGLint attributes[48]{EGL_WIDTH, static_cast<EGLint>(fb->width), EGL_HEIGHT, static_cast<EGLint>(fb->height),
-            EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(fb->pixel_format)};
+            EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(format)};
         constexpr EGLint keys[][5] = {
             {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT,
                 EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
@@ -234,7 +234,7 @@ public:
             ~CloseFds() { for (const int fd : fds) if (fd >= 0) close(fd); }
         } dma;
         for (unsigned i = 0; i < 4 && fb->pitches[i]; ++i) {
-            if (!fb->handles[i] || drmPrimeHandleToFD(fd_, fb->handles[i], DRM_CLOEXEC, &dma.fds[i])) return false;
+            if (!fb->handles[i] || drmPrimeHandleToFD(fd_, fb->handles[i], DRM_CLOEXEC, &dma.fds[i])) return ReadResult::unavailable;
             const EGLint values[]{dma.fds[i], static_cast<EGLint>(fb->offsets[i]), static_cast<EGLint>(fb->pitches[i]),
                 static_cast<EGLint>(fb->modifier), static_cast<EGLint>(fb->modifier >> 32)};
             const auto count = fb->flags & DRM_MODE_FB_MODIFIERS ? 5 : 3;
@@ -245,31 +245,69 @@ public:
         }
         attributes[used] = EGL_NONE;
         const auto image = create_image_(display_, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attributes);
-        if (image == EGL_NO_IMAGE_KHR) return false;
+        if (image == EGL_NO_IMAGE_KHR) return ReadResult::unavailable;
+        const bool nv12 = packed && fb->width == static_cast<unsigned>(plane.width) &&
+            fb->height == static_cast<unsigned>(plane.height) && nv12_.Prepare(plane.width, plane.height);
+        if (packed) *packed = nv12;
         glBindTexture(GL_TEXTURE_2D, texture_);
         bind_image_(GL_TEXTURE_2D, image);
-        glBindFramebuffer(GL_FRAMEBUFFER, target_);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0);
-        bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
-        if (ok) {
-            pixels.resize(std::size_t{static_cast<unsigned>(plane.width)} * plane.height * 4);
-            glReadPixels(plane.source_x, plane.source_y, plane.width, plane.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
-            ok = glGetError() == GL_NO_ERROR;
+        if (!nv12) {
+            glBindFramebuffer(GL_FRAMEBUFFER, target_);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0);
         }
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        auto result = ReadResult::unavailable;
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            const auto area = std::size_t{static_cast<unsigned>(plane.width)} * plane.height;
+            pixels.resize(nv12 ? area + area / 2 : area * 4);
+            // The imported buffer stays referenced through the synchronous
+            // read. Check that it is still on this CRTC before starting the
+            // copy, then let the display flip normally while the copy runs.
+            if (!cursor && !IsScanningOut(plane, crtc)) {
+                result = ReadResult::changed;
+            } else if (nv12) {
+                if (nv12_.Read(texture_, pixels.data())) result = ReadResult::captured;
+            } else {
+                glReadPixels(plane.source_x, plane.source_y, plane.width, plane.height, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+                if (glGetError() == GL_NO_ERROR) result = ReadResult::captured;
+            }
+        }
+        if (!nv12) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
         destroy_image_(display_, image);
-        return ok;
+        return result;
     }
 
-    bool StillCurrent(const Scanout& scanout) const {
-        DrmPtr<drmModePlane, drmModeFreePlane> plane(drmModeGetPlane(fd_, scanout.primary.id), drmModeFreePlane);
-        return plane && plane->crtc_id == scanout.crtc && plane->fb_id == scanout.primary.framebuffer;
+    bool IsScanningOut(const Plane& source, std::uint32_t crtc) const {
+        DrmPtr<drmModePlane, drmModeFreePlane> plane(drmModeGetPlane(fd_, source.id), drmModeFreePlane);
+        return plane && plane->crtc_id == crtc && plane->fb_id == source.framebuffer;
     }
 
 private:
+    using Properties = std::map<std::string_view, std::uint64_t>;
+
+    Properties ReadProperties(std::uint32_t id, std::uint32_t kind) {
+        DrmPtr<drmModeObjectProperties, drmModeFreeObjectProperties> properties(
+            drmModeObjectGetProperties(fd_, id, kind), drmModeFreeObjectProperties);
+        Properties result;
+        if (!properties) return result;
+        for (std::uint32_t i = 0; i < properties->count_props; ++i) {
+            const auto key = properties->props[i];
+            auto name = property_names_.find(key);
+            if (name == property_names_.end()) {
+                // Property metadata is static. The values are read on every query.
+                DrmPtr<drmModePropertyRes, drmModeFreeProperty> property(drmModeGetProperty(fd_, key), drmModeFreeProperty);
+                if (!property) return {};
+                name = property_names_.emplace(key, property->name).first;
+            }
+            result.emplace(name->second, properties->prop_values[i]);
+        }
+        return result;
+    }
+
     int fd_{-1};
     int render_fd_{-1};
     gbm_device* gbm_{};
+    std::map<std::uint32_t, std::string> property_names_;
+    kms::Nv12Readback nv12_;
     EGLContext context_{EGL_NO_CONTEXT};
     std::uint32_t connector_id_{};
     EGLDisplay display_{EGL_NO_DISPLAY};
@@ -298,19 +336,141 @@ void BlendCursor(std::vector<std::uint8_t>& frame, const std::vector<std::uint8_
     }
 }
 
-volatile std::sig_atomic_t stopping{};
-void StopHelper(int) { stopping = 1; }
+static_assert(std::atomic_bool::is_always_lock_free);
+std::atomic_bool stopping{};
+void StopHelper(int) { stopping.store(true, std::memory_order_relaxed); }
 
-int Run(int frames, int keys, unsigned uid, unsigned fps) {
+class KmsInput {
+public:
+    KmsInput(int frames, int keys, UinputInjector& input, const DesktopTarget& login)
+        : frames_(frames), keys_(keys), input_(input), login_(login), worker_([this] { Run(); }) {}
+
+    ~KmsInput() { shutdown(keys_, SHUT_RDWR); }
+
+    void SetDesktop(std::uint64_t epoch, bool unlocked) {
+        const std::lock_guard lock(mutex_);
+        if (!epoch) input_.ReleaseAll();
+        epoch_ = epoch;
+        unlocked_ = unlocked;
+    }
+
+    bool SeparateCursor() const { return separate_cursor_.load(); }
+    bool Closed() const { return closed_.load(); }
+
+private:
+    void Run() {
+        ProcessControls();
+        SetDesktop(0, false);
+        closed_.store(true);
+        shutdown(frames_, SHUT_RDWR);
+    }
+
+    void ProcessControls() {
+        auto login_check = Clock::now();
+        auto allow_wake = login_check;
+        bool unlocked = login_.unlocked;
+        while (true) {
+            const auto now = Clock::now();
+            if (now >= login_check) {
+                // Validate the console independently of capture, which can be
+                // blocked on GPU readback or the frame socket.
+                const auto active = ActiveUserDesktop();
+                if (!active || !active->SameLogin(login_)) return;
+                if (unlocked != active->unlocked) {
+                    unlocked = active->unlocked;
+                    const std::lock_guard lock(mutex_);
+                    input_.ReleaseAll();
+                }
+                login_check = Clock::now() + login_check_interval;
+            }
+
+            pollfd incoming{keys_, POLLIN, 0};
+            const auto timeout = std::chrono::ceil<std::chrono::milliseconds>(login_check - Clock::now()).count();
+            const int result = poll(&incoming, 1, static_cast<int>(std::max<decltype(timeout)>(0, timeout)));
+            if (!result || (result < 0 && errno == EINTR)) continue;
+            if (result < 0) return;
+            // Revalidate the login before applying input after a timed wait.
+            const auto received = Clock::now();
+            if (received >= login_check) continue;
+
+            kms::Control control;
+            std::array<std::uint8_t, sizeof(control) + kms::max_command_size> buffer;
+            const auto n = recv(keys_, buffer.data(), buffer.size(), MSG_TRUNC);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return;
+            const auto length = static_cast<std::size_t>(n);
+            if (length < sizeof(control) || length > buffer.size()) continue;
+            std::memcpy(&control, buffer.data(), sizeof(control));
+            const auto command = std::span(buffer).first(length).subspan(sizeof(control));
+            if ((control.kind == kms::ControlKind::command) != !command.empty()) continue;
+
+            const std::lock_guard lock(mutex_);
+            switch (control.kind) {
+            case kms::ControlKind::reset:
+                input_.ReleaseAll();
+                break;
+            case kms::ControlKind::wake:
+                if (!epoch_ && received >= allow_wake) {
+                    input_.WakeDisplay();
+                    allow_wake = received + 1s;
+                }
+                break;
+            case kms::ControlKind::input:
+                if (epoch_ && control.epoch == epoch_ && unlocked_ == unlocked) {
+                    if (const auto packet = DecodeInput(control.bytes);
+                        packet && packet->kind >= InputKind::move && packet->kind <= InputKind::key_up) {
+                        input_.Apply(*packet);
+                    }
+                }
+                break;
+            case kms::ControlKind::command:
+                if (epoch_ && control.epoch == epoch_ && unlocked_ == unlocked) {
+                    if (const auto decoded = DecodeInputCommand(command)) input_.ApplyCommand(*decoded);
+                }
+                break;
+            case kms::ControlKind::keyboard_locks:
+                if (epoch_ && control.epoch == epoch_ && unlocked_ && unlocked &&
+                    control.bytes[0] <= 1 && control.bytes[1] <= 1) {
+                    input_.SetKeyboardLocks(control.bytes[0] != 0, control.bytes[1] != 0);
+                }
+                break;
+            case kms::ControlKind::embed_cursor:
+                separate_cursor_.store(false);
+                break;
+            case kms::ControlKind::separate_cursor:
+                separate_cursor_.store(true);
+                break;
+            }
+        }
+    }
+
+    const int frames_;
+    const int keys_;
+    UinputInjector& input_;
+    const DesktopTarget& login_;
+    std::mutex mutex_;
+    std::uint64_t epoch_{};
+    bool unlocked_{};
+    std::atomic_bool separate_cursor_{};
+    std::atomic_bool closed_{};
+    std::jthread worker_;
+};
+
+int Run(int frames, int keys, unsigned uid, unsigned fps, std::string_view session) {
+    // Keep this thread's system bus connection alive across lock-state checks.
+    sd_bus* system_bus = nullptr;
+    sd_bus_default_system(&system_bus);
+    const std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(system_bus, sd_bus_unref);
     const auto original = ActiveUserDesktop();
-    if (!original || original->uid != uid || original->server != DisplayServer::wayland) return 3;
+    if (!original || original->uid != uid || original->server != DisplayServer::wayland ||
+        original->session_id != session) return 3;
     const auto display = FindDisplay();
     KmsCapture capture;
     if (!display || !capture.Open(*display)) {
         std::fputs("[kms] Expected one connected DRM display with a usable EGL render node\n", stderr);
         return 4;
     }
-    UinputInjector input;
+    UinputInjector input(true);
     if (!input.IsAvailable()) {
         std::fputs("[kms] Could not create the console keyboard and pointer\n", stderr);
         return 4;
@@ -323,19 +483,21 @@ int Run(int frames, int keys, unsigned uid, unsigned fps) {
     if (!kms::Write(frames, &greeting, sizeof(greeting))) return 0;
     std::fprintf(stderr, "[kms] Ready on %s (connector %u)\n", display->card.c_str(), display->connector);
 
+    KmsInput controls(frames, keys, input, *original);
     const auto tick = std::chrono::microseconds(1'000'000 / fps);
     std::vector<std::uint8_t> video, previous, cursor_pixels;
     bool unlocked = original->unlocked;
     std::uint64_t epoch = 1;
-    std::uint32_t wait_until_different{}, last_fb{}, last_crtc{};
-    int last_width{}, last_height{};
+    std::uint32_t wait_until_different{};
+    Scanout last_output;
     auto login_check = Clock::now();
     auto display_check = login_check + 1s;
-    auto allow_wake = login_check;
+    auto capture_deadline = login_check;
     bool has_frame{};
+    bool previous_local_cursor{};
     auto invalidate = [&] {
         if (!has_frame) return true;
-        input.ReleaseAll();
+        controls.SetDesktop(0, unlocked);
         has_frame = false;
         previous.clear();
         ++epoch;
@@ -343,8 +505,10 @@ int Run(int frames, int keys, unsigned uid, unsigned fps) {
         return kms::Write(frames, &empty, sizeof(empty));
     };
 
-    while (!stopping) {
+    while (!stopping.load(std::memory_order_relaxed) && !controls.Closed()) {
         const auto now = Clock::now();
+        capture_deadline += tick;
+        if (capture_deadline < now) capture_deadline = now + tick;
         if (now >= display_check) {
             const auto connected = FindDisplay();
             if (!connected || connected->card != display->card || connected->connector != display->connector) {
@@ -360,72 +524,51 @@ int Run(int frames, int keys, unsigned uid, unsigned fps) {
                 unlocked = active->unlocked;
                 if (!invalidate()) break;
                 // Wait for a scanout submitted after the lock transition.
-                wait_until_different = last_fb;
+                wait_until_different = last_output.primary.framebuffer;
                 std::fprintf(stderr, "[kms] Desktop session is %s\n", unlocked ? "unlocked" : "locked");
             }
-            login_check = now + 80ms;
+            login_check = now + login_check_interval;
         }
 
-        for (unsigned i = 0; i < 96; ++i) {
-            kms::Control control;
-            const auto n = recv(keys, &control, sizeof(control), MSG_DONTWAIT | MSG_TRUNC);
-            if (n == 0) return 0;
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) break;
-                return 0;
-            }
-            if (n != static_cast<ssize_t>(sizeof(control))) continue;
-            switch (control.kind) {
-            case kms::ControlKind::reset:
-                input.ReleaseAll();
-                break;
-            case kms::ControlKind::wake:
-                if (!has_frame && now >= allow_wake) {
-                    input.WakeDisplay();
-                    allow_wake = now + 1s;
-                }
-                break;
-            case kms::ControlKind::input:
-                if (has_frame && control.epoch == epoch) {
-                    if (const auto packet = DecodeInput(control.bytes);
-                        packet && packet->kind >= InputKind::move && packet->kind <= InputKind::key_up) {
-                        input.Apply(*packet);
-                    }
-                }
-                break;
-            }
-        }
-
-        Scanout scanout;
-        try { scanout = capture.Query(); }
-        catch (const std::out_of_range&) {}
+        const auto scanout = capture.Query();
         if (!scanout.supported) {
             if (!invalidate()) break;
         } else if (scanout.primary.framebuffer != wait_until_different) {
             const auto width = scanout.primary.width;
             const auto height = scanout.primary.height;
-            if (!capture.Read(scanout.primary, video, false)) {
-                if (capture.StillCurrent(scanout) && !invalidate()) break;
-                std::this_thread::sleep_until(now + tick);
+            // Leave a hardware cursor out of the video for viewers that draw it locally.
+            // Only the legacy composition path needs the BGRA pixels.
+            const bool local_cursor = scanout.cursor.id && controls.SeparateCursor();
+            bool nv12 = false;
+            const auto result = capture.Read(scanout.primary, video, scanout.crtc, false,
+                !scanout.cursor.id || local_cursor ? &nv12 : nullptr);
+            if (result != KmsCapture::ReadResult::captured) {
+                if (result == KmsCapture::ReadResult::unavailable &&
+                    capture.IsScanningOut(scanout.primary, scanout.crtc) && !invalidate()) break;
+                std::this_thread::sleep_until(capture_deadline);
                 continue;
             }
-            if (!capture.StillCurrent(scanout)) {
-                std::this_thread::sleep_until(now + tick);
+            const auto current = capture.Query();
+            // Revalidate protection and layout after the readback. The next
+            // framebuffer on the same output does not invalidate this sample.
+            if (!scanout.SameOutput(current)) {
+                if (!invalidate()) break;
+                std::this_thread::sleep_until(capture_deadline);
                 continue;
             }
-            if ((scanout.crtc != last_crtc || width != last_width || height != last_height) && !invalidate()) break;
+            if (!last_output.SameOutput(scanout) && !invalidate()) break;
             wait_until_different = 0;
-            last_crtc = scanout.crtc;
-            last_width = width;
-            last_height = height;
-            if (scanout.cursor.id && capture.Read(scanout.cursor, cursor_pixels, true)) {
+            if (scanout.cursor.id && !local_cursor &&
+                capture.Read(scanout.cursor, cursor_pixels, scanout.crtc, true) == KmsCapture::ReadResult::captured) {
                 BlendCursor(video, cursor_pixels, scanout.cursor, width, height);
             }
-            for (std::size_t i = 0; i < video.size(); i += 4) {
-                std::swap(video[i], video[i + 2]);
-                video[i + 3] = 255;
+            if (!nv12) {
+                for (std::size_t i = 0; i < video.size(); i += 4) {
+                    std::swap(video[i], video[i + 2]);
+                    video[i + 3] = 255;
+                }
             }
-            if (video != previous) {
+            if (local_cursor != previous_local_cursor || video != previous) {
                 const auto active = ActiveUserDesktop();
                 if (!active || !active->SameLogin(*original)) break;
                 if (active->unlocked != unlocked) {
@@ -433,16 +576,21 @@ int Run(int frames, int keys, unsigned uid, unsigned fps) {
                     login_check = now;
                     continue;
                 }
-                const kms::FrameHeader frame{kms::FrameKind::image, static_cast<std::uint32_t>(width),
-                    static_cast<std::uint32_t>(height), epoch};
+                const auto kind = nv12
+                    ? (local_cursor ? kms::FrameKind::nv12_image_with_local_cursor : kms::FrameKind::nv12_image)
+                    : (local_cursor ? kms::FrameKind::image_with_local_cursor : kms::FrameKind::image);
+                const kms::FrameHeader frame{kind, static_cast<std::uint32_t>(width),
+                    static_cast<std::uint32_t>(height), unlocked, epoch};
+                if (!has_frame) controls.SetDesktop(epoch, unlocked);
                 if (!kms::Write(frames, &frame, sizeof(frame)) ||
                     !kms::Write(frames, video.data(), video.size())) break;
                 has_frame = true;
+                previous_local_cursor = local_cursor;
                 video.swap(previous);
             }
-            last_fb = scanout.primary.framebuffer;
+            last_output = current;
         }
-        std::this_thread::sleep_until(now + tick);
+        std::this_thread::sleep_until(capture_deadline);
     }
     return 0;
 }
@@ -461,11 +609,11 @@ int main(int argc, char** argv) {
     using namespace p2premote::linux_host;
     if (geteuid() != 0) return 2;
     if (argc == 2 && std::string_view(argv[1]) == "--probe") return FindDisplay() ? 0 : 1;
-    if (argc != 5) return 2;
+    if (argc != 6) return 2;
     const int frames = Parse(argv[1]), keys = Parse(argv[2]), uid = Parse(argv[3]), fps = Parse(argv[4]);
     if (frames < 3 || keys < 3 || frames == keys || uid < 1 || fps < 5 || fps > 60) return 2;
     std::signal(SIGINT, StopHelper);
     std::signal(SIGTERM, StopHelper);
-    try { return Run(frames, keys, static_cast<unsigned>(uid), static_cast<unsigned>(fps)); }
+    try { return Run(frames, keys, static_cast<unsigned>(uid), static_cast<unsigned>(fps), argv[5]); }
     catch (const std::exception& e) { std::fprintf(stderr, "[kms] %s\n", e.what()); return 1; }
 }

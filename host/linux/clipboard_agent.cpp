@@ -50,8 +50,20 @@ std::optional<DesktopTarget> OwnDesktop() {
     const std::unique_ptr<char, decltype(&free)> session(id, free);
     uid_t owner{};
     unsigned vt{};
-    if (!id || sd_session_get_uid(id, &owner) < 0 || owner != uid ||
-        sd_session_get_vt(id, &vt) < 0 || !vt) return {};
+    if (!id || sd_session_get_uid(id, &owner) < 0 || owner != uid) return {};
+    char* type{};
+    if (sd_session_get_type(id, &type) < 0) return {};
+    const std::unique_ptr<char, decltype(&free)> session_type(type, free);
+    if (std::string_view(type) == "wayland") {
+        const auto active = ActiveUserDesktop();
+        const char* runtime = getenv("XDG_RUNTIME_DIR");
+        const char* wayland = getenv("WAYLAND_DISPLAY");
+        if (!active || active->server != DisplayServer::wayland || active->uid != uid ||
+            active->session_id != id || !runtime || active->runtime_dir != runtime ||
+            !wayland || !*wayland || display[0] != ':') return {};
+        return active;
+    }
+    if (std::string_view(type) != "x11" || sd_session_get_vt(id, &vt) < 0 || !vt) return {};
     char* value{};
     if (sd_session_get_display(id, &value) < 0) {
         const char* local_vt = getenv("XDG_VTNR");
@@ -90,8 +102,13 @@ int main(int argc, char** argv) {
     sigemptyset(&children.sa_mask);
     sigaction(SIGCHLD, &children, nullptr);
     std::list<AgentSession> agents;
-    unsigned vt{};
-    while (!stopping && sd_session_get_vt(desktop->session_id.c_str(), &vt) >= 0 && vt == desktop->vt) {
+    const auto login_exists = [&] {
+        const auto* id = desktop->session_id.c_str();
+        if (!desktop->vt) return sd_session_is_active(id) >= 0;
+        unsigned vt{};
+        return sd_session_get_vt(id, &vt) >= 0 && vt == desktop->vt;
+    };
+    while (!stopping && login_exists()) {
         std::erase_if(agents, [](const AgentSession& agent) {
             if (waitpid(agent.pid, nullptr, WNOHANG) != agent.pid) return false;
             cleanupExitedPluginClipboard(agent.pid);
@@ -135,6 +152,9 @@ int main(int argc, char** argv) {
             }
             SetPluginStagingSocket(handles[1]);
             const int rc = [&] {
+                // The compositor bridges its clipboard to XWayland, including
+                // selection changes while this windowless agent has no focus.
+                if (desktop->server == DisplayServer::wayland) qputenv("QT_QPA_PLATFORM", "xcb");
                 QApplication app(argc, argv);
                 return RunHostClipboardSession(app, fd);
             }();

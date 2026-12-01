@@ -34,6 +34,9 @@ struct HostServiceInfo {
     bool cloud_installed{};
     bool needs_cleanup{};
     bool cloud_online{};
+#if defined(Q_OS_LINUX)
+    bool hardware_encoding{};
+#endif
     bool operator==(const HostServiceInfo&) const = default;
 };
 
@@ -51,7 +54,12 @@ struct HostServiceConfig {
     int monitor_index{};
 };
 
-enum class HostConfigUpdate { install, lan, cloud, monitor, unattended, upgrade, port_forward };
+enum class HostConfigUpdate {
+    install, lan, cloud, monitor, unattended, upgrade, port_forward,
+#if defined(Q_OS_LINUX)
+    hardware_encoding,
+#endif
+};
 
 class HostServiceAdapter {
 public:

@@ -19,6 +19,8 @@ int UninstallHostServices();
 int ApplyLinuxSystemUpdate(std::string_view archive_path, std::string_view manifest_path);
 int ApplyDownloadedLinuxUpdate(std::string_view directory);
 int SetServicePortForward(bool enabled);
+int SetServiceHardwareEncoding(bool enabled);
+bool IsServiceHardwareEncodingEnabled() noexcept;
 int SetUnattended(bool enabled);
 bool IsUnattendedModeEnabled() noexcept;
 bool HostReceptionAllowed() noexcept;

@@ -13,15 +13,19 @@ namespace p2premote::linux_host::kms {
 inline constexpr unsigned max_width = 4096;
 inline constexpr unsigned max_height = 2160;
 
-enum class FrameKind : std::uint32_t { ready, unavailable, image };
+enum class FrameKind : std::uint32_t {
+    ready, unavailable, image, image_with_local_cursor, nv12_image, nv12_image_with_local_cursor,
+};
 struct FrameHeader {
     FrameKind kind{};
     std::uint32_t width{};
     std::uint32_t height{};
+    std::uint32_t unlocked{};
     std::uint64_t epoch{};
 };
 
-enum class ControlKind : std::uint32_t { reset, wake, input };
+enum class ControlKind : std::uint32_t { reset, wake, input, embed_cursor, separate_cursor, command, keyboard_locks };
+inline constexpr std::size_t max_command_size = 12 + 2 * input_text_limit;
 struct Control {
     ControlKind kind{};
     InputBytes bytes{};

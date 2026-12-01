@@ -133,8 +133,8 @@ void WakeMutterDisplay(std::uint32_t uid) {
 
 class KmsDesktopSession final : public DesktopSession, public InputSink {
 public:
-    KmsDesktopSession(int frames, int input, pid_t child, std::uint32_t uid)
-        : frames_fd_(frames), input_fd_(input), child_(child), uid_(uid) {}
+    KmsDesktopSession(int frames, int input, pid_t child, DesktopTarget login)
+        : frames_fd_(frames), input_fd_(input), child_(child), login_(std::move(login)) {}
     ~KmsDesktopSession() override { Stop(); }
 
     bool Start() override {
@@ -153,36 +153,68 @@ public:
 
     bool WaitForActivity(std::chrono::microseconds timeout, std::stop_token stop) override { return latest_.Wait(timeout, stop); }
     std::optional<VideoFrameView> AcquireLatestFrame() override { return latest_.Acquire(); }
-    bool IsFrameCurrent(const VideoFrameView& frame) const override { return epoch_.load() == frame.desktop_epoch; }
-    std::optional<CursorUpdate> PollCursor(bool) override { return {}; }
-    void MarkFrameSent() override {}
+    bool IsFrameCurrent(const VideoFrameView& frame) const override { return Epoch() == frame.desktop_epoch; }
+    void SetSeparateCursor(bool enabled) override {
+        Send({enabled ? kms::ControlKind::separate_cursor : kms::ControlKind::embed_cursor});
+    }
+    std::optional<CursorUpdate> PollCursor(bool force) override {
+        if (!submitted_epoch_ || submitted_epoch_ != Epoch()) return {};
+        if (!force && reported_local_cursor_ == submitted_local_cursor_) return {};
+        reported_local_cursor_ = submitted_local_cursor_;
+        // The DRM cursor plane does not provide a portable hotspot. Use the
+        // viewer's native arrow when the cursor was removed from the video.
+        return CursorUpdate{submitted_local_cursor_ ? "CA" : "C"};
+    }
+    void MarkFrameSent(const VideoFrameView& frame) override {
+        submitted_epoch_ = frame.desktop_epoch;
+        submitted_local_cursor_ = frame.local_cursor;
+    }
     DesktopSessionState State() const override {
         if (!alive_.load()) return DesktopSessionState::revoked;
-        return epoch_.load() ? DesktopSessionState::ready : DesktopSessionState::waiting_desktop;
+        return Epoch() ? DesktopSessionState::ready : DesktopSessionState::waiting_desktop;
     }
     DesktopTarget Target() const override {
-        return {DisplayServer::kms_console, uid_, {}, 0, {}, epoch_.load(), false};
+        const auto state = capture_state_.load();
+        return {DisplayServer::kms_console, login_.uid, {}, 0, {}, state >> 1, (state & 1) != 0};
     }
-    DesktopCapabilities Capabilities() const override { return {true, IsAvailable(), true, false}; }
+    const DesktopTarget* BoundLogin() const noexcept override { return &login_; }
+    DesktopCapabilities Capabilities() const override { return {true, IsAvailable(), false, true}; }
     InputSink* Input() noexcept override { return this; }
     std::string Describe() const override { return "DRM/KMS console"; }
     bool IsAvailable() const noexcept override { return alive_.load(); }
 
     void WakeDisplay() noexcept override {
-        if (epoch_.load()) return;
+        if (Epoch()) return;
         Send({kms::ControlKind::wake});
         wake_requested_.store(true);
     }
     void ReleaseAll() noexcept override { Send({kms::ControlKind::reset}); }
     void Apply(const InputPacket& packet) noexcept override {
-        Send({kms::ControlKind::input, EncodeInput(packet), epoch_.load()});
+        Send({kms::ControlKind::input, EncodeInput(packet), Epoch()});
     }
-    void ApplyCommand(const InputCommand&) noexcept override {}
+    void ApplyCommand(const InputCommand& command) noexcept override {
+        try {
+            auto bytes = EncodeInputCommand(command);
+            if (!bytes.empty()) Send({kms::ControlKind::command, {}, Epoch()}, bytes);
+        } catch (...) {}
+    }
+    void SetKeyboardLocks(bool caps, bool num) noexcept override {
+        const auto state = capture_state_.load();
+        if (state & 1) Send({kms::ControlKind::keyboard_locks, {caps, num}, state >> 1});
+    }
 
 private:
-    void Send(const kms::Control& control) noexcept {
-        const auto n = send(input_fd_.Get(), &control, sizeof(control), MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (n != static_cast<ssize_t>(sizeof(control))) shutdown(input_fd_.Get(), SHUT_RDWR);
+    std::uint64_t Epoch() const noexcept { return capture_state_.load() >> 1; }
+
+    void Send(kms::Control control, std::span<std::uint8_t> command = {}) noexcept {
+        iovec payload[]{{&control, sizeof(control)}, {command.data(), command.size()}};
+        msghdr message{};
+        message.msg_iov = payload;
+        message.msg_iovlen = command.empty() ? 1 : 2;
+        ssize_t n;
+        do { n = sendmsg(input_fd_.Get(), &message, MSG_DONTWAIT | MSG_NOSIGNAL); }
+        while (n < 0 && errno == EINTR);
+        if (n != static_cast<ssize_t>(sizeof(control) + command.size())) shutdown(input_fd_.Get(), SHUT_RDWR);
     }
 
     void ReadFrames() noexcept {
@@ -192,9 +224,9 @@ private:
             auto next_wake = std::chrono::steady_clock::now();
             for (;;) {
                 const auto now = std::chrono::steady_clock::now();
-                if (!epoch_.load() && now >= next_wake && wake_requested_.exchange(false)) {
+                if (!Epoch() && now >= next_wake && wake_requested_.exchange(false)) {
                     next_wake = now + 1s;
-                    WakeMutterDisplay(uid_);
+                    WakeMutterDisplay(login_.uid);
                 }
                 pollfd incoming{frames_fd_.Get(), POLLIN, 0};
                 const int result = poll(&incoming, 1, 100);
@@ -202,23 +234,34 @@ private:
                 kms::FrameHeader header;
                 if (result < 0 || !kms::Read(frames_fd_.Get(), &header, sizeof(header))) break;
                 if (header.kind == kms::FrameKind::unavailable) {
-                    epoch_.store(0);
+                    capture_state_.store(0);
                     latest_.Clear();
                     continue;
                 }
-                if (header.kind != kms::FrameKind::image || !header.epoch || header.width < 64 || header.height < 64 ||
-                    header.width > kms::max_width || header.height > kms::max_height) break;
-                auto storage = std::make_shared<std::vector<std::uint8_t>>(std::size_t{header.width} * header.height * 4);
+                const bool nv12 = header.kind == kms::FrameKind::nv12_image ||
+                    header.kind == kms::FrameKind::nv12_image_with_local_cursor;
+                const bool local_cursor = header.kind == kms::FrameKind::image_with_local_cursor ||
+                    header.kind == kms::FrameKind::nv12_image_with_local_cursor;
+                if ((!nv12 && !local_cursor && header.kind != kms::FrameKind::image) ||
+                    !header.epoch || (header.epoch >> 63) || header.unlocked > 1 ||
+                    header.width < 64 || header.height < 64 ||
+                    header.width > kms::max_width || header.height > kms::max_height ||
+                    (nv12 && ((header.width & 1) || (header.height & 1)))) break;
+                const auto luma_size = std::size_t{header.width} * header.height;
+                const auto payload_size = nv12 ? luma_size + luma_size / 2 : luma_size * 4;
+                auto storage = std::make_shared<std::vector<std::uint8_t>>(payload_size);
                 if (!kms::Read(frames_fd_.Get(), storage->data(), storage->size())) break;
                 const auto time = std::chrono::steady_clock::now().time_since_epoch();
                 wake_requested_.store(false);
-                epoch_.store(header.epoch);
-                latest_.Push({static_cast<int>(header.width), static_cast<int>(header.height), VideoPixelFormat::bgrx32,
-                    storage->data(), static_cast<int>(header.width) * 4, nullptr, 0, ++sequence,
-                    std::chrono::duration_cast<std::chrono::microseconds>(time).count(), storage, header.epoch});
+                capture_state_.store((header.epoch << 1) | header.unlocked);
+                const auto stride = static_cast<int>(header.width);
+                latest_.Push({stride, static_cast<int>(header.height), nv12 ? VideoPixelFormat::nv12 : VideoPixelFormat::bgrx32,
+                    storage->data(), nv12 ? stride : stride * 4, nv12 ? storage->data() + luma_size : nullptr,
+                    nv12 ? stride : 0, ++sequence,
+                    std::chrono::duration_cast<std::chrono::microseconds>(time).count(), storage, header.epoch, local_cursor, true});
             }
         } catch (...) {}
-        epoch_.store(0);
+        capture_state_.store(0);
         alive_.store(false);
         latest_.Clear();
         shutdown(input_fd_.Get(), SHUT_RDWR);
@@ -227,11 +270,15 @@ private:
     File frames_fd_;
     File input_fd_;
     pid_t child_;
-    std::uint32_t uid_;
-    std::atomic_uint64_t epoch_{};
+    const DesktopTarget login_;
+    // A single snapshot keeps the capture generation and lock state together.
+    std::atomic_uint64_t capture_state_{};
     std::atomic_bool alive_{true};
     std::atomic_bool wake_requested_{};
     LatestFrameSlot latest_;
+    std::uint64_t submitted_epoch_{};
+    bool submitted_local_cursor_{};
+    std::optional<bool> reported_local_cursor_;
     std::jthread worker_;
 };
 
@@ -282,7 +329,8 @@ std::unique_ptr<DesktopSession> OpenKmsDesktop(unsigned fps, bool system_service
     auto input_fd = std::to_string(input_child.Get());
     auto uid = std::to_string(target->uid);
     auto rate = std::to_string(fps);
-    char* args[]{name, frames_fd.data(), input_fd.data(), uid.data(), rate.data(), nullptr};
+    auto session = target->session_id;
+    char* args[]{name, frames_fd.data(), input_fd.data(), uid.data(), rate.data(), session.data(), nullptr};
     const auto parent = getpid();
     const pid_t child = fork();
     if (child == 0) {
@@ -293,7 +341,7 @@ std::unique_ptr<DesktopSession> OpenKmsDesktop(unsigned fps, bool system_service
     close(frame_child.Release());
     close(input_child.Release());
 
-    auto desktop = std::make_unique<KmsDesktopSession>(frame_parent.Release(), input_parent.Release(), child, target->uid);
+    auto desktop = std::make_unique<KmsDesktopSession>(frame_parent.Release(), input_parent.Release(), child, *target);
     pollfd ready{frames[0], POLLIN, 0};
     kms::FrameHeader greeting;
     if (poll(&ready, 1, 5000) <= 0 || !kms::Read(frames[0], &greeting, sizeof(greeting)) ||

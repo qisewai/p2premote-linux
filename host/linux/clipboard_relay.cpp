@@ -15,21 +15,24 @@ namespace {
 
 class ClipboardRelay final : public ClipboardBridge {
 public:
-    ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect);
+    ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect,
+        SetKeyboardLocks set_keyboard_locks);
     void Receive(std::string_view bytes) override;
 
 private:
     void Run(std::stop_token stop, const Allowed& allowed, const CaptureTarget& capture, const Send& send,
-        const FindLogin& find_login, const ConnectAgent& connect);
+        const FindLogin& find_login, const ConnectAgent& connect, const SetKeyboardLocks& set_keyboard_locks);
     UserBridgeQueue pending_;
     std::atomic_bool overflow_{};
     std::jthread worker_;
 };
 
-ClipboardRelay::ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect)
+ClipboardRelay::ClipboardRelay(Allowed allowed, CaptureTarget capture, Send send, FindLogin find_login, ConnectAgent connect,
+    SetKeyboardLocks set_keyboard_locks)
     : worker_([this, allowed = std::move(allowed), capture = std::move(capture), send = std::move(send),
-        find_login = std::move(find_login), connect = std::move(connect)](std::stop_token stop) {
-        try { Run(stop, allowed, capture, send, find_login, connect); } catch (...) {}
+        find_login = std::move(find_login), connect = std::move(connect),
+        set_keyboard_locks = std::move(set_keyboard_locks)](std::stop_token stop) {
+        try { Run(stop, allowed, capture, send, find_login, connect, set_keyboard_locks); } catch (...) {}
     }) {}
 
 void ClipboardRelay::Receive(std::string_view bytes) {
@@ -40,7 +43,7 @@ void ClipboardRelay::Receive(std::string_view bytes) {
 }
 
 void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const CaptureTarget& capture, const Send& send,
-    const FindLogin& find_login, const ConnectAgent& connect) {
+    const FindLogin& find_login, const ConnectAgent& connect, const SetKeyboardLocks& set_keyboard_locks) {
     using namespace std::chrono_literals;
     using Clock = std::chrono::steady_clock;
     using Error = UserBridgeError;
@@ -162,6 +165,15 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
 
             if (unavailable) {
                 if (IsUserBridgeRequest(*packet)) replies.Add(packet->id, *unavailable);
+            } else if (set_keyboard_locks && packet->id == "keyboard-sync" && packet->type == "state") {
+                // A Wayland compositor owns the seat's lock state. The
+                // XWayland clipboard agent still handles plugin negotiation.
+                const auto state = packet->payload;
+                if (state.size() == 3 && (state[0] == '0' || state[0] == '1') &&
+                    (state[1] == '0' || state[1] == '1') &&
+                    (state[2] == '0' || state[2] == '1' || state[2] == '-')) {
+                    set_keyboard_locks(state[0] == '1', state[1] == '1');
+                }
             } else if (!write(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, *request))) {
                 break;
             }
@@ -180,7 +192,7 @@ void ClipboardRelay::Run(std::stop_token stop, const Allowed& allowed, const Cap
 
 std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::Allowed allowed,
     ClipboardBridge::CaptureTarget capture, ClipboardBridge::Send send,
-    ClipboardBridge::FindLogin find_login, ClipboardBridge::ConnectAgent connect) {
+    ClipboardBridge::FindLogin find_login, ClipboardBridge::ConnectAgent connect, ClipboardBridge::SetKeyboardLocks set_keyboard_locks) {
     if (!connect) {
         std::error_code error;
         const auto exe = std::filesystem::read_symlink("/proc/self/exe", error);
@@ -194,7 +206,7 @@ std::unique_ptr<ClipboardBridge> CreateClipboardBridge(ClipboardBridge::Allowed 
         };
     }
     return std::make_unique<ClipboardRelay>(std::move(allowed), std::move(capture), std::move(send),
-        std::move(find_login), std::move(connect));
+        std::move(find_login), std::move(connect), std::move(set_keyboard_locks));
 }
 
 } // namespace p2premote::linux_host

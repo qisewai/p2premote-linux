@@ -15,7 +15,7 @@ public:
     std::optional<VideoFrameView> AcquireLatestFrame() override { return capture_.GrabFrame(); }
     bool IsFrameCurrent(const VideoFrameView& frame) const override { return capture_.IsFrameCurrent(frame); }
     std::optional<CursorUpdate> PollCursor(bool force) override { return capture_.PollCursor(force); }
-    void MarkFrameSent() override { capture_.MarkFrameSent(); }
+    void MarkFrameSent(const VideoFrameView&) override { capture_.MarkFrameSent(); }
     DesktopSessionState State() const override;
     DesktopTarget Target() const override { return capture_.ActiveTarget(); }
     DesktopCapabilities Capabilities() const override;

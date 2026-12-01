@@ -2,6 +2,7 @@
 
 #include "input_backend.h"
 
+#include <bitset>
 #include <cstdint>
 #include <linux/input-event-codes.h>
 #include <p2premote/input_state.h>
@@ -10,7 +11,7 @@ namespace p2premote::linux_host {
 
 class UinputInjector final : public InputSink {
 public:
-    UinputInjector();
+    explicit UinputInjector(bool keyboard_feedback = false);
     ~UinputInjector() override;
 
     UinputInjector(const UinputInjector&) = delete;
@@ -28,12 +29,13 @@ public:
 
     // Applies a shortcut or text InputCommand (used by shortcut-macros plugin).
     void ApplyCommand(const InputCommand& command) noexcept override;
+    void SetKeyboardLocks(bool caps, bool num) noexcept override;
 
     // Releases all currently held keys and mouse buttons.
     void ReleaseAll() noexcept override;
 
 private:
-    bool CreateKeyboard();
+    bool CreateKeyboard(bool keyboard_feedback);
     bool CreateMouse();
     void Emit(int fd, std::uint16_t type, std::uint16_t code, std::int32_t value) noexcept;
     void Sync(int fd) noexcept;
@@ -42,6 +44,7 @@ private:
     int mouse_fd_{-1};
     int wheel_accum_{};
     PressedInput<KEY_CNT, BTN_TASK + 1> pressed_;
+    std::bitset<LED_CNT> keyboard_leds_;
 };
 
 } // namespace p2premote::linux_host

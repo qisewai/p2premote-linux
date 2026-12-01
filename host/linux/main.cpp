@@ -34,7 +34,8 @@ std::string DefaultHostname() {
 
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " --code <6-32 chars> [--port 27887] [--fps 30] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms] [--probe]\n"
+              << " --code <6-32 chars> [--port 27887] [--fps " << p2premote::linux_host::kDefaultHostFps
+              << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms] [--probe]\n"
               << "  Environment fallback: P2PREMOTE_ACCESS_CODE\n";
 }
 
@@ -55,6 +56,8 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--capture-desktop-audio") return RunDesktopAudioCapture();
     if (argc == 2 && std::string_view(argv[1]) == "--enable-port-forward") return SetServicePortForward(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-port-forward") return SetServicePortForward(false);
+    if (argc == 2 && std::string_view(argv[1]) == "--enable-hardware-encoding") return SetServiceHardwareEncoding(true);
+    if (argc == 2 && std::string_view(argv[1]) == "--disable-hardware-encoding") return SetServiceHardwareEncoding(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-service") return ManageHostService(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-service") return ManageHostService(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-cloud-service") {
@@ -187,8 +190,8 @@ int main(int argc, char** argv) {
               << cfg.fps << ", max_height=" << cfg.max_height << ")\n" << std::flush;
 
     while (!g_stop.load(std::memory_order_acquire)) {
-        if (cfg.backend == BackendPreference::kms && session->DesktopRevoked()) {
-            std::cerr << "[kms] The console helper exited or the active login changed\n";
+        if (session->DesktopRevoked()) {
+            std::cerr << "[host] Desktop sharing ended (" << BackendName(cfg.backend) << ")\n";
             return 1;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(250));

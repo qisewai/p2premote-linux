@@ -2,6 +2,7 @@
 #include "../qt/service_control.h"
 #include "appimage.h"
 
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -87,6 +88,9 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     info.needs_cleanup |= !marker && (unit->enabled || active);
     info.installed = marker || info.needs_cleanup;
     info.unattended = marker && QFileInfo::exists(QStringLiteral("/etc/p2premote/host.unattended"));
+    const QFileInfo hardware_encoding(QStringLiteral("/etc/p2premote/host.hardware-encoding"));
+    info.hardware_encoding = marker && hardware_encoding.isFile() && !hardware_encoding.isSymLink() &&
+        hardware_encoding.ownerId() == 0 && !(hardware_encoding.permissions() & (QFile::WriteGroup | QFile::WriteOther));
     info.enabled = unit->enabled;
     info.cloud_installed = unit->installed;
     info.running = active;
@@ -262,6 +266,9 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
         break;
     case HostConfigUpdate::port_forward:
         command = enabled ? QStringLiteral("--enable-port-forward") : QStringLiteral("--disable-port-forward");
+        break;
+    case HostConfigUpdate::hardware_encoding:
+        command = enabled ? QStringLiteral("--enable-hardware-encoding") : QStringLiteral("--disable-hardware-encoding");
         break;
     case HostConfigUpdate::lan:
         command = enabled ? QStringLiteral("--enable-service") : QStringLiteral("--disable-service");

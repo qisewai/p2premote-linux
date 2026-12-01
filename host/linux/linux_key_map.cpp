@@ -127,4 +127,23 @@ std::uint16_t WindowsVkToLinuxKey(std::uint16_t vk) noexcept {
     }
 }
 
+LinuxTextKey TextUnitToLinuxKey(std::uint16_t unit) noexcept {
+    if (unit >= 'a' && unit <= 'z') return {WindowsVkToLinuxKey(unit - 'a' + 'A'), false};
+    if (unit >= 'A' && unit <= 'Z') return {WindowsVkToLinuxKey(unit), true};
+    if (unit >= '0' && unit <= '9') return {WindowsVkToLinuxKey(unit), false};
+    switch (unit) {
+    case ' ': return {KEY_SPACE, false};
+    case '\n':
+    case '\r': return {KEY_ENTER, false};
+    case '\t': return {KEY_TAB, false};
+    case '-': return {KEY_MINUS, false};
+    case '_': return {KEY_MINUS, true};
+    case '.': return {KEY_DOT, false};
+    case ',': return {KEY_COMMA, false};
+    case '/': return {KEY_SLASH, false};
+    case ':': return {KEY_SEMICOLON, true};
+    default: return {};
+    }
+}
+
 } // namespace p2premote::linux_host

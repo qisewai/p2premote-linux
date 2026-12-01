@@ -26,6 +26,7 @@ patches=(
     "$tools_dir/DesktopSettledKeyframeLinux.patch"
     "$tools_dir/DesktopQualityFirstStartup.patch"
     "$tools_dir/LinuxFastIce.patch"
+    "$tools_dir/LinuxVaapiEncoder.patch"
 )
 
 mkdir -p -- "$source_dir" "$prefix/include" "$prefix/lib"
@@ -63,7 +64,7 @@ export P2PREMOTE_LINUX_MINIRTC_TARGET="$tools_dir/linux-target.lua"
 export P2PREMOTE_LINUX_MINIRTC_OUTPUT="$source_dir/build/p2premote"
 library="$P2PREMOTE_LINUX_MINIRTC_OUTPUT/libp2premote_minirtc.so"
 export_list="$P2PREMOTE_LINUX_MINIRTC_OUTPUT/exports.sha256"
-fingerprint=$(sha256sum "$tools_dir/linux-exports.map" "$tools_dir/linux_h264.h" "$tools_dir/linux_h264.cpp" "$P2PREMOTE_LINUX_MINIRTC_TARGET" "${patches[@]}")
+fingerprint=$(sha256sum "$tools_dir/linux-exports.map" "$tools_dir/linux_h264.h" "$tools_dir/linux_h264.cpp" "$tools_dir/linux_h264_encoder.cpp" "$P2PREMOTE_LINUX_MINIRTC_TARGET" "${patches[@]}")
 if [[ ! -f "$export_list" ]] || [[ $(<"$export_list") != "$fingerprint" ]]; then
     rm -f -- "$library"
 fi

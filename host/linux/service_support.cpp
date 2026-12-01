@@ -39,6 +39,7 @@ constexpr char systemd_directory[] = "/etc/systemd/system";
 constexpr char enabled_marker[] = "host.enabled";
 constexpr char changing_marker[] = "host.inactive";
 constexpr char unattended_marker[] = "host.unattended";
+constexpr char hardware_encoding_marker[] = "host.hardware-encoding";
 constexpr char config_name[] = "host.conf";
 constexpr char service_name[] = "p2premote-host.service";
 constexpr std::size_t max_config_size = 40;
@@ -395,6 +396,26 @@ int SetServicePortForward(bool enabled) {
     return ok ? 0 : 1;
 }
 
+int SetServiceHardwareEncoding(bool enabled) {
+    if (geteuid() != 0) return 1;
+    const Fd lock(LockServiceChanges());
+    const Fd config(open(config_directory, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    if (lock.get() < 0 || !TrustedDirectory(config.get()) ||
+        faccessat(config.get(), changing_marker, F_OK, 0) == 0 ||
+        faccessat(config.get(), enabled_marker, F_OK, 0) != 0) return 1;
+    const bool ok = enabled ? WriteFileAtomic(config.get(), config_directory, hardware_encoding_marker, "1\n", 0644)
+                            : RemoveFile(config.get(), hardware_encoding_marker);
+    return ok ? 0 : 1;
+}
+
+bool IsServiceHardwareEncodingEnabled() noexcept {
+    const Fd config(open(config_directory, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+    struct stat marker{};
+    return TrustedDirectory(config.get()) &&
+        fstatat(config.get(), hardware_encoding_marker, &marker, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISREG(marker.st_mode) && marker.st_uid == 0 && (marker.st_mode & 0022) == 0;
+}
+
 int SetUnattended(bool enabled) {
     if (geteuid() != 0) return 1;
     const Fd lock(LockServiceChanges());
@@ -430,7 +451,8 @@ int UninstallHostServices() {
     if (!Systemctl(nullptr, "daemon-reload")) return 1;
 
     if (config.get() < 0) return 0;
-    for (auto name : {"port-forward.disabled", unattended_marker, config_name, cloud_config_name, enabled_marker, changing_marker}) {
+    for (auto name : {"port-forward.disabled", unattended_marker, hardware_encoding_marker,
+             config_name, cloud_config_name, enabled_marker, changing_marker}) {
         if (!RemoveFile(config.get(), name)) return 1;
     }
     // Preserve any unrelated administrator-owned files.

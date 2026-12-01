@@ -23,13 +23,15 @@
 
 namespace p2premote::linux_host {
 
+inline constexpr unsigned kDefaultHostFps = 60;
+
 struct HostConfig {
     bool system_service{};
     std::string access_code;
     std::string display_name;
     std::uint16_t port{kDefaultLanPort};
     std::uint16_t discovery_port{kDefaultDiscoveryPort};
-    unsigned fps{30};
+    unsigned fps{kDefaultHostFps};
     int max_height{1080};
     std::string log_dir;
     BackendPreference backend{BackendPreference::automatic};

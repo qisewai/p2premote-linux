@@ -22,10 +22,11 @@ public:
     std::optional<VideoFrameView> AcquireLatestFrame() override;
     bool IsFrameCurrent(const VideoFrameView& frame) const override;
     std::optional<CursorUpdate> PollCursor(bool) override { return {}; }
-    void MarkFrameSent() override {}
+    void MarkFrameSent(const VideoFrameView&) override {}
     DesktopSessionState State() const override { return state_.load(std::memory_order_acquire); }
     DesktopTarget Target() const override;
-    DesktopCapabilities Capabilities() const override { return {true, IsAvailable(), true, false}; }
+    const DesktopTarget* BoundLogin() const noexcept override { return &target_; }
+    DesktopCapabilities Capabilities() const override { return {true, IsAvailable(), true, true}; }
     InputSink* Input() noexcept override { return this; }
     std::string Describe() const override { return "Wayland Portal + PipeWire"; }
 
