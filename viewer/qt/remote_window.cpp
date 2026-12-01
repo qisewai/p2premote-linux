@@ -715,8 +715,8 @@ private:
     std::map<QString, std::pair<QJsonObject, std::optional<bool>>> overlay_configs_;
 };
 
-RemoteWindow::RemoteWindow(QWidget* parent)
-    : QWidget(parent, Qt::Window | Qt::FramelessWindowHint) {
+RemoteWindow::RemoteWindow()
+    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint) {
     setAttribute(Qt::WA_DeleteOnClose);
     setObjectName(QStringLiteral("remoteWindow"));
     setWindowTitle(QStringLiteral("P2P Remote"));
@@ -831,14 +831,7 @@ RemoteWindow::RemoteWindow(QWidget* parent)
     connect(tabs_, &QTabBar::currentChanged, this, &RemoteWindow::onTabChanged);
     connect(tabs_, &QTabBar::tabCloseRequested, this, &RemoteWindow::closeTab);
     connect(tabs_, &QTabBar::tabMoved, this, &RemoteWindow::onTabMoved);
-    connect(add_tab_, &QPushButton::clicked, this, [this] {
-        if (auto* owner = parentWidget()) {
-            if (owner->isMinimized()) owner->showNormal();
-            else owner->show();
-            owner->raise();
-            owner->activateWindow();
-        }
-    });
+    connect(add_tab_, &QPushButton::clicked, this, &RemoteWindow::addTabRequested);
     connect(control_center_, &QPushButton::clicked, this, &RemoteWindow::showControlCenterMenu);
     connect(exit_fullscreen_, &QPushButton::clicked, this, &RemoteWindow::toggleFullscreen);
     connect(win_min_, &QAbstractButton::clicked, this, [this] { minimizeFramelessWindow(this); });

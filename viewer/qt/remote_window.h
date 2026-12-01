@@ -27,13 +27,14 @@ class RemoteWindow final : public QWidget {
     Q_OBJECT
 
 public:
-    explicit RemoteWindow(QWidget* parent = nullptr);
+    RemoteWindow();
     ~RemoteWindow() override;
 
     void showSession(DeviceSession* session);
     void closeCloudTabs();
 
 signals:
+    void addTabRequested();
     void closing();
 
 protected:

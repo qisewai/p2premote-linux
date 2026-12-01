@@ -2357,7 +2357,8 @@ void AccountWindow::connectSelectedDevice(DeviceAction action) {
 
 void AccountWindow::showDesktop(DeviceSession* session) {
     if (!viewer_) {
-        viewer_ = new RemoteWindow(this);
+        viewer_ = new RemoteWindow;
+        connect(viewer_, &RemoteWindow::addTabRequested, this, &AccountWindow::restore);
         connect(viewer_, &RemoteWindow::closing, this, [this] { viewer_.clear(); });
     }
     viewer_->showSession(session);
