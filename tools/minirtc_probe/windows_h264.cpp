@@ -242,7 +242,9 @@ public:
     }
     int ForceIdrForDesktopRefresh() override {
         if (software_) return software_->ForceIdrForDesktopRefresh();
-        force_idr_ = true;
+        if (config_.init_bitrate < DesktopVideoProfile::kHighBitrateThresholdBps) return -1;
+        // Some MFTs spend the depleted motion buffer on a forced IDR, then
+        // quantize the settled picture heavily. Start a fresh rate controller.
         refresh_idr_pending_ = true;
         return 0;
     }
@@ -319,7 +321,6 @@ private:
         waiter_ = nullptr;
         using_vbr_ = false;
         has_encoded_frame_ = false;
-        refresh_idr_pending_ = false;
     }
 
     int StartSoftware() {
@@ -410,46 +411,27 @@ private:
     }
 
     void EncodeHardware(const RawFrame& raw, const std::function<int(const EncodedFrame&)>& output) {
-        if (raw.Width() != width_ || raw.Height() != height_) Open(raw.Width(), raw.Height());
+        const bool refresh = std::exchange(refresh_idr_pending_, false);
+        if (refresh || raw.Width() != width_ || raw.Height() != height_) {
+            Open(raw.Width(), raw.Height());
+        }
+        if (refresh) {
+            last_capture_us_ = 0;
+            previous_sparse_ = false;
+        }
         const auto captured = raw.CapturedTimestamp();
         const int64_t fps = std::clamp(config_.max_frame_rate, 1, 60);
         const int64_t frame_us = 1'000'000 / fps;
         const int64_t delta_us = (last_capture_us_ > 0 && captured > last_capture_us_)
             ? (captured - last_capture_us_) : frame_us;
-        int64_t duration_us = delta_us <= frame_us * 3 / 2 ? frame_us
-            : std::clamp<int64_t>(delta_us, frame_us, DesktopVideoProfile::kRefreshHardwareMaxDurationUs);
+        const int64_t duration_us = delta_us <= frame_us * 3 / 2 ? frame_us
+            : std::clamp<int64_t>(delta_us, frame_us, DesktopVideoProfile::kMaxHardwareSampleDurationUs);
         const bool sparse = last_capture_us_ > 0 && captured - last_capture_us_ >= 250'000;
         if (refresh_static_ && sparse && previous_sparse_) force_idr_ = true;
         last_capture_us_ = captured;
         previous_sparse_ = sparse;
-        const bool refresh_idr = std::exchange(refresh_idr_pending_, false);
-        if (refresh_idr) force_idr_ = true;
-        if (std::exchange(force_idr_, false) && !SetNumber(api_.get(), CODECAPI_AVEncVideoForceKeyFrame, 1)) Open(width_, height_);
-        struct RefreshRestore {
-            const WindowsEncoder* encoder;
-            bool active{};
-            ~RefreshRestore() {
-                if (active && encoder && encoder->api_) {
-                    encoder->ApplyDesktopBitrate(encoder->api_.get(), encoder->config_.init_bitrate);
-                    SetNumber(encoder->api_.get(), CODECAPI_AVEncVideoMaxQP,
-                        static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
-                }
-            }
-        } refresh_restore{this, false};
-        if (refresh_idr && config_.init_bitrate > 0) {
-            const int boost_percent = config_.init_bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
-                ? DesktopVideoProfile::kRefreshHardwareBitratePercent
-                : DesktopVideoProfile::kPeakBitratePercent;
-            const int boosted = static_cast<int>(std::min<int64_t>(MaxBitrate(),
-                static_cast<int64_t>(config_.init_bitrate) * boost_percent / 100));
-            const int refresh_max_qp = config_.init_bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
-                ? DesktopVideoProfile::kRefreshMaxQp
-                : DesktopVideoProfile::kMaxQp;
-            ApplyDesktopBitrate(api_.get(), boosted);
-            SetNumber(api_.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(refresh_max_qp));
-            duration_us = DesktopVideoProfile::kRefreshHardwareMaxDurationUs;
-            refresh_restore.active = true;
-        }
+        if (std::exchange(force_idr_, false) && !refresh &&
+            !SetNumber(api_.get(), CODECAPI_AVEncVideoForceKeyFrame, 1)) Open(width_, height_);
         const auto* native = raw.NativeFrame();
         com_ptr<ID3D11Texture2D> uploaded;
         ID3D11Texture2D* texture{};
@@ -483,11 +465,6 @@ private:
         com_ptr<IMFSample> sample;
         check_hresult(transform_->Pull(sample));
         has_encoded_frame_ = true;
-        refresh_restore.active = false;
-        if (refresh_idr && config_.init_bitrate > 0) {
-            ApplyDesktopBitrate(api_.get(), config_.init_bitrate);
-            SetNumber(api_.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
-        }
         winrt::check_pointer(sample.get());
         com_ptr<IMFMediaBuffer> bytes;
         check_hresult(sample->ConvertToContiguousBuffer(bytes.put()));

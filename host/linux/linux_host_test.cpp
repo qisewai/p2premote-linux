@@ -263,75 +263,115 @@ void CheckKmsScanout() {
 void CheckVideoCadence() {
     using namespace p2premote::linux_host;
     using namespace std::chrono_literals;
-    VideoFrameCadence cadence;
+    VideoFrameCadence cadence{true};
     auto now = VideoFrameCadence::Clock::time_point{};
     std::uint8_t pixels[16]{};
     VideoFrameView frame{2, 2, VideoPixelFormat::bgra32, pixels, 8, nullptr, 0, 0, 0, {}};
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::convert);
     // Retry a prepared frame immediately if send_video did not accept it.
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
-    cadence.Submitted(now);
-    for (int i = 0; i < 8; ++i) {
-        Check(cadence.Next(frame, 2, 2, now + 39ms) == FrameSubmission::skip);
-        now += 40ms;
-        Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
-        cadence.Submitted(now);
-    }
-    Check(cadence.Next(frame, 2, 2, now + 899ms) == FrameSubmission::skip);
-    now += 900ms;
-    Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
-    cadence.Submitted(now);
+    cadence.Submitted();
+    Check(cadence.Next(frame, 2, 2, now + 59ms) == FrameSubmission::skip);
+    Check(cadence.Next(frame, 2, 2, now + 60ms) == FrameSubmission::repeat);
+    const auto first = cadence.TakeRefinement(now + 60ms);
+    Check(first && first->attempt == 1 && !first->allow_keyframe &&
+        !first->allow_for_high_compression && first->remaining_ms == 190);
+    Check(cadence.Next(frame, 2, 2, now + 119ms) == FrameSubmission::skip);
+    Check(cadence.Next(frame, 2, 2, now + 120ms) == FrameSubmission::repeat);
+    const auto second = cadence.TakeRefinement(now + 120ms);
+    Check(second && second->attempt == 2 && second->allow_keyframe &&
+        !second->allow_for_high_compression && second->remaining_ms == 130);
+    Check(cadence.Next(frame, 2, 2, now + 2s) == FrameSubmission::skip);
+    now += 2s;
     pixels[4] = 255;
     Check(cadence.Next(frame, 2, 2, now + 33ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 33ms);
+    cadence.Submitted();
     Check(cadence.Next(frame, 4, 4, now + 66ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 66ms);
+    cadence.Submitted();
     cadence.Reset();
     Check(cadence.Next(frame, 4, 4, now + 67ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 67ms);
+    cadence.Submitted();
     Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::skip);
     // A cursor mode change must reach the viewer even with identical video pixels.
     frame.local_cursor = true;
     Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 68ms);
+    cadence.Submitted();
     Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::skip);
     frame.local_cursor = false;
     Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 69ms);
+    cadence.Submitted();
     frame.tracks_changes = true;
     frame.sequence = 1;
     Check(cadence.Next(frame, 4, 4, now + 70ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 70ms);
+    cadence.Submitted();
     Check(cadence.Next(frame, 4, 4, now + 71ms) == FrameSubmission::skip);
     ++frame.sequence;
     Check(cadence.Next(frame, 4, 4, now + 72ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 72ms);
+    cadence.Submitted();
     ++frame.desktop_epoch;
     Check(cadence.Next(frame, 4, 4, now + 73ms) == FrameSubmission::convert);
 
-    p2premote::DesktopRefreshCadence isolated_update;
+    p2premote::DesktopRefreshCadence isolated_update{true};
     isolated_update.SubmitCapture(now, false);
-    Check(!isolated_update.Refining() && !isolated_update.RepeatDue(now + 40ms));
-    Check(isolated_update.RepeatDue(now + 900ms));
-    isolated_update.SubmitCapture(now + 500ms, true);
-    Check(!isolated_update.KeyframeDue(now + 750ms));
+    Check(!isolated_update.NextWake() && !isolated_update.RepeatDue(now + 900ms));
+    isolated_update.SubmitCapture(now + 1s, true);
+    Check(isolated_update.TakeRepeat(now + 1060ms).value().attempt == 1);
+    const auto second_small = isolated_update.TakeRepeat(now + 1120ms);
+    Check(second_small && second_small->attempt == 2 && !second_small->allow_keyframe &&
+        second_small->allow_for_high_compression);
 
-    p2premote::DesktopRefreshCadence large_single_update;
-    large_single_update.SubmitCapture(now, true, true);
-    Check(!large_single_update.KeyframeDue(now + 99ms));
-    Check(large_single_update.KeyframeDue(now + 100ms));
+    p2premote::DesktopRefreshCadence motion{true};
+    motion.SubmitCapture(now, true, true);
+    Check(motion.TakeRepeat(now + 60ms).value().attempt == 1);
+    motion.SubmitCapture(now + 100ms, true);
+    Check(!motion.TakeRepeat(now + 120ms)); // New motion cancels the earlier second attempt.
+    motion.SubmitCapture(now + 150ms, false);
+    Check(motion.TakeRepeat(now + 160ms).value().attempt == 1);
+    const auto second_after_motion = motion.TakeRepeat(now + 220ms);
+    Check(second_after_motion && second_after_motion->attempt == 2 && second_after_motion->allow_keyframe);
+    motion.SubmitCapture(now + 1s, true, true);
+    Check(!motion.TakeRepeat(now + 1250ms));
+    Check(!motion.NextWake() && !motion.RepeatDue(now + 2s));
 
-    p2premote::DesktopRefreshCadence motion;
-    motion.SubmitCapture(now, true);
-    motion.SubmitCapture(now + 50ms, true);
-    Check(!motion.KeyframeDue(now + 149ms));
-    motion.SubmitCapture(now + 140ms, true);
-    Check(!motion.KeyframeDue(now + 200ms));
-    Check(motion.KeyframeDue(now + 240ms));
-    motion.SubmitRepeat(now + 240ms);
-    Check(!motion.KeyframeDue(now + 1s));
-    motion.SubmitCapture(now + 1s, true);
-    Check(!motion.KeyframeDue(now + 1150ms));
+    p2premote::DesktopRefreshCadence delayed{true};
+    delayed.SubmitCapture(now, true, true);
+    Check(delayed.TakeRepeat(now + 150ms).value().attempt == 1);
+    Check(!delayed.TakeRepeat(now + 151ms));
+    Check(delayed.TakeRepeat(now + 210ms).value().attempt == 2);
+
+    // Sequence-only KMS updates still need to detect an isolated full-screen change.
+    auto tracked_pixels = std::make_shared<std::vector<std::uint8_t>>(96 * 96 * 4);
+    VideoFrameView tracked{96, 96, VideoPixelFormat::bgrx32, tracked_pixels->data(),
+        96 * 4, nullptr, 0, 1, 0, tracked_pixels, 1, false, true};
+    cadence.Reset();
+    Check(cadence.Next(tracked, 96, 96, now) == FrameSubmission::convert);
+    cadence.Submitted();
+    auto updated_pixels = std::make_shared<std::vector<std::uint8_t>>(96 * 96 * 4, 42);
+    tracked.plane0 = updated_pixels->data();
+    tracked.storage = updated_pixels;
+    ++tracked.sequence;
+    Check(cadence.Next(tracked, 96, 96, now + 1s) == FrameSubmission::convert);
+    cadence.Submitted();
+    Check(cadence.Next(tracked, 96, 96, now + 1060ms) == FrameSubmission::repeat);
+    Check(cadence.TakeRefinement(now + 1060ms).value().attempt == 1);
+    Check(cadence.Next(tracked, 96, 96, now + 1120ms) == FrameSubmission::repeat);
+    const auto tracked_second = cadence.TakeRefinement(now + 1120ms);
+    Check(tracked_second && tracked_second->allow_keyframe);
+
+    VideoFrameCadence changes_only{false};
+    for (int round = 0; round < 2; ++round) {
+        changes_only.Reset();
+        Check(changes_only.Next(tracked, 96, 96, now) == FrameSubmission::convert);
+        changes_only.Submitted();
+        for (const auto delay : {40ms, 120ms, 900ms, 2000ms}) {
+            Check(changes_only.Next(tracked, 96, 96, now + delay) == FrameSubmission::skip);
+            Check(!changes_only.TakeRefinement(now + delay));
+        }
+        ++tracked.sequence;
+        now += 3s;
+        Check(changes_only.Next(tracked, 96, 96, now) == FrameSubmission::convert);
+        changes_only.Submitted();
+    }
 }
 
 void CheckFrameFormatsAndActivity() {
@@ -385,13 +425,13 @@ void CheckFrameFormatsAndActivity() {
     VideoFrameCadence cadence;
     const auto now = VideoFrameCadence::Clock::now();
     Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::convert);
-    cadence.Submitted(now);
+    cadence.Submitted();
     (*pixels)[2] = 42; // Padded bytes do not affect visual cadence.
     Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::skip);
     (*pixels)[9] = 42; // Chroma is part of NV12 frame identity.
     Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::convert);
     Check(cadence.Next(packed, 2, 2, now) == FrameSubmission::convert);
-    cadence.Submitted(now);
+    cadence.Submitted();
     bgrx[3] = 255;
     Check(cadence.Next(packed, 2, 2, now) == FrameSubmission::skip);
     bgrx[2] = 120;

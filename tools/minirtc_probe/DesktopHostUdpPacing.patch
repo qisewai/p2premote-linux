@@ -1,0 +1,225 @@
+diff --git a/src/qos/pacing_controller.cc b/src/qos/pacing_controller.cc
+index 2a717ff..3b0f240 100644
+--- a/src/qos/pacing_controller.cc
++++ b/src/qos/pacing_controller.cc
+@@ -361,10 +361,9 @@ Timestamp PacingController::NextSendTime() const {
+     // debt is allowed to grow up to one packet more than what can be sent
+     // during 'send_burst_period_'.
+     TimeDelta drain_time = media_debt_ / adjusted_media_rate_;
+-    // Ensure that a burst of sent packet is not larger than kMaxBurstSize in
+-    // order to not risk overfilling socket buffers at high bitrate.
++    // Bound the burst by time and bytes to avoid overfilling socket buffers.
+     TimeDelta send_burst_interval =
+-        std::min(send_burst_interval_, kMaxBurstSize / adjusted_media_rate_);
++        std::min(send_burst_interval_, max_burst_size_ / adjusted_media_rate_);
+     TimeDelta until_send = drain_time;
+     if (send_burst_interval > drain_time) {
+       until_send = TimeDelta::Zero();
+diff --git a/src/qos/pacing_controller.h b/src/qos/pacing_controller.h
+index a660cc7..1576f52 100644
+--- a/src/qos/pacing_controller.h
++++ b/src/qos/pacing_controller.h
+@@ -154,6 +154,7 @@ class PacingController {
+   // packet "debt" that correspond to approximately the send rate during
+   // 'burst_interval'.
+   void SetSendBurstInterval(TimeDelta burst_interval, bool incremental_refill = false);
++  void SetBurstSizeLimit(DataSize limit) { max_burst_size_ = limit; }
+ 
+   // A probe may be sent without first waing for a media packet.
+   void SetAllowProbeWithoutMediaPacket(bool allow);
+@@ -247,6 +248,7 @@ class PacingController {
+   DataSize transport_overhead_per_packet_;
+   TimeDelta send_burst_interval_;
+   bool incremental_burst_refill_ = false;
++  DataSize max_burst_size_ = kMaxBurstSize;
+ 
+   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
+   // The last millisecond timestamp returned by `clock_`.
+diff --git a/src/transport/ice_transport.cpp b/src/transport/ice_transport.cpp
+index 7f480e8..f3de73d 100644
+--- a/src/transport/ice_transport.cpp
++++ b/src/transport/ice_transport.cpp
+@@ -562,18 +562,18 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
+     LOG_INFO("Traversal using p2p");
+     traversal_type_ = TraversalType::TP2P;
+   }
++  const bool udp = local->transport == NICE_CANDIDATE_TRANSPORT_UDP;
++  const bool host = local->type == NICE_CANDIDATE_TYPE_HOST &&
++                    remote->type == NICE_CANDIDATE_TYPE_HOST;
+   if (ice_transport_controller_) {
+     // A selected-pair change can alter path asymmetry. Discard calibrations
+     // and outstanding exchanges from the previous path, even for P2P -> P2P.
+     receiver_rtt_.Reset();
+     ice_transport_controller_->ResetTransportClockOffset();
+-    ice_transport_controller_->SetRelayPath(traversal_type_ ==
+-                                             TraversalType::TRelay);
++    ice_transport_controller_->SetRelayPath(traversal_type_ == TraversalType::TRelay,
++                                            host && udp && remote->transport == NICE_CANDIDATE_TRANSPORT_UDP);
+   }
+   using Path = MiniRtcNetTrafficStats::Path;
+-  const bool udp = local->transport == NICE_CANDIDATE_TRANSPORT_UDP;
+-  const bool host = local->type == NICE_CANDIDATE_TYPE_HOST &&
+-                    remote->type == NICE_CANDIDATE_TYPE_HOST;
+   const auto path = traversal_type_ == TraversalType::TRelay ? Path::Relay :
+       host ? (udp ? Path::HostUdp : Path::HostTcp) : (udp ? Path::DirectUdp : Path::DirectTcp);
+   selected_path_ = path;
+diff --git a/src/transport/ice_transport_controller.cpp b/src/transport/ice_transport_controller.cpp
+index d1ca0c8..3ab8e46 100644
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -29,6 +29,13 @@ namespace minirtc {
+ namespace {
+ 
+ constexpr int64_t kDesktopPacerQueueLimitMs = 100;
++constexpr int64_t kDesktopBurstMinimumRateBps = 12'000'000;
++constexpr int64_t kDesktopBurstMaximumRttMs = 25;
++constexpr int64_t kDesktopBurstMaximumFeedbackAgeMs = 500;
++constexpr int64_t kDesktopBurstConfirmationMs = 250;
++constexpr size_t kDesktopBurstMinimumFeedbackPackets = 64;
++constexpr double kDesktopBurstMaximumLoss = 0.01;
++constexpr auto kHealthyHostUdpBurstLimit = webrtc::DataSize::Bytes(96'000);
+ constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
+ // At the normal 2.5x pacing rate this occupies at most 72 ms of the queue,
+ // leaving room for RTP overhead and recovery within the 350 ms deadline.
+@@ -2514,16 +2521,23 @@ void IceTransportController::UpdateNetworkAvaliablity(bool network_available) {
+   UpdateMediaTransportState();
+ }
+ 
+-void IceTransportController::SetRelayPath(bool relay_path) {
++void IceTransportController::SetRelayPath(bool relay_path, bool host_udp_path) {
+   const bool changed = relay_path_state_.exchange(relay_path ? 1 : 0) != (relay_path ? 1 : 0);
+   if (!task_queue_cc_ || !controller_) {
+     return;
+   }
+ 
+-  task_queue_cc_->PostTask([this, relay_path, changed]() mutable {
++  task_queue_cc_->PostTask([this, relay_path, host_udp_path, changed]() mutable {
+     if (!controller_) {
+       return;
+     }
++    host_udp_path_ = host_udp_path;
++    desktop_burst_path_since_ms_ = clock_->CurrentTimeMs();
++    desktop_burst_healthy_since_ms_ = -1;
++    if (desktop_burst_expanded_ && paced_sender_) {
++      desktop_burst_expanded_ = false;
++      paced_sender_->SetBurstSizeLimit(webrtc::PacingController::kMaxBurstSize);
++    }
+     if (changed) {
+       ResetFecAdaptation();
+       std::unique_lock lock(stream_senders_mutex_);
+@@ -4103,6 +4117,8 @@ void IceTransportController::UpdateFecProtection() {
+   const auto mode = video_fec_enabled_ ? fec_mode_.load() : FecMode::kOff;
+   const bool log = fec_log_ms_ < 0 || now_ms - fec_log_ms_ >= 5000;
+   bool publish = false;
++  bool saw_video_stream = false;
++  bool expand_desktop_burst = false;
+   int64_t media_total = 0, fec_total = 0;
+   {
+     std::unique_lock lock(stream_senders_mutex_);
+@@ -4134,6 +4150,13 @@ void IceTransportController::UpdateFecProtection() {
+     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
+     const auto now_ts = Timestamp::Millis(webrtc_clock_->TimeInMilliseconds());
+     const bool delay_congested = controller_ && controller_->IsDelayCongested(now_ts);
++    expand_desktop_burst = host_udp_path_ && relay_path_state_.load() == 0 &&
++        limit >= kDesktopBurstMinimumRateBps &&
++        target_bitrate_ >= kDesktopBurstMinimumRateBps &&
++        media_config_.video_content_type == VideoContentType::ScreenContent &&
++        video_network_estimate_ && video_network_estimate_->round_trip_time.IsFinite() &&
++        rtt_ms <= kDesktopBurstMaximumRttMs && !delay_congested &&
++        !is_congested_.load() && media_transport_ready_.load();
+     int64_t media_ceiling = video_budget;
+     bool refresh_reference = false;
+     if (videos > 0 && limit > 0 && controller_ &&
+@@ -4166,6 +4189,13 @@ void IceTransportController::UpdateFecProtection() {
+       if (feedback != fec_feedback_snapshots_.end()) {
+         network.feedback = feedback->second;
+       }
++      saw_video_stream = true;
++      const auto& delivery = network.feedback;
++      expand_desktop_burst = expand_desktop_burst &&
++          delivery.samples >= kDesktopBurstMinimumFeedbackPackets &&
++          delivery.last_feedback_ms >= desktop_burst_path_since_ms_ &&
++          now_ms - delivery.last_feedback_ms <= kDesktopBurstMaximumFeedbackAgeMs &&
++          delivery.loss_rate() <= kDesktopBurstMaximumLoss;
+       if (new_snapshot) {
+         auto auxiliary = fec_feedback_snapshots_.find(rtx);
+         const int64_t actual_rtx =
+@@ -4263,6 +4293,23 @@ void IceTransportController::UpdateFecProtection() {
+     publish = !fec_update_queued_;
+     fec_update_queued_ = true;
+   }
++  const bool healthy_path = expand_desktop_burst && saw_video_stream;
++  if (!healthy_path) {
++    desktop_burst_healthy_since_ms_ = -1;
++  } else if (desktop_burst_healthy_since_ms_ < 0) {
++    desktop_burst_healthy_since_ms_ = now_ms;
++  }
++  // Return to the ordinary cap immediately. Confirm recovery before expanding
++  // again so a single good feedback report cannot reopen the burst budget.
++  expand_desktop_burst = healthy_path &&
++      now_ms - desktop_burst_healthy_since_ms_ >= kDesktopBurstConfirmationMs;
++  if (desktop_burst_expanded_ != expand_desktop_burst) {
++    desktop_burst_expanded_ = expand_desktop_burst;
++    const auto burst_limit = expand_desktop_burst ? kHealthyHostUdpBurstLimit
++                                                 : webrtc::PacingController::kMaxBurstSize;
++    paced_sender_->SetBurstSizeLimit(burst_limit);
++    LOG_DEBUG("Desktop pacing burst limit: bytes={}", burst_limit.bytes());
++  }
+   if (log) {
+     fec_log_ms_ = now_ms;
+     LOG_INFO("FEC pacer: dropped={} media_bps={} fec_bps={}",
+diff --git a/src/transport/ice_transport_controller.h b/src/transport/ice_transport_controller.h
+index 7b5437c..5a1f44e 100644
+--- a/src/transport/ice_transport_controller.h
++++ b/src/transport/ice_transport_controller.h
+@@ -138,7 +138,7 @@ class IceTransportController
+   void FullIntraRequestAllVideoStreams();
+ 
+   void UpdateNetworkAvaliablity(bool network_available);
+-  void SetRelayPath(bool relay_path);
++  void SetRelayPath(bool relay_path, bool host_udp_path);
+   MiniRtcVideoSendQueueStats TakeVideoSendQueueStats();
+ 
+   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
+@@ -538,6 +538,11 @@ class IceTransportController
+   std::atomic<bool> media_transport_ready_{false};
+   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
+   std::atomic<int> relay_path_state_{-1};
++  // Path and burst policy are owned by the congestion-control queue.
++  bool host_udp_path_ = false;
++  bool desktop_burst_expanded_ = false;
++  int64_t desktop_burst_path_since_ms_ = -1;
++  int64_t desktop_burst_healthy_since_ms_ = -1;
+   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
+   std::optional<webrtc::NetworkEstimate> video_network_estimate_;
+   std::atomic<float> video_loss_ratio_{0.0f};
+diff --git a/src/transport/paced_sender/paced_sender.cpp b/src/transport/paced_sender/paced_sender.cpp
+index 4e2fefc..6fd5665 100644
+--- a/src/transport/paced_sender/paced_sender.cpp
++++ b/src/transport/paced_sender/paced_sender.cpp
+@@ -129,6 +129,13 @@ void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool in
+   });
+ }
+ 
++void PacedSender::SetBurstSizeLimit(webrtc::DataSize limit) {
++  RunOrPost([this, limit] {
++    pacing_controller_.SetBurstSizeLimit(limit);
++    MaybeScheduleProcessPackets();
++  });
++}
++
+ void PacedSender::SetAllowProbeWithoutMediaPacket(bool allow) {
+   RunOrPost([this, allow] {
+     pacing_controller_.SetAllowProbeWithoutMediaPacket(allow);
+diff --git a/src/transport/paced_sender/paced_sender.h b/src/transport/paced_sender/paced_sender.h
+index aa6fa9a..d57d504 100644
+--- a/src/transport/paced_sender/paced_sender.h
++++ b/src/transport/paced_sender/paced_sender.h
+@@ -127,6 +127,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
+ 
+  public:
+   void SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill = false);
++  void SetBurstSizeLimit(webrtc::DataSize limit);
+ 
+   // A probe may be sent without first waing for a media packet.
+   void SetAllowProbeWithoutMediaPacket(bool allow);

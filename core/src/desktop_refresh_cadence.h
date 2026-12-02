@@ -5,60 +5,67 @@
 
 namespace p2premote {
 
+#ifndef P2PREMOTE_DESKTOP_STATIC_REFRESH
+#define P2PREMOTE_DESKTOP_STATIC_REFRESH 1
+#endif
+inline constexpr bool desktop_static_refresh_enabled = P2PREMOTE_DESKTOP_STATIC_REFRESH != 0;
+
+struct DesktopRefreshRequest {
+    unsigned attempt;
+    bool allow_keyframe;
+    unsigned remaining_ms;
+    bool allow_for_high_compression{};
+};
+
 class DesktopRefreshCadence {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto refinement_interval = std::chrono::milliseconds(40);
-    static constexpr unsigned refinement_burst_frames = 8;
-    static constexpr auto settled_keyframe_delay = std::chrono::milliseconds(100);
-    static constexpr auto motion_gap = std::chrono::milliseconds(200);
+    explicit DesktopRefreshCadence(bool enabled = desktop_static_refresh_enabled) noexcept : enabled_(enabled) {}
 
-    void SubmitCapture(Clock::time_point now, bool refine, bool large_change = false) noexcept {
-        // Finish motion with a rapid burst of repeats before settling into idle heartbeats.
-        if (!last_capture_ || now - *last_capture_ > motion_gap) {
-            motion_frames_ = 1;
-        } else if (motion_frames_ < 2) {
-            ++motion_frames_;
-        }
-        if (refine && (motion_frames_ >= 2 || large_change)) {
-            keyframe_pending_ = true;
-        }
-        last_capture_ = now;
-        if (refine) refinements_ = refinement_burst_frames;
-        last_submission_ = now;
+    static constexpr auto interval = std::chrono::milliseconds(60);
+    static constexpr auto window = std::chrono::milliseconds(250);
+
+    void SubmitCapture(Clock::time_point now, bool meaningful, bool large_change = false) noexcept {
+        if (!enabled_ || !meaningful) return;
+        // Keep a broad change eligible through the smaller updates at the end of an animation.
+        large_change_ = large_change || (large_change_ && deadline_ && now < *deadline_);
+        due_ = now + interval;
+        deadline_ = now + window;
+        attempt_ = 1;
     }
 
-    bool Refining() const noexcept { return refinements_ != 0; }
+    std::optional<Clock::time_point> NextWake() const noexcept { return due_; }
 
     bool RepeatDue(Clock::time_point now) const noexcept {
-        const auto interval = Refining() ? refinement_interval
-                                         : std::chrono::milliseconds(900);
-        return now - last_submission_ >= interval;
+        return due_ && now >= *due_ && now < *deadline_;
     }
 
-    bool KeyframeDue(Clock::time_point now) const noexcept {
-        return keyframe_pending_ && last_capture_ && now - *last_capture_ >= settled_keyframe_delay;
-    }
-
-    void SubmitRepeat(Clock::time_point now) noexcept {
-        if (KeyframeDue(now)) {
-            keyframe_pending_ = false;
-            motion_frames_ = 0;
-            last_capture_.reset();
+    std::optional<DesktopRefreshRequest> TakeRepeat(Clock::time_point now) noexcept {
+        if (!RepeatDue(now)) {
+            if (due_ && now >= *deadline_) due_.reset();
+            return std::nullopt;
         }
-        if (refinements_) --refinements_;
-        last_submission_ = now;
+        const DesktopRefreshRequest request{
+            attempt_, attempt_ == 2 && large_change_,
+            static_cast<unsigned>(std::chrono::ceil<std::chrono::milliseconds>(*deadline_ - now).count()),
+            attempt_ == 2 && !large_change_};
+        if (attempt_ == 1 && now + interval < *deadline_) {
+            due_ = now + interval;
+            ++attempt_;
+        } else {
+            due_.reset();
+        }
+        return request;
     }
 
-    void Reset() noexcept { *this = {}; }
+    void Reset() noexcept { *this = DesktopRefreshCadence(enabled_); }
 
 private:
-    Clock::time_point last_submission_{};
-    Clock::time_point motion_started_{};
-    std::optional<Clock::time_point> last_capture_;
-    unsigned refinements_{};
-    unsigned motion_frames_{};
-    bool keyframe_pending_{};
+    std::optional<Clock::time_point> due_;
+    std::optional<Clock::time_point> deadline_;
+    unsigned attempt_{};
+    bool large_change_{};
+    bool enabled_{};
 };
 
 } // namespace p2premote

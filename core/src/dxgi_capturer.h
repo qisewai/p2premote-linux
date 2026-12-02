@@ -18,6 +18,20 @@ struct FrameMetadata {
     std::int64_t source_qpc{};
 };
 
+class DesktopCapturePacing {
+public:
+    explicit DesktopCapturePacing(std::int64_t interval = 0) noexcept : interval_(interval) {}
+
+    static DesktopCapturePacing ForDisplay(HMONITOR monitor, unsigned target_fps) noexcept;
+    bool PollDue(std::int64_t now) const noexcept;
+    void Captured(const FrameMetadata& frame) noexcept;
+    void Reset() noexcept { next_poll_ = 0; }
+
+private:
+    std::int64_t interval_{};
+    std::int64_t next_poll_{};
+};
+
 struct CapturedFrame {
     FrameMetadata metadata;
     std::int64_t ready_qpc{};

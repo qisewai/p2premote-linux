@@ -2,6 +2,7 @@
 
 #include <p2premote/input_state.h>
 
+#include "desktop_refresh_cadence.h"
 #include "managed_api.h"
 #include "stream_events.h"
 #include "video_frame.h"
@@ -35,7 +36,8 @@ public:
 
     void ReceiveSignal(const std::string& payload);
     static bool IsSessionSignal(const std::string& payload);
-    void Submit(const Nv12Frame& frame, bool request_desktop_keyframe = false);
+    void Submit(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh = std::nullopt,
+        std::int64_t capture_qpc = 0);
     bool SetVideoBitrate(int max_bitrate_bps);
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
@@ -79,6 +81,7 @@ private:
     PeerPtr* peer_{};
     std::vector<IceServerOptions> ice_;
     std::vector<std::uint8_t> nv12_;
+    std::int64_t last_video_submit_qpc_{};
     std::atomic_bool connected_{};
     InputSendState input_send_;
     mutable std::mutex mutex_;

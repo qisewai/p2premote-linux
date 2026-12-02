@@ -27,6 +27,7 @@ cmake --build --preset windows-x64-qt-release --target p2premote_qt
 ```
 
 - 需要完整构建和安装时，运行 `cmake --build --preset windows-x64-qt-release --parallel`。需要便携 ZIP 时，运行 `./Package-Windows.cmd`，程序安装到 `dist/app/`，ZIP 默认生成在 `dist/packages/`。打包前检查 `dist/app/` 中的程序是否正在运行，避免中断现有会话。
+- 本机 Windows 客户端新版构建并验证后，使用同一目录中的 `p2premote_service.exe --upgrade` 更新并重启已安装的被控服务，再启动新版客户端。核对运行中的客户端路径和被控服务的运行时文件后交付。
 - `out/` 和 `dist/` 是本地依赖和产物目录。修改对应源码或构建入口，避免把临时产物加入版本控制。
 
 ## 验证

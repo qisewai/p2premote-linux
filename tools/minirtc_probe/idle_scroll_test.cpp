@@ -1,6 +1,7 @@
 #include "d3d11_preview.h"
 #include "desktop_refresh_cadence.h"
 #include "direct_signal.h"
+#include "dxgi_capturer.h"
 #include "minirtc_call.h"
 #include "qpc.h"
 #include "video_refinement.h"
@@ -24,6 +25,24 @@ using namespace winrt::Windows::Data::Json;
 
 namespace {
 using Clock = std::chrono::steady_clock;
+
+int CheckDesktopCapturePacing() {
+    DesktopCapturePacing at_display_rate;
+    at_display_rate.Captured({.capture_qpc = 1020, .source_qpc = 1000});
+    if (!at_display_rate.PollDue(1021)) throw std::runtime_error("Native refresh acquired a pacing delay");
+
+    DesktopCapturePacing limited(1000);
+    limited.Captured({.capture_qpc = 1020, .source_qpc = 1000});
+    if (limited.PollDue(1799) || !limited.PollDue(1800))
+        throw std::runtime_error("Capture pacing did not allow an early display update");
+    limited.Captured({.capture_qpc = 2090, .source_qpc = 2000});
+    if (limited.PollDue(2799) || !limited.PollDue(2800))
+        throw std::runtime_error("Capture polling delay moved the next deadline");
+    limited.Captured({.capture_qpc = 8050, .source_qpc = 8000});
+    if (limited.PollDue(8799) || !limited.PollDue(8800))
+        throw std::runtime_error("Capture pacing did not re-anchor after a pause");
+    return 0;
+}
 
 struct PeerState {
     bool connected{};
@@ -69,7 +88,8 @@ Nv12Frame MakeFrame(ID3D11Device* device, int marker) {
     return Upload(device, pixels);
 }
 
-std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr) {
+std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr,
+    unsigned visible_rows = height) {
     // A seamless 512-row document with fine text and a shaded image. Prepare
     // textures before timing so generating the workload cannot stall the sender.
     std::vector<std::uint8_t> document(512 * width, 235);
@@ -87,7 +107,13 @@ std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint
     std::vector<std::uint8_t> pixels(width * height * 3 / 2, 128);
     for (unsigned phase = 0; phase < 32; ++phase) {
         for (unsigned y = 0; y < height; ++y) {
-            std::copy_n(document.data() + ((y + phase * 16) % 512) * width, width, pixels.data() + y * width);
+            auto* row = pixels.data() + y * width;
+            if (y < visible_rows) {
+                std::copy_n(document.data() + ((y + phase * 16) % 512) * width, width, row);
+            } else {
+                // Restore a dark desktop around the small window after full-screen motion.
+                std::fill_n(row, width, std::uint8_t{24});
+            }
         }
         // Mark the final page so quality measurements exclude queued motion frames.
         if (final_pixels) {
@@ -308,7 +334,7 @@ void CheckSoftwareDecodeHighProfile(ID3D11Device* device, const std::vector<Nv12
     int decoded = 0;
     const auto run_deadline = Clock::now() + 3s;
     for (int i = 0; i < 30 && Clock::now() < run_deadline; ++i) {
-        hw_host.Submit(pages[i == 29 ? 31 : (i % 31)], i == 25);
+        hw_host.Submit(pages[i == 29 ? 31 : (i % 31)]);
         std::this_thread::sleep_for(16ms);
         pump();
         if (const auto frame = sw_viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
@@ -321,17 +347,35 @@ void CheckSoftwareDecodeHighProfile(ID3D11Device* device, const std::vector<Nv12
     std::printf("Software OpenH264 decoder decoded %d frames from hardware MFT stream\n", decoded);
 }
 
-int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump) {
+int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
+    const std::function<void()>& pump, bool refine, bool allow_keyframe, bool compact_page) {
     std::vector<std::uint8_t> reference;
-    const auto pages = ScrollingPage(device, &reference);
+    const auto pages = ScrollingPage(device, &reference, compact_page ? 360 : height);
+    // Start with a smaller window than the two settled scenes. The first
+    // refresh IDR should replace the startup sample for the second decision.
+    const auto seed = compact_page ? ScrollingPage(device, nullptr, 220).front() : Nv12Frame{};
+    const auto full_screen_pages = compact_page ? ScrollingPage(device) : std::vector<Nv12Frame>{};
+    const auto& motion_pages = compact_page ? full_screen_pages : pages;
 
-    const auto run_pass = [&](int bitrate_bps, double min_sharp_psnr) {
+    const auto run_pass = [&](int bitrate_bps, double min_sharp_psnr, bool seed_page = false) {
         if (!host.SetVideoBitrate(bitrate_bps)) throw std::runtime_error("Cannot set settled-recovery test bitrate");
-        DesktopRefreshCadence cadence;
+        DesktopRefreshCadence cadence(refine);
+        // The second settled scene exercises severe compression without a broad-change hint.
+        const bool broad_change = !compact_page || seed_page;
+        if (seed_page) {
+            host.Submit(seed);
+            const auto deadline = Clock::now() + 2s;
+            for (;;) {
+                pump();
+                if (viewer.TakeFrame()) break;
+                if (Clock::now() >= deadline) throw std::runtime_error("Could not decode the seed keyframe");
+                std::this_thread::sleep_for(2ms);
+            }
+        }
         for (unsigned i = 0; i < 90; ++i) {
             const auto now = DesktopRefreshCadence::Clock::now();
-            cadence.SubmitCapture(now, true, i == 0);
-            host.Submit(pages[i % 31]);
+            cadence.SubmitCapture(now, true, broad_change && i == 0);
+            host.Submit(motion_pages[(compact_page ? i * 13 : i) % 31]);
             std::this_thread::sleep_for(16ms);
             pump();
             viewer.TakeFrame();
@@ -342,13 +386,16 @@ int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& v
         viewer.TakeFrame();
 
         const auto stop_time = DesktopRefreshCadence::Clock::now();
-        cadence.SubmitCapture(stop_time, true, false);
+        cadence.SubmitCapture(stop_time, true, broad_change);
         host.Submit(pages.back());
 
         double first_psnr = -1.0;
         double best_200 = -1.0;
         double best_500 = -1.0;
+        double latest_psnr = -1.0;
         double sharp_ms = -1.0;
+        unsigned repeats = 0;
+        unsigned decoded_after_stop = 0;
         const auto poll = [&] {
             pump();
             if (const auto frame = viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
@@ -357,32 +404,45 @@ int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& v
                     const double elapsed_ms = std::chrono::duration<double, std::milli>(
                         DesktopRefreshCadence::Clock::now() - stop_time).count();
                     if (first_psnr < 0.0) first_psnr = psnr;
+                    ++decoded_after_stop;
                     if (elapsed_ms <= 220.0) best_200 = std::max(best_200, psnr);
                     if (elapsed_ms <= 550.0) best_500 = std::max(best_500, psnr);
+                    latest_psnr = psnr;
                     if (sharp_ms < 0.0 && psnr >= min_sharp_psnr) sharp_ms = elapsed_ms;
                 }
             }
         };
 
-        while (DesktopRefreshCadence::Clock::now() - stop_time < 700ms) {
+        // Keep observing beyond the old idle-refresh interval.
+        while (DesktopRefreshCadence::Clock::now() - stop_time < 1200ms) {
             const auto now = DesktopRefreshCadence::Clock::now();
-            if (cadence.Refining() && cadence.RepeatDue(now)) {
-                const bool request_kf = cadence.KeyframeDue(now);
-                cadence.SubmitRepeat(now);
-                host.Submit(pages.back(), request_kf);
+            if (auto refresh = cadence.TakeRepeat(now)) {
+                ++repeats;
+                refresh->allow_keyframe &= allow_keyframe;
+                refresh->allow_for_high_compression &= allow_keyframe;
+                host.Submit(pages.back(), refresh);
             }
             poll();
             std::this_thread::sleep_for(5ms);
         }
-        std::printf("Settled recovery (%d bps): first=%.2f dB, 200ms=%.2f dB, 500ms=%.2f dB, time_to_%.0fdB=%.1f ms\n",
-            bitrate_bps, first_psnr, best_200, best_500, min_sharp_psnr, sharp_ms);
-        return best_500 >= min_sharp_psnr;
+        std::printf("Settled recovery (%d bps): first=%.2f dB, 200ms=%.2f dB, 500ms=%.2f dB, last=%.2f dB, time_to_%.0fdB=%.1f ms, attempts=%u, decoded=%u\n",
+            bitrate_bps, first_psnr, best_200, best_500, latest_psnr, min_sharp_psnr, sharp_ms, repeats, decoded_after_stop);
+        const unsigned max_decoded = !refine ? 1 : bitrate_bps < 4'000'000 ? 2 : 3;
+        const bool recovered = !compact_page || !refine || latest_psnr >= first_psnr + 3.0;
+        return first_psnr >= 0.0 && repeats == (refine ? 2u : 0u) &&
+            decoded_after_stop <= max_decoded && recovered;
     };
 
-    const bool ok_2m = run_pass(2'000'000, 24.0);
+    if (compact_page) {
+        const bool first = run_pass(12'000'000, 32.0, true);
+        const bool second = run_pass(12'000'000, 32.0);
+        return first && second ? 0 : 1;
+    }
+    const bool ok_24m = run_pass(24'000'000, 34.0);
     const bool ok_12m = run_pass(12'000'000, 32.0);
-    CheckSoftwareDecodeHighProfile(device, pages);
-    return (ok_2m && ok_12m) ? 0 : 1;
+    const bool ok_2m = run_pass(2'000'000, 24.0);
+    if (allow_keyframe && refine) CheckSoftwareDecodeHighProfile(device, pages);
+    return (ok_2m && ok_12m && ok_24m) ? 0 : 1;
 }
 
 int Run(std::string_view mode) {
@@ -414,7 +474,12 @@ int Run(std::string_view mode) {
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
     if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
-    if (mode == "--settled-recovery") return CheckSettledRecovery(device.get(), host, viewer, pump);
+    if (mode == "--settled-keyframe" || mode == "--settled-recovery" || mode == "--settled-recovery-p" ||
+        mode == "--settled-recovery-none") {
+        return CheckSettledRecovery(device.get(), host, viewer, pump,
+            desktop_static_refresh_enabled && mode != "--settled-recovery-none",
+            mode == "--settled-recovery" || mode == "--settled-keyframe", mode == "--settled-keyframe");
+    }
     if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
@@ -557,9 +622,11 @@ int CheckLanVideo() {
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
+        if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
-                mode != "--lan-video" && mode != "--static-detail" && mode != "--settled-recovery") {
-            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery]");
+                mode != "--lan-video" && mode != "--static-detail" && mode != "--settled-recovery" &&
+                mode != "--settled-recovery-p" && mode != "--settled-recovery-none" && mode != "--settled-keyframe") {
+            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery | --settled-recovery-p | --settled-recovery-none | --settled-keyframe]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();

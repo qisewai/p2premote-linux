@@ -28,6 +28,10 @@ patches=(
     "$tools_dir/DesktopHighQualityAndRecovery.patch"
     "$tools_dir/LinuxFastIce.patch"
     "$tools_dir/LinuxVaapiEncoder.patch"
+    "$tools_dir/DesktopBoundedRefinement.patch"
+    "$tools_dir/DesktopBoundedRefinementLinux.patch"
+    "$tools_dir/DesktopMotionPacing.patch"
+    "$tools_dir/DesktopHostUdpPacing.patch"
 )
 
 mkdir -p -- "$source_dir" "$prefix/include" "$prefix/lib"
@@ -48,6 +52,7 @@ if [[ $(git -C "$source_dir" rev-parse HEAD) != "$revision" ]]; then
     exit 1
 fi
 git -C "$source_dir" checkout -- .
+rm -f -- "$source_dir/src/common/desktop_refresh.h"
 for patch in "${patches[@]}"; do
     git -C "$source_dir" apply --ignore-whitespace "$patch"
 done

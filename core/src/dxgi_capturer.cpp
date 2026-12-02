@@ -374,6 +374,37 @@ private:
 
 } // namespace
 
+DesktopCapturePacing DesktopCapturePacing::ForDisplay(HMONITOR monitor, unsigned target_fps) noexcept {
+    if (!target_fps) return DesktopCapturePacing{};
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    if (monitor && GetMonitorInfoW(monitor, &info) && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+        mode.dmDisplayFrequency > 1 && mode.dmDisplayFrequency <= target_fps) {
+        // DXGI already publishes at the monitor's refresh rate.
+        return DesktopCapturePacing{};
+    }
+    return DesktopCapturePacing(QpcFrequency() / target_fps);
+}
+
+bool DesktopCapturePacing::PollDue(std::int64_t now) const noexcept {
+    return !interval_ || !next_poll_ || now + interval_ / 5 >= next_poll_;
+}
+
+void DesktopCapturePacing::Captured(const FrameMetadata& frame) noexcept {
+    if (!interval_) return;
+    const auto stamp = frame.capture_qpc;
+    if (!next_poll_ || stamp >= next_poll_ + interval_) {
+        const auto anchor = (frame.source_qpc && stamp >= frame.source_qpc && stamp - frame.source_qpc <= interval_ / 2)
+            ? frame.source_qpc : stamp;
+        next_poll_ = anchor + interval_;
+    } else {
+        // Keep phase across small polling delays and avoid a burst after a stall.
+        next_poll_ = std::max(next_poll_ + interval_, stamp + interval_ / 2);
+    }
+}
+
 std::unique_ptr<IVideoCapturer> StartDesktopDuplication(HMONITOR monitor, ID3D11Device* device, bool capture_cursor) {
     return std::make_unique<DuplicationCapturer>(monitor, device, capture_cursor);
 }

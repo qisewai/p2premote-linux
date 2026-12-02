@@ -2,7 +2,7 @@ diff --git a/src/common/bitrate_limits.h b/src/common/bitrate_limits.h
 index f437f23..5485c64 100644
 --- a/src/common/bitrate_limits.h
 +++ b/src/common/bitrate_limits.h
-@@ -6,10 +6,54 @@
+@@ -6,10 +6,53 @@
  
  namespace minirtc {
  
@@ -16,17 +16,16 @@ index f437f23..5485c64 100644
 +struct DesktopVideoProfile {
 +  static constexpr int kMinQp = 10;
 +  static constexpr int kMaxQp = 51;
-+  static constexpr int kRefreshMaxQp = 18;
 +  static constexpr int kPeakBitratePercent = 150;
 +  static constexpr int kLowBitrateVbvMs = 250;
 +  static constexpr int kHighBitrateVbvMs = 500;
 +  static constexpr int kHighBitrateThresholdBps = 4'000'000;
 +  static constexpr int kQualityVsSpeed = 80;
 +  static constexpr int kRefreshOpenH264Fps = 4;
-+  static constexpr int kRefreshHardwareBitratePercent = 200;
-+  static constexpr int64_t kRefreshHardwareMaxDurationUs = 250'000;
++  static constexpr int64_t kMaxHardwareSampleDurationUs = 250'000;
 +  static constexpr float kSettledKeyframeMinNormalizedQp = 0.36f;
-+  static constexpr int64_t kSettledKeyframeBudgetMs = 600;
++  static constexpr float kSettledKeyframeSevereNormalizedQp = 0.65f;
++  static constexpr int64_t kSettledKeyframeBudgetMs = 200;
 +  static constexpr int64_t kSettledKeyframeCooldownMs = 500;
 +  static constexpr int64_t kSettledKeyframeMaxQueueMs = 40;
 +

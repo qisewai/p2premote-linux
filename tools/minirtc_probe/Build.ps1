@@ -93,6 +93,10 @@ $patches=@(
     (Join-Path $PSScriptRoot 'DesktopSettledKeyframeWindows.patch')
     (Join-Path $PSScriptRoot 'DesktopQualityFirstStartup.patch')
     (Join-Path $PSScriptRoot 'DesktopHighQualityAndRecovery.patch')
+    (Join-Path $PSScriptRoot 'DesktopBoundedRefinement.patch')
+    (Join-Path $PSScriptRoot 'DesktopBoundedRefinementWindows.patch')
+    (Join-Path $PSScriptRoot 'DesktopMotionPacing.patch')
+    (Join-Path $PSScriptRoot 'DesktopHostUdpPacing.patch')
 )
 # Clear sources that may still contain the optional relay or static picture patches.
 $patchedFiles=@(
@@ -111,6 +115,11 @@ $patchedFiles+=foreach ($patch in $patches) {
     foreach ($entry in $entries) {($entry -split "`t",3)[2]}
 }
 foreach ($file in ($patchedFiles | Sort-Object -Unique)) {
+    if ($file -eq 'src/common/desktop_refresh.h') {
+        $generated=Join-Path $source $file
+        if (Test-Path -LiteralPath $generated) {Remove-Item -LiteralPath $generated}
+        continue
+    }
     [IO.File]::WriteAllText((Join-Path $source $file),(Get-UpstreamText $file))
 }
 . (Join-Path $PSScriptRoot 'PatchManaged.ps1')

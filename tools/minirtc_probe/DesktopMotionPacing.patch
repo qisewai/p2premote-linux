@@ -1,0 +1,101 @@
+--- a/src/qos/pacing_controller.h
++++ b/src/qos/pacing_controller.h
+@@ -153,7 +153,7 @@
+   // The pacer is allowed to send enqued packets in bursts and can build up a
+   // packet "debt" that correspond to approximately the send rate during
+   // 'burst_interval'.
+-  void SetSendBurstInterval(TimeDelta burst_interval);
++  void SetSendBurstInterval(TimeDelta burst_interval, bool incremental_refill = false);
+ 
+   // A probe may be sent without first waing for a media packet.
+   void SetAllowProbeWithoutMediaPacket(bool allow);
+@@ -246,6 +246,7 @@
+   DataRate max_rate = DataRate::BitsPerSec(100'000'000);
+   DataSize transport_overhead_per_packet_;
+   TimeDelta send_burst_interval_;
++  bool incremental_burst_refill_ = false;
+ 
+   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
+   // The last millisecond timestamp returned by `clock_`.
+--- a/src/qos/pacing_controller.cc
++++ b/src/qos/pacing_controller.cc
+@@ -240,8 +240,9 @@
+   transport_overhead_per_packet_ = overhead_per_packet;
+ }
+ 
+-void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
++void PacingController::SetSendBurstInterval(TimeDelta burst_interval, bool incremental_refill) {
+   send_burst_interval_ = burst_interval;
++  incremental_burst_refill_ = incremental_refill;
+ }
+ 
+ void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
+@@ -364,9 +365,16 @@
+     // order to not risk overfilling socket buffers at high bitrate.
+     TimeDelta send_burst_interval =
+         std::min(send_burst_interval_, kMaxBurstSize / adjusted_media_rate_);
+-    next_send_time =
+-        last_process_time_ +
+-        ((send_burst_interval > drain_time) ? TimeDelta::Zero() : drain_time);
++    TimeDelta until_send = drain_time;
++    if (send_burst_interval > drain_time) {
++      until_send = TimeDelta::Zero();
++    } else if (incremental_burst_refill_ && send_burst_interval > TimeDelta::Zero()) {
++      // Refill just enough of the bounded burst allowance for the next
++      // packets. Draining all debt waits a full burst interval between
++      // chunks of one desktop frame even on an uncongested direct path.
++      until_send = drain_time - send_burst_interval + TimeDelta::Micros(200);
++    }
++    next_send_time = last_process_time_ + until_send;
+   } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
+     // If we _don't_ have pending packets, check how long until we have
+     // bandwidth for padding packets. Both media and padding debts must
+--- a/src/transport/paced_sender/paced_sender.h
++++ b/src/transport/paced_sender/paced_sender.h
+@@ -126,7 +126,7 @@
+   }
+ 
+  public:
+-  void SetSendBurstInterval(webrtc::TimeDelta burst_interval);
++  void SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill = false);
+ 
+   // A probe may be sent without first waing for a media packet.
+   void SetAllowProbeWithoutMediaPacket(bool allow);
+--- a/src/transport/paced_sender/paced_sender.cpp
++++ b/src/transport/paced_sender/paced_sender.cpp
+@@ -123,9 +123,9 @@
+   return to_send_rtp_packets;
+ }
+ 
+-void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval) {
+-  RunOrPost([this, burst_interval] {
+-    pacing_controller_.SetSendBurstInterval(burst_interval);
++void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill) {
++  RunOrPost([this, burst_interval, incremental_refill] {
++    pacing_controller_.SetSendBurstInterval(burst_interval, incremental_refill);
+   });
+ }
+ 
+--- a/src/transport/ice_transport_controller.cpp
++++ b/src/transport/ice_transport_controller.cpp
+@@ -217,8 +217,9 @@
+     paced_sender_->SetProbeBitrateLimit(desktop_bitrate_bps);
+   }
+   // Keep desktop relay bursts small enough for typical bottleneck queues.
+-  paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
+-      relay_path_state == 1 && media_config_.video_content_type == VideoContentType::ScreenContent ? 5 : 40));
++  const bool desktop = media_config_.video_content_type == VideoContentType::ScreenContent;
++  paced_sender_->SetSendBurstInterval(TimeDelta::Millis(desktop && relay_path_state == 1 ? 5 : 40),
++                                      desktop && relay_path_state == 0);
+   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
+       media_config_.video_content_type == VideoContentType::ScreenContent
+           ? kDesktopPacerQueueLimitMs
+@@ -2527,7 +2528,7 @@
+       ResetFecAdaptation();
+       std::unique_lock lock(stream_senders_mutex_);
+       if (paced_sender_ && media_config_.video_content_type == VideoContentType::ScreenContent) {
+-        paced_sender_->SetSendBurstInterval(TimeDelta::Millis(relay_path ? 5 : 40));
++        paced_sender_->SetSendBurstInterval(TimeDelta::Millis(relay_path ? 5 : 40), !relay_path);
+         paced_sender_->SetDrainLargeQueues(DrainLargeVideoQueues(media_config_, relay_path));
+       }
+     }

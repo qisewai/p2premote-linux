@@ -4,6 +4,7 @@
 #include "cursor_shape.h"
 #include "d3d11_preview.h"
 #include "d3d11_video.h"
+#include "desktop_refresh_cadence.h"
 #include "desktop_switch.h"
 #include "dxgi_capturer.h"
 #include "qpc.h"
@@ -234,7 +235,6 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
     ConsoleDesktop desktop;
     std::pair<int, int> size{1920, 1080};
     const auto stop = frames->StopEvent();
-    const auto interval = QpcFrequency() / 60;
     const auto connected = [&] {
         return WaitForSingleObject(stop, 0) == WAIT_TIMEOUT && session == WTSGetActiveConsoleSessionId();
     };
@@ -253,13 +253,13 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 // DXGI capture can still use CPU conversion on this adapter.
             }
             auto capture = StartDesktopDuplication(monitor, device.get());
+            auto capture_pacing = DesktopCapturePacing::ForDisplay(monitor, 60);
             const auto frequency = QpcFrequency();
             auto next_fallback = QpcNow() + frequency;
             std::optional<GdiDesktopCapture> fallback;
             std::shared_ptr<Nv12Frame> last_fallback;
             std::int64_t last_fallback_qpc{};
             bool published_dxgi{};
-            std::int64_t next_frame{};
             ULONGLONG next_desktop_check{};
             bool separate{};
             bool cursor_frame{};
@@ -283,7 +283,7 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 }
                 if (cursor_frame) UpdateConsoleCursor(*frames, last_cursor, cursor_sent, cursor_visible);
                 const auto capture_qpc = QpcNow();
-                if (result == WAIT_TIMEOUT || capture_qpc < next_frame) continue;
+                if (result == WAIT_TIMEOUT || !capture_pacing.PollDue(capture_qpc)) continue;
                 capture->Poll();
                 const auto frame = capture->TakeFrame();
                 if (!frame || !frame->metadata.width || !frame->metadata.height) {
@@ -294,7 +294,7 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     if (!fallback) fallback.emplace();
                     auto output = fallback->Capture(monitor, size, !separate);
                     if (!output || !connected() || !desktop.OnDefaultInputDesktop()) continue;
-                    if (last_fallback && capture_qpc - last_fallback_qpc < frequency &&
+                    if (last_fallback && (!desktop_static_refresh_enabled || capture_qpc - last_fallback_qpc < frequency) &&
                         last_fallback->width == output->width && last_fallback->height == output->height &&
                         last_fallback->data == output->data) continue;
                     if (frames->Publish(*output, capture_qpc)) {
@@ -304,7 +304,7 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     }
                     continue;
                 }
-                next_frame = frame->metadata.capture_qpc + interval;
+                capture_pacing.Captured(frame->metadata);
                 const auto [width, height] = ScaledCaptureSize(frame->metadata.width, frame->metadata.height,
                     size.first, size.second);
                 std::shared_ptr<Nv12Frame> output;
