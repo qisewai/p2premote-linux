@@ -173,10 +173,10 @@ struct ActiveStream {
     HCURSOR remote_cursor{};
     std::uint32_t outgoing_input_sequence{};
 
-    void CacheVideo(std::shared_ptr<Nv12Frame> frame, bool refine) {
+    void CacheVideo(std::shared_ptr<Nv12Frame> frame, bool refine, bool large_change = false) {
         last_video = std::move(frame);
         last_video_quality = quality;
-        refresh_cadence.SubmitCapture(DesktopRefreshCadence::Clock::now(), refine);
+        refresh_cadence.SubmitCapture(DesktopRefreshCadence::Clock::now(), refine, large_change);
         if (!refresh_cadence.Refining()) return;
 
         // Wake the session thread when DXGI has no more new frames to signal.
@@ -214,9 +214,12 @@ struct ActiveStream {
         return last_real_frame_qpc && now - last_real_frame_qpc < QpcFrequency() / 6;
     }
 
-    bool ShouldSubmit(const CapturedFrame& frame, bool& refine) {
+    bool ShouldSubmit(const CapturedFrame& frame, bool& refine, bool& large_change) {
+        refine = false;
+        large_change = false;
         const auto now = QpcNow();
         if (!frame_difference) {
+            refine = true;
             last_real_frame_qpc = now;
             return true;
         }
@@ -242,12 +245,21 @@ struct ActiveStream {
         }
         if (!last_video || last_video_quality != quality) {
             refine = true;
+            large_change = true;
             last_real_frame_qpc = now;
             return true;
         }
-        if (!had_previous) return true;
+        if (!had_previous) {
+            refine = true;
+            large_change = true;
+            return true;
+        }
         if (changed && *changed == 0) return false;
-        if (changed && *changed * 20 >= D3d11FrameDifference::TileCount(width, height)) {
+        if (changed) {
+            const auto total = D3d11FrameDifference::TileCount(width, height);
+            if (*changed * 100 >= total) refine = true;
+            if (*changed * 10 >= total) large_change = true;
+        } else {
             refine = true;
         }
         last_real_frame_qpc = now;
@@ -1285,10 +1297,10 @@ void StreamSession::Capture() {
             stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.captured);
             // Console capture publishes only fresh frames. A burst of captures
             // can leave the last one using the encoder's motion quantization.
-            const bool refine = active.dynamic_cadence && (active.RecentCapture(now)
-                || !active.last_video || active.last_video_quality != active.quality);
+            const bool first_or_quality = !active.last_video || active.last_video_quality != active.quality;
+            const bool refine = active.dynamic_cadence && (active.RecentCapture(now) || first_or_quality);
             active.last_real_frame_qpc = now;
-            active.CacheVideo(frame->pixels, refine);
+            active.CacheVideo(frame->pixels, refine, first_or_quality);
             impl_->detail = active.SharingStatus();
             active.rtc->Submit(*frame->pixels);
         } else {
@@ -1341,7 +1353,8 @@ void StreamSession::Capture() {
         }
     }
     bool refine = false;
-    if (!active.ShouldSubmit(*frame, refine)) {
+    bool large_change = false;
+    if (!active.ShouldSubmit(*frame, refine, large_change)) {
         RefreshCachedVideo();
         return;
     }
@@ -1355,7 +1368,7 @@ void StreamSession::Capture() {
     if (!nv12) nv12 = active.pixels->ConvertNv12Cpu(*frame, width, height);
     impl_->stats.gpu_conversion = gpu_converted;
     impl_->stats.gpu_native = nv12->texture != nullptr;
-    if (active.dynamic_cadence) active.CacheVideo(nv12, refine);
+    if (active.dynamic_cadence) active.CacheVideo(nv12, refine, large_change);
     active.quality_refresh_due = 0;
     if (trace) trace->Record("frame_submitted", frame->metadata.frame_id);
     active.rtc->Submit(*nv12);

@@ -1219,8 +1219,8 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
     br_group->setExclusive(true);
     const QStringList bitrates = {
         QStringLiteral("省流 · 2 Mbps"),
-        QStringLiteral("自动 · 8 Mbps"),
-        QStringLiteral("清晰 · 16 Mbps")
+        QStringLiteral("自动 · 12 Mbps"),
+        QStringLiteral("清晰 · 24 Mbps")
     };
     for (int i = 0; i < bitrates.size(); ++i) {
         auto* action = menu.addAction(bitrates[i]);

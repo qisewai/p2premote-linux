@@ -1,6 +1,8 @@
 #include "video/encode/video_encoder.h"
 
+#include "bitrate_limits.h"
 #include "log.h"
+#include "video/encode/h264_bitstream_parser.h"
 #include "video/encode/openh264/openh264_encoder.h"
 
 extern "C" {
@@ -10,6 +12,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -57,11 +60,12 @@ public:
         size_t size{};
         if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &size) || raw.Size() < size) return -1;
         const auto bitrate = wanted_bitrate_.load();
+        const bool wants_refresh = refresh_idr_.load();
         if (!software_) {
             const auto now = std::chrono::steady_clock::now();
             const auto threshold = active_bitrate_ / 5;
             const bool rate_changed = (bitrate < active_bitrate_ - threshold || bitrate > active_bitrate_ + threshold) &&
-                now - last_open_ >= std::chrono::seconds(2);
+                ((wants_refresh && bitrate > active_bitrate_) || now - last_open_ >= std::chrono::seconds(2));
             if (!encoder_ || width != width_.load() || height != height_.load() || rate_changed) {
                 // FFmpeg's VAAPI rate control is established when the codec opens.
                 if (!Open(width, height, bitrate) && !Fallback(width, height, bitrate)) return -1;
@@ -73,13 +77,24 @@ public:
             software_->SetTargetBitrate(bitrate);
             active_bitrate_ = bitrate;
         }
-        if (request_idr_.exchange(false)) software_->ForceIdr();
+        if (refresh_idr_.exchange(false)) {
+            request_idr_.store(false);
+            software_->ForceIdrForDesktopRefresh();
+        } else if (request_idr_.exchange(false)) {
+            software_->ForceIdr();
+        }
         width_.store(width);
         height_.store(height);
         return software_->Encode(raw, std::move(output));
     }
 
     int ForceIdr() override {
+        request_idr_.store(true);
+        return 0;
+    }
+
+    int ForceIdrForDesktopRefresh() override {
+        refresh_idr_.store(true);
         request_idr_.store(true);
         return 0;
     }
@@ -102,14 +117,28 @@ public:
 
 private:
     bool Open(int width, int height, int bitrate) {
+#ifdef AV_PROFILE_H264_HIGH
+        constexpr std::array<int, 3> profiles{AV_PROFILE_H264_HIGH, AV_PROFILE_H264_MAIN, AV_PROFILE_UNKNOWN};
+#else
+        constexpr std::array<int, 3> profiles{FF_PROFILE_H264_HIGH, FF_PROFILE_H264_MAIN, FF_PROFILE_UNKNOWN};
+#endif
+        for (const int profile : profiles) {
+            if (OpenWithProfile(width, height, bitrate, profile)) return true;
+        }
+        return false;
+    }
+
+    bool OpenWithProfile(int width, int height, int bitrate, int profile) {
         if (width <= 0 || height <= 0 || (width & 1) || (height & 1)) return false;
         av_frame_unref(surface_);
         avcodec_free_context(&encoder_);
+        h264_parser_.Reset();
         capture_times_.clear();
         encoder_ = avcodec_alloc_context3(codec_);
         if (!encoder_) return false;
         encoder_->width = width;
         encoder_->height = height;
+        encoder_->profile = profile;
         const auto fps = std::max(config_.max_frame_rate, 1);
         encoder_->time_base = {1, fps};
         encoder_->framerate = {fps, 1};
@@ -117,7 +146,14 @@ private:
         encoder_->max_b_frames = 0;
         encoder_->gop_size = std::max(config_.key_frame_interval, 1);
         encoder_->bit_rate = bitrate;
-        encoder_->rc_max_rate = std::min<std::int64_t>(max_bitrate_, static_cast<std::int64_t>(bitrate) * 3 / 2);
+        encoder_->rc_max_rate = DesktopVideoProfile::PeakBitrateBps(bitrate, max_bitrate_);
+        encoder_->rc_buffer_size = DesktopVideoProfile::VbvBufferBits(bitrate);
+        encoder_->qmin = DesktopVideoProfile::kMinQp;
+        encoder_->qmax = DesktopVideoProfile::kMaxQp;
+        encoder_->color_range = AVCOL_RANGE_MPEG;
+        encoder_->color_primaries = AVCOL_PRI_BT709;
+        encoder_->color_trc = AVCOL_TRC_BT709;
+        encoder_->colorspace = AVCOL_SPC_BT709;
         encoder_->hw_frames_ctx = av_hwframe_ctx_alloc(device_);
         if (!encoder_->hw_frames_ctx) return false;
         auto* hardware = reinterpret_cast<AVHWFramesContext*>(encoder_->hw_frames_ctx->data);
@@ -129,7 +165,10 @@ private:
         if (av_hwframe_ctx_init(encoder_->hw_frames_ctx) < 0) return false;
         av_opt_set(encoder_->priv_data, "rc_mode", "VBR", 0);
         av_opt_set_int(encoder_->priv_data, "async_depth", 1, 0);
-        if (avcodec_open2(encoder_, codec_, nullptr) < 0) return false;
+        if (avcodec_open2(encoder_, codec_, nullptr) < 0) {
+            avcodec_free_context(&encoder_);
+            return false;
+        }
         width_.store(width);
         height_.store(height);
         active_bitrate_ = bitrate;
@@ -149,7 +188,9 @@ private:
         if (av_hwframe_get_buffer(encoder_->hw_frames_ctx, surface_, 0) < 0 ||
             av_hwframe_transfer_data(surface_, &input, 0) < 0) return false;
         surface_->pts = next_pts_++;
-        if (request_idr_.exchange(false)) surface_->pict_type = AV_PICTURE_TYPE_I;
+        const bool refresh = refresh_idr_.exchange(false);
+        const bool idr = request_idr_.exchange(false) || refresh;
+        surface_->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
         if (avcodec_send_frame(encoder_, surface_) < 0) return false;
         capture_times_.emplace_back(surface_->pts, raw.CapturedTimestamp());
         if (capture_times_.size() > 32) capture_times_.pop_front();
@@ -164,6 +205,10 @@ private:
             encoded.SetCapturedTimestamp(captured == capture_times_.end() ? raw.CapturedTimestamp() : captured->second);
             if (captured != capture_times_.end()) capture_times_.erase(captured);
             encoded.SetEncodedTimestamp(clock_->CurrentTime());
+            h264_parser_.ParseBitstream(encoded.Buffer(), encoded.Size());
+            if (const auto qp = h264_parser_.GetLastSliceQp()) {
+                encoded.SetQp(*qp, 0, DesktopVideoProfile::kMaxQp, false);
+            }
             if (output) output(encoded);
             av_packet_unref(packet_);
         }
@@ -175,6 +220,7 @@ private:
         av_frame_unref(surface_);
         avcodec_free_context(&encoder_);
         av_buffer_unref(&device_);
+        h264_parser_.Reset();
         capture_times_.clear();
         auto software = std::make_unique<OpenH264Encoder>(clock_);
         auto config = config_;
@@ -191,6 +237,7 @@ private:
 
     std::shared_ptr<SystemClock> clock_;
     std::unique_ptr<OpenH264Encoder> software_;
+    H264BitstreamParser h264_parser_;
     MediaCodecConfig config_;
     const AVCodec* codec_{};
     AVBufferRef* device_{};
@@ -198,7 +245,7 @@ private:
     AVFrame* surface_{};
     AVPacket* packet_{};
     std::atomic<int> width_{}, height_{}, wanted_bitrate_{};
-    std::atomic<bool> request_idr_{}, using_software_{};
+    std::atomic<bool> request_idr_{}, refresh_idr_{}, using_software_{};
     int active_bitrate_{}, max_bitrate_{};
     std::int64_t next_pts_{};
     std::chrono::steady_clock::time_point last_open_{};

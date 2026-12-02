@@ -132,6 +132,15 @@ public:
                 }
                 return false;
             }
+            if (desired == request.settings && request.settings.bitrate > legacy_max_video_bitrate_bps
+                    && !request.legacy_fallback) {
+                const auto packet = VideoSettingsPacket(InputKind::set_video_settings, desired.quality,
+                    legacy_max_video_bitrate_bps, ++sequence, now);
+                if (send(packet)) {
+                    pending_ = Pending{desired, packet, now + policy_.timeout_ms, now + policy_.interval_ms, 1, true};
+                    return false;
+                }
+            }
             settled_ = request.settings;
             pending_.reset();
             timed_out = true;
@@ -139,7 +148,9 @@ public:
         if (settled_ != desired) {
             const auto packet = VideoSettingsPacket(InputKind::set_video_settings, desired.quality, desired.bitrate,
                 ++sequence, now);
-            if (send(packet)) pending_ = Pending{desired, packet, now + policy_.timeout_ms, now + policy_.interval_ms, 1};
+            if (send(packet)) {
+                pending_ = Pending{desired, packet, now + policy_.timeout_ms, now + policy_.interval_ms, 1, false};
+            }
         }
         return timed_out;
     }
@@ -165,6 +176,7 @@ private:
         std::uint64_t deadline;
         std::uint64_t next_send;
         unsigned sends;
+        bool legacy_fallback{};
     };
     RetryPolicy policy_;
     std::optional<Pending> pending_;

@@ -103,7 +103,7 @@ std::optional<InputPacket> DecodeInput(std::span<const std::uint8_t> bytes) {
         const auto bitrate = VideoSettingsBitrate(packet);
         const bool rejected = kind == InputKind::video_settings_reply && bitrate == 0;
         if (!rejected && (bitrate < VideoBitrateLimit(VideoBitratePreset::economy)
-                || bitrate > VideoBitrateLimit(VideoBitratePreset::detail))) return std::nullopt;
+                || bitrate > max_video_bitrate_bps)) return std::nullopt;
     }
     if (IsAudioSettingsMessage(kind) && (x != 0 || y != 0)) return std::nullopt;
     return packet;

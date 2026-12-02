@@ -92,6 +92,7 @@ $patches=@(
     (Join-Path $PSScriptRoot 'DesktopSettledKeyframe.patch')
     (Join-Path $PSScriptRoot 'DesktopSettledKeyframeWindows.patch')
     (Join-Path $PSScriptRoot 'DesktopQualityFirstStartup.patch')
+    (Join-Path $PSScriptRoot 'DesktopHighQualityAndRecovery.patch')
 )
 # Clear sources that may still contain the optional relay or static picture patches.
 $patchedFiles=@(

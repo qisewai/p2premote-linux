@@ -1,6 +1,8 @@
 #include "windows_h264.h"
 #include "dxgi_nv12_frame.h"
 
+#include "bitrate_limits.h"
+#include "h264_bitstream_parser.h"
 #include "openh264_encoder.h"
 #include "openh264_decoder.h"
 
@@ -13,6 +15,8 @@
 #include <wmcodecdsp.h>
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 
@@ -70,6 +74,14 @@ com_ptr<IMFMediaType> VideoType(const GUID& subtype, UINT width = 0, UINT height
     if (width && height) check_hresult(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, width, height));
     if (fps) check_hresult(MFSetAttributeRatio(type.get(), MF_MT_FRAME_RATE, fps, 1));
     return type;
+}
+
+void SetBt709Colorimetry(IMFMediaType* type) {
+    if (!type) return;
+    type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
 }
 
 bool SetNumber(ICodecAPI* api, const GUID& key, ULONG number) {
@@ -229,15 +241,29 @@ public:
         return 0;
     }
     int ForceIdrForDesktopRefresh() override {
-        return software_ ? software_->ForceIdrForDesktopRefresh() : ForceIdr();
+        if (software_) return software_->ForceIdrForDesktopRefresh();
+        force_idr_ = true;
+        refresh_idr_pending_ = true;
+        return 0;
     }
     int SetTargetBitrate(int bitrate) override {
         Apartment apartment;
         if (bitrate <= 0) return -1;
         if (software_) return software_->SetTargetBitrate(bitrate);
+        bitrate = ClampEncoderTargetBitrate(bitrate, MaxBitrate());
         if (bitrate == config_.init_bitrate) return 0;
-        if (!SetNumber(api_.get(), CODECAPI_AVEncCommonMeanBitRate, bitrate)) return -1;
-        SetDesktopBufferSize(api_.get(), bitrate);
+        if (!has_encoded_frame_ && width_ > 0 && height_ > 0 &&
+            std::abs(bitrate - config_.init_bitrate) * 4 >= std::max(bitrate, config_.init_bitrate)) {
+            const int previous = config_.init_bitrate;
+            config_.init_bitrate = bitrate;
+            try {
+                Open(width_, height_);
+                return 0;
+            } catch (const winrt::hresult_error&) {
+                config_.init_bitrate = previous;
+            }
+        }
+        if (!ApplyDesktopBitrate(api_.get(), bitrate)) return -1;
         // A static desktop can benefit from a fresh high-quality reference.
         // During motion, let the regular GOP handle it instead of adding an IDR
         // just as the bandwidth estimate starts growing.
@@ -267,12 +293,22 @@ public:
     }
 
 private:
-    void SetDesktopBufferSize(ICodecAPI* api, int bitrate) const {
-        if (config_.video_content_type != VideoContentType::ScreenContent || bitrate <= 0) return;
-        // H.264 HRD capacity is in bytes. A 125 ms buffer retains text detail
-        // across scroll frames while bounding the credit accumulated at idle.
-        constexpr int buffers_per_second = 8;
-        SetNumber(api, CODECAPI_AVEncCommonBufferSize, std::max(1, bitrate / 8 / buffers_per_second));
+    int MaxBitrate() const {
+        return config_.max_bitrate > 0 ? config_.max_bitrate : kDefaultMaxEncoderBitrateBps;
+    }
+
+    bool ApplyDesktopBitrate(ICodecAPI* api, int bitrate) const {
+        if (!api || bitrate <= 0) return false;
+        if (!SetNumber(api, CODECAPI_AVEncCommonMeanBitRate, static_cast<ULONG>(bitrate))) return false;
+        if (using_vbr_) {
+            SetNumber(api, CODECAPI_AVEncCommonMaxBitRate,
+                static_cast<ULONG>(DesktopVideoProfile::PeakBitrateBps(bitrate, MaxBitrate())));
+        }
+        if (config_.video_content_type == VideoContentType::ScreenContent) {
+            SetNumber(api, CODECAPI_AVEncCommonBufferSize,
+                static_cast<ULONG>(DesktopVideoProfile::VbvBufferBytes(bitrate)));
+        }
+        return true;
     }
 
     void CloseHardware() {
@@ -281,6 +317,9 @@ private:
         api_ = nullptr;
         transform_.reset();
         waiter_ = nullptr;
+        using_vbr_ = false;
+        has_encoded_frame_ = false;
+        refresh_idr_pending_ = false;
     }
 
     int StartSoftware() {
@@ -292,12 +331,22 @@ private:
 
     void Open(UINT width, UINT height) {
         CloseHardware();
-        try {
-            OpenProfile(width, height, eAVEncH264VProfile_Main);
-        } catch (const winrt::hresult_error&) {
-            // Retry on a fresh MFT if any part of Main profile setup failed.
-            OpenProfile(width, height, eAVEncH264VProfile_Base);
+        h264_parser_.Reset();
+        const std::array<UINT32, 3> profiles{
+            eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base};
+        HRESULT last_error = E_FAIL;
+        bool opened = false;
+        for (const auto profile : profiles) {
+            try {
+                OpenProfile(width, height, profile);
+                opened = true;
+                break;
+            } catch (const winrt::hresult_error& error) {
+                last_error = error.code();
+                CloseHardware();
+            }
         }
+        if (!opened) winrt::throw_hresult(last_error);
         width_ = width;
         height_ = height;
         resolution_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
@@ -318,24 +367,41 @@ private:
         auto generator = transform->mft.as<IMFMediaEventGenerator>();
         auto api = transform->mft.try_as<ICodecAPI>();
         Enable(api.get(), CODECAPI_AVLowLatencyMode);
-        SetNumber(api.get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
-        SetNumber(api.get(), CODECAPI_AVEncCommonQualityVsSpeed, 70);
+        using_vbr_ = SetNumber(api.get(), CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_PeakConstrainedVBR);
+        if (!using_vbr_) {
+            SetNumber(api.get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR);
+        }
+        SetNumber(api.get(), CODECAPI_AVEncCommonQualityVsSpeed, DesktopVideoProfile::kQualityVsSpeed);
         SetNumber(api.get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         const auto fps = static_cast<UINT>(std::clamp(config_.max_frame_rate, 1, 60));
         // Use a long GOP (matching MiniRTC's other encoders) and rely on on-demand
         // PLI/FIR ForceIdr() for loss/join recovery to avoid periodic IDR stutters.
         const auto gop = static_cast<UINT>(config_.key_frame_interval > 0 ? config_.key_frame_interval : 3000);
         SetNumber(api.get(), CODECAPI_AVEncMPVGOPSize, gop);
-        if (config_.video_content_type == VideoContentType::ScreenContent && config_.init_bitrate > 0) {
-            SetDesktopBufferSize(api.get(), config_.init_bitrate);
-            SetNumber(api.get(), CODECAPI_AVEncCommonMeanBitRate, config_.init_bitrate);
-        }
+        const int bitrate = ClampEncoderTargetBitrate(std::max(1, config_.init_bitrate), MaxBitrate());
+        ApplyDesktopBitrate(api.get(), bitrate);
+        SetNumber(api.get(), CODECAPI_AVEncVideoMinQP, static_cast<ULONG>(DesktopVideoProfile::kMinQp));
+        SetNumber(api.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
         const auto h264 = VideoType(MFVideoFormat_H264, width, height, fps);
-        check_hresult(h264->SetUINT32(MF_MT_AVG_BITRATE, config_.init_bitrate));
+        check_hresult(h264->SetUINT32(MF_MT_AVG_BITRATE, bitrate));
         check_hresult(h264->SetUINT32(MF_MT_MPEG2_PROFILE, profile));
-        check_hresult(transform->mft->SetOutputType(transform->output, h264.get(), 0));
+        SetBt709Colorimetry(h264.get());
+        if (FAILED(transform->mft->SetOutputType(transform->output, h264.get(), 0))) {
+            const auto plain_h264 = VideoType(MFVideoFormat_H264, width, height, fps);
+            check_hresult(plain_h264->SetUINT32(MF_MT_AVG_BITRATE, bitrate));
+            check_hresult(plain_h264->SetUINT32(MF_MT_MPEG2_PROFILE, profile));
+            check_hresult(transform->mft->SetOutputType(transform->output, plain_h264.get(), 0));
+        }
         const auto nv12 = VideoType(MFVideoFormat_NV12, width, height, fps);
-        check_hresult(transform->mft->SetInputType(transform->input, nv12.get(), 0));
+        SetBt709Colorimetry(nv12.get());
+        if (FAILED(transform->mft->SetInputType(transform->input, nv12.get(), 0))) {
+            const auto plain_nv12 = VideoType(MFVideoFormat_NV12, width, height, fps);
+            check_hresult(transform->mft->SetInputType(transform->input, plain_nv12.get(), 0));
+        }
+        ApplyDesktopBitrate(api.get(), bitrate);
+        SetNumber(api.get(), CODECAPI_AVEncVideoMinQP, static_cast<ULONG>(DesktopVideoProfile::kMinQp));
+        SetNumber(api.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
         transform->Start();
         waiter_ = winrt::make_self<EventWaiter>();
         api_ = std::move(api);
@@ -346,11 +412,44 @@ private:
     void EncodeHardware(const RawFrame& raw, const std::function<int(const EncodedFrame&)>& output) {
         if (raw.Width() != width_ || raw.Height() != height_) Open(raw.Width(), raw.Height());
         const auto captured = raw.CapturedTimestamp();
+        const int64_t fps = std::clamp(config_.max_frame_rate, 1, 60);
+        const int64_t frame_us = 1'000'000 / fps;
+        const int64_t delta_us = (last_capture_us_ > 0 && captured > last_capture_us_)
+            ? (captured - last_capture_us_) : frame_us;
+        int64_t duration_us = delta_us <= frame_us * 3 / 2 ? frame_us
+            : std::clamp<int64_t>(delta_us, frame_us, DesktopVideoProfile::kRefreshHardwareMaxDurationUs);
         const bool sparse = last_capture_us_ > 0 && captured - last_capture_us_ >= 250'000;
         if (refresh_static_ && sparse && previous_sparse_) force_idr_ = true;
         last_capture_us_ = captured;
         previous_sparse_ = sparse;
+        const bool refresh_idr = std::exchange(refresh_idr_pending_, false);
+        if (refresh_idr) force_idr_ = true;
         if (std::exchange(force_idr_, false) && !SetNumber(api_.get(), CODECAPI_AVEncVideoForceKeyFrame, 1)) Open(width_, height_);
+        struct RefreshRestore {
+            const WindowsEncoder* encoder;
+            bool active{};
+            ~RefreshRestore() {
+                if (active && encoder && encoder->api_) {
+                    encoder->ApplyDesktopBitrate(encoder->api_.get(), encoder->config_.init_bitrate);
+                    SetNumber(encoder->api_.get(), CODECAPI_AVEncVideoMaxQP,
+                        static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
+                }
+            }
+        } refresh_restore{this, false};
+        if (refresh_idr && config_.init_bitrate > 0) {
+            const int boost_percent = config_.init_bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
+                ? DesktopVideoProfile::kRefreshHardwareBitratePercent
+                : DesktopVideoProfile::kPeakBitratePercent;
+            const int boosted = static_cast<int>(std::min<int64_t>(MaxBitrate(),
+                static_cast<int64_t>(config_.init_bitrate) * boost_percent / 100));
+            const int refresh_max_qp = config_.init_bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
+                ? DesktopVideoProfile::kRefreshMaxQp
+                : DesktopVideoProfile::kMaxQp;
+            ApplyDesktopBitrate(api_.get(), boosted);
+            SetNumber(api_.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(refresh_max_qp));
+            duration_us = DesktopVideoProfile::kRefreshHardwareMaxDurationUs;
+            refresh_restore.active = true;
+        }
         const auto* native = raw.NativeFrame();
         com_ptr<ID3D11Texture2D> uploaded;
         ID3D11Texture2D* texture{};
@@ -371,7 +470,7 @@ private:
         check_hresult(MFCreateSample(input.put()));
         check_hresult(input->AddBuffer(surface.get()));
         check_hresult(input->SetSampleTime(raw.CapturedTimestamp() * 10));
-        check_hresult(input->SetSampleDuration(10'000'000 / std::clamp(config_.max_frame_rate, 1, 60)));
+        check_hresult(input->SetSampleDuration(duration_us * 10));
         const auto deadline = GetTickCount64() + 120;
         while (!input_requests_) if (waiter_->Next(generator_.get(), deadline) == METransformNeedInput) ++input_requests_;
         check_hresult(transform_->mft->ProcessInput(transform_->input, input.get(), 0));
@@ -383,6 +482,12 @@ private:
         }
         com_ptr<IMFSample> sample;
         check_hresult(transform_->Pull(sample));
+        has_encoded_frame_ = true;
+        refresh_restore.active = false;
+        if (refresh_idr && config_.init_bitrate > 0) {
+            ApplyDesktopBitrate(api_.get(), config_.init_bitrate);
+            SetNumber(api_.get(), CODECAPI_AVEncVideoMaxQP, static_cast<ULONG>(DesktopVideoProfile::kMaxQp));
+        }
         winrt::check_pointer(sample.get());
         com_ptr<IMFMediaBuffer> bytes;
         check_hresult(sample->ConvertToContiguousBuffer(bytes.put()));
@@ -411,6 +516,10 @@ private:
         encoded.SetCapturedTimestamp(raw.CapturedTimestamp());
         encoded.SetEncodedTimestamp(clock_->CurrentTimeUs());
         encoded.SetFrameType(nal & idr ? VideoFrameType::kVideoFrameKey : VideoFrameType::kVideoFrameDelta);
+        h264_parser_.ParseBitstream(encoded.Buffer(), encoded.Size());
+        if (const auto qp = h264_parser_.GetLastSliceQp()) {
+            encoded.SetQp(*qp, 0, DesktopVideoProfile::kMaxQp, false);
+        }
         if (!reported_) {
             LOG_INFO("Hardware H.264 encoder produced a frame from {} input", uploaded ? "uploaded NV12" : "D3D11 NV12");
             reported_ = true;
@@ -426,10 +535,11 @@ private:
     com_ptr<IMFMediaEventGenerator> generator_;
     com_ptr<EventWaiter> waiter_;
     std::unique_ptr<OpenH264Encoder> software_;
+    H264BitstreamParser h264_parser_;
     std::atomic<uint64_t> resolution_{};
     UINT width_{}, height_{}, input_requests_{};
     int64_t last_capture_us_{};
-    bool force_idr_{}, refresh_static_{}, previous_sparse_{}, reported_{};
+    bool force_idr_{}, refresh_idr_pending_{}, refresh_static_{}, previous_sparse_{}, reported_{}, using_vbr_{}, has_encoded_frame_{};
 };
 
 class WindowsDecoder final : public MediaCodec {

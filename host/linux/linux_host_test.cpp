@@ -271,9 +271,9 @@ void CheckVideoCadence() {
     // Retry a prepared frame immediately if send_video did not accept it.
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
     cadence.Submitted(now);
-    for (int i = 0; i < 6; ++i) {
-        Check(cadence.Next(frame, 2, 2, now + 66ms) == FrameSubmission::skip);
-        now += 67ms;
+    for (int i = 0; i < 8; ++i) {
+        Check(cadence.Next(frame, 2, 2, now + 39ms) == FrameSubmission::skip);
+        now += 40ms;
         Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
         cadence.Submitted(now);
     }
@@ -311,23 +311,27 @@ void CheckVideoCadence() {
 
     p2premote::DesktopRefreshCadence isolated_update;
     isolated_update.SubmitCapture(now, false);
-    Check(!isolated_update.Refining() && !isolated_update.RepeatDue(now + 67ms));
+    Check(!isolated_update.Refining() && !isolated_update.RepeatDue(now + 40ms));
     Check(isolated_update.RepeatDue(now + 900ms));
     isolated_update.SubmitCapture(now + 500ms, true);
     Check(!isolated_update.KeyframeDue(now + 750ms));
 
+    p2premote::DesktopRefreshCadence large_single_update;
+    large_single_update.SubmitCapture(now, true, true);
+    Check(!large_single_update.KeyframeDue(now + 99ms));
+    Check(large_single_update.KeyframeDue(now + 100ms));
+
     p2premote::DesktopRefreshCadence motion;
     motion.SubmitCapture(now, true);
     motion.SubmitCapture(now + 50ms, true);
-    motion.SubmitCapture(now + 100ms, true);
-    Check(!motion.KeyframeDue(now + 299ms));
-    motion.SubmitCapture(now + 240ms, true);
-    Check(!motion.KeyframeDue(now + 300ms));
-    Check(motion.KeyframeDue(now + 440ms));
-    motion.SubmitRepeat(now + 440ms);
+    Check(!motion.KeyframeDue(now + 149ms));
+    motion.SubmitCapture(now + 140ms, true);
+    Check(!motion.KeyframeDue(now + 200ms));
+    Check(motion.KeyframeDue(now + 240ms));
+    motion.SubmitRepeat(now + 240ms);
     Check(!motion.KeyframeDue(now + 1s));
     motion.SubmitCapture(now + 1s, true);
-    Check(!motion.KeyframeDue(now + 1300ms));
+    Check(!motion.KeyframeDue(now + 1150ms));
 }
 
 void CheckFrameFormatsAndActivity() {
@@ -364,6 +368,19 @@ void CheckFrameFormatsAndActivity() {
     auto bgra = packed;
     bgra.format = VideoPixelFormat::bgra32;
     Check(converted.Convert(bgra, 4, 4) && std::ranges::equal(converted.Pixels(), scaled));
+    // Verify limited-range BT.709 color conversion matches Windows D3D11 / viewer shader.
+    std::array<std::uint8_t, 16> white_bgra{255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255};
+    const VideoFrameView white_view{2, 2, VideoPixelFormat::bgra32, white_bgra.data(), 8, nullptr, 0, 0, 0, {}};
+    Check(converted.Convert(white_view, 2, 2) && converted.Pixels().size() == 6);
+    Check(converted.Pixels()[0] == 235 && converted.Pixels()[4] == 128 && converted.Pixels()[5] == 128);
+    std::array<std::uint8_t, 16> green_bgra{0, 255, 0, 255, 0, 255, 0, 255,
+        0, 255, 0, 255, 0, 255, 0, 255};
+    const VideoFrameView green_view{2, 2, VideoPixelFormat::bgra32, green_bgra.data(), 8, nullptr, 0, 0, 0, {}};
+    Check(converted.Convert(green_view, 2, 2) && converted.Pixels().size() == 6);
+    Check(std::abs(static_cast<int>(converted.Pixels()[0]) - 173) <= 2);
+    Check(std::abs(static_cast<int>(converted.Pixels()[4]) - 42) <= 2);
+    Check(std::abs(static_cast<int>(converted.Pixels()[5]) - 26) <= 2);
 
     VideoFrameCadence cadence;
     const auto now = VideoFrameCadence::Clock::now();

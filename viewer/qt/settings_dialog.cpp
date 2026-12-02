@@ -611,8 +611,8 @@ QScrollArea* SettingsDialog::buildPicturePage() {
 
     bitrate_combo_ = new QComboBox(video_card);
     bitrate_combo_->addItem(QStringLiteral("省流 · 2 Mbps"), 0);
-    bitrate_combo_->addItem(QStringLiteral("自动 · 8 Mbps"), 1);
-    bitrate_combo_->addItem(QStringLiteral("清晰 · 16 Mbps"), 2);
+    bitrate_combo_->addItem(QStringLiteral("自动 · 12 Mbps"), 1);
+    bitrate_combo_->addItem(QStringLiteral("清晰 · 24 Mbps"), 2);
     vform->addRow(QStringLiteral("默认画质码率"), bitrate_combo_);
 
     video_layout->addLayout(vform);

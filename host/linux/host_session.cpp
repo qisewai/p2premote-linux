@@ -174,8 +174,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
     params.turn_mode = turn;
     params.enable_srtp = true;
     ConfigureMiniRtcDesktopVideo(params, config_.fps);
-    params.hardware_acceleration = config_.system_service ? IsServiceHardwareEncodingEnabled()
-        : config_.backend == BackendPreference::kms && config_.fps > 30;
+    params.hardware_acceleration = config_.system_service ? IsServiceHardwareEncodingEnabled() : true;
     params.native_video_output = false;
     params.on_signal_status = [](SignalStatus, const char*, size_t, void*) {};
     params.on_signal_message = [](const char*, size_t, void*) {};

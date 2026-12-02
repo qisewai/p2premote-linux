@@ -38,11 +38,14 @@ int main() {
     const auto encode_settings = [](InputKind kind, StreamQuality resolution, std::uint32_t bps) {
         return EncodeInput(VideoSettingsPacket(kind, resolution, bps, 27, 50));
     };
-    auto request_bytes = encode_settings(InputKind::set_video_settings, hd, 16'000'000);
+    auto request_bytes = encode_settings(InputKind::set_video_settings, hd, 24'000'000);
     const auto request = DecodeInput(request_bytes);
     passed &= check(request && request->kind == InputKind::set_video_settings
         && request->code == static_cast<std::uint16_t>(hd) && request->sequence == 27
-        && VideoSettingsBitrate(*request) == 16'000'000, "Could not decode the exact requested bitrate");
+        && VideoSettingsBitrate(*request) == 24'000'000, "Could not decode the exact requested bitrate");
+    const auto auto_request = DecodeInput(encode_settings(InputKind::set_video_settings, hd, 12'000'000));
+    passed &= check(auto_request && VideoSettingsBitrate(*auto_request) == 12'000'000,
+        "Could not decode the automatic bitrate preset");
     request_bytes[0] = 1;
     passed &= check(!DecodeInput(request_bytes), "Accepted a video request from the previous protocol");
     const auto reply = DecodeInput(encode_settings(InputKind::video_settings_reply, hd, 7'850'000));
@@ -53,7 +56,7 @@ int main() {
     passed &= check(!DecodeInput(encode_settings(InputKind::set_video_settings, static_cast<StreamQuality>(0xffff), 2'000'000))
         && !DecodeInput(encode_settings(InputKind::set_video_settings, hd, 0))
         && !DecodeInput(encode_settings(InputKind::set_video_settings, hd, 1'999'999))
-        && !DecodeInput(encode_settings(InputKind::video_settings_reply, hd, 16'000'001)),
+        && !DecodeInput(encode_settings(InputKind::video_settings_reply, hd, max_video_bitrate_bps + 1)),
         "Accepted malformed video settings");
     const std::uint16_t audio_flags = p2premote::audio_flag_speaker | p2premote::audio_flag_mic;
     const auto audio_req = DecodeInput(EncodeInput({InputKind::set_audio_settings, audio_flags, 0, 0, 28, 55}));
@@ -157,6 +160,20 @@ int main() {
     settings.Update(changed, 1700, sequence, send);
     passed &= check(settings.Update(changed, 4700, sequence, send) && sends.size() == 3,
         "Unacknowledged settings did not settle at their timeout");
+    const VideoSettings high{hd, 24'000'000};
+    settings.Update(high, 4800, sequence, send);
+    passed &= check(sends.size() == 4 && VideoSettingsBitrate(sends.back()) == 24'000'000,
+        "Did not send high bitrate setting");
+    passed &= check(!settings.Update(high, 7800, sequence, send) && sends.size() == 5
+        && VideoSettingsBitrate(sends.back()) == legacy_max_video_bitrate_bps,
+        "High bitrate timeout did not fall back to legacy 16 Mbps limit");
+    const auto legacy_confirmed = settings.Acknowledge(VideoSettingsPacket(
+        InputKind::video_settings_reply, hd, legacy_max_video_bitrate_bps, sends.back().sequence, 7800));
+    passed &= check(legacy_confirmed && legacy_confirmed->settings == high
+        && legacy_confirmed->applied_bitrate == legacy_max_video_bitrate_bps,
+        "Legacy bitrate fallback reply did not settle the pending request");
+    settings.Update(high, 7900, sequence, send);
+    passed &= check(sends.size() == 5, "Legacy-settled high bitrate re-triggered unexpectedly");
 
     InputSendState pointer;
     std::vector<InputPacket> reliable;

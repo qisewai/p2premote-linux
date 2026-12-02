@@ -1,4 +1,5 @@
 #include "d3d11_preview.h"
+#include "desktop_refresh_cadence.h"
 #include "direct_signal.h"
 #include "minirtc_call.h"
 #include "qpc.h"
@@ -270,6 +271,120 @@ int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& view
     return final >= first + 1.0 || (first >= 40 && final >= 40) ? 0 : 1;
 }
 
+double ComputeTextPsnr(const DecodedFrame& frame, const std::vector<std::uint8_t>& reference) {
+    std::vector<std::uint8_t> readback;
+    int stride{};
+    const auto* y = ReadLuma(frame, readback, stride);
+    if (!y || y[16 * stride + 16] <= 180) return -1.0;
+    double squared_error{};
+    for (unsigned row = 0; row < height; ++row) {
+        for (unsigned x = 100; x < 1370; ++x) {
+            const int delta = y[row * stride + x] - reference[row * width + x];
+            squared_error += delta * delta;
+        }
+    }
+    return 10 * std::log10(255.0 * 255 * 1270 * height / std::max(1.0, squared_error));
+}
+
+void CheckSoftwareDecodeHighProfile(ID3D11Device* device, const std::vector<Nv12Frame>& pages) {
+    const auto host_events = std::make_shared<StreamEvents>();
+    const auto viewer_events = std::make_shared<StreamEvents>();
+    ConnectionOptions options;
+    options.ice_trace_dir = std::filesystem::temp_directory_path() / L"P2PRemote" / L"sw-decode-high-test";
+    MiniRtcCall hw_host(true, host_events, options, false, 60, device);
+    MiniRtcCall sw_viewer(false, viewer_events, options, false, 60, nullptr);
+    PeerState a, b;
+    const auto pump = [&] {
+        Relay(*host_events, sw_viewer, L"host", a);
+        Relay(*viewer_events, hw_host, L"viewer", b);
+    };
+    const auto connect_deadline = Clock::now() + 12s;
+    while (!a.connected || !b.connected) {
+        pump();
+        if (Clock::now() >= connect_deadline) throw std::runtime_error("SW decode compatibility connect timed out");
+        std::this_thread::sleep_for(1ms);
+    }
+    if (!hw_host.SetVideoBitrate(12'000'000)) throw std::runtime_error("Cannot set bitrate for SW decode check");
+    int decoded = 0;
+    const auto run_deadline = Clock::now() + 3s;
+    for (int i = 0; i < 30 && Clock::now() < run_deadline; ++i) {
+        hw_host.Submit(pages[i == 29 ? 31 : (i % 31)], i == 25);
+        std::this_thread::sleep_for(16ms);
+        pump();
+        if (const auto frame = sw_viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
+            ++decoded;
+        }
+    }
+    if (decoded < 5) {
+        throw std::runtime_error("OpenH264 software decoder failed to decode hardware H.264 stream");
+    }
+    std::printf("Software OpenH264 decoder decoded %d frames from hardware MFT stream\n", decoded);
+}
+
+int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump) {
+    std::vector<std::uint8_t> reference;
+    const auto pages = ScrollingPage(device, &reference);
+
+    const auto run_pass = [&](int bitrate_bps, double min_sharp_psnr) {
+        if (!host.SetVideoBitrate(bitrate_bps)) throw std::runtime_error("Cannot set settled-recovery test bitrate");
+        DesktopRefreshCadence cadence;
+        for (unsigned i = 0; i < 90; ++i) {
+            const auto now = DesktopRefreshCadence::Clock::now();
+            cadence.SubmitCapture(now, true, i == 0);
+            host.Submit(pages[i % 31]);
+            std::this_thread::sleep_for(16ms);
+            pump();
+            viewer.TakeFrame();
+        }
+        // Drain any stale marker frame before starting the final stopped frame measurement.
+        std::this_thread::sleep_for(25ms);
+        pump();
+        viewer.TakeFrame();
+
+        const auto stop_time = DesktopRefreshCadence::Clock::now();
+        cadence.SubmitCapture(stop_time, true, false);
+        host.Submit(pages.back());
+
+        double first_psnr = -1.0;
+        double best_200 = -1.0;
+        double best_500 = -1.0;
+        double sharp_ms = -1.0;
+        const auto poll = [&] {
+            pump();
+            if (const auto frame = viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
+                const double psnr = ComputeTextPsnr(*frame, reference);
+                if (psnr >= 0.0) {
+                    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                        DesktopRefreshCadence::Clock::now() - stop_time).count();
+                    if (first_psnr < 0.0) first_psnr = psnr;
+                    if (elapsed_ms <= 220.0) best_200 = std::max(best_200, psnr);
+                    if (elapsed_ms <= 550.0) best_500 = std::max(best_500, psnr);
+                    if (sharp_ms < 0.0 && psnr >= min_sharp_psnr) sharp_ms = elapsed_ms;
+                }
+            }
+        };
+
+        while (DesktopRefreshCadence::Clock::now() - stop_time < 700ms) {
+            const auto now = DesktopRefreshCadence::Clock::now();
+            if (cadence.Refining() && cadence.RepeatDue(now)) {
+                const bool request_kf = cadence.KeyframeDue(now);
+                cadence.SubmitRepeat(now);
+                host.Submit(pages.back(), request_kf);
+            }
+            poll();
+            std::this_thread::sleep_for(5ms);
+        }
+        std::printf("Settled recovery (%d bps): first=%.2f dB, 200ms=%.2f dB, 500ms=%.2f dB, time_to_%.0fdB=%.1f ms\n",
+            bitrate_bps, first_psnr, best_200, best_500, min_sharp_psnr, sharp_ms);
+        return best_500 >= min_sharp_psnr;
+    };
+
+    const bool ok_2m = run_pass(2'000'000, 24.0);
+    const bool ok_12m = run_pass(12'000'000, 32.0);
+    CheckSoftwareDecodeHighProfile(device, pages);
+    return (ok_2m && ok_12m) ? 0 : 1;
+}
+
 int Run(std::string_view mode) {
     winrt::com_ptr<ID3D11Device> device;
     try {
@@ -299,6 +414,7 @@ int Run(std::string_view mode) {
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
     if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
+    if (mode == "--settled-recovery") return CheckSettledRecovery(device.get(), host, viewer, pump);
     if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
@@ -442,8 +558,8 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
-                mode != "--lan-video" && mode != "--static-detail") {
-            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail]");
+                mode != "--lan-video" && mode != "--static-detail" && mode != "--settled-recovery") {
+            throw std::runtime_error("Usage: idle_scroll_test [--continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();

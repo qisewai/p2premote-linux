@@ -34,6 +34,24 @@ void TestDesktopStartupBudget() {
         throw std::runtime_error("subsequent settings reset the transport estimate");
     }
 
+    CongestionControl clean_direct(24'000'000);
+    clean_direct.SetRelayPath(false, now);
+    clean_direct.OnNetworkAvailability({now, true});
+    const auto high_initial = clean_direct.OnProcessInterval({now});
+    if (!high_initial.target_rate || high_initial.target_rate->target_rate.bps() != 24'000'000) {
+        throw std::runtime_error("24 Mbps desktop budget was clamped by old network ceiling");
+    }
+    if (clean_direct.DesktopMediaBudget(24'000'000, 5, now) != 21'600'000) {
+        throw std::runtime_error("clean direct link did not unlock 90% desktop media budget");
+    }
+    if (clean_direct.DesktopMediaBudget(24'000'000, 20, now) != 21'120'000) {
+        throw std::runtime_error("queued link did not retain 88% desktop media ceiling");
+    }
+    clean_direct.SetRelayPath(true, now + TimeDelta::Millis(10));
+    if (clean_direct.DesktopMediaBudget(24'000'000, 5, now + TimeDelta::Millis(10)) != 21'120'000) {
+        throw std::runtime_error("relay link did not retain 88% desktop media ceiling");
+    }
+
     CongestionControl standard;
     standard.SetRelayPath(true, now);
     const auto relay = standard.OnProcessInterval({now});

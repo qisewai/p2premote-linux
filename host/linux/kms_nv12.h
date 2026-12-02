@@ -76,7 +76,7 @@ private:
             attribute vec2 position;
             void main() { gl_Position = vec4(position, 0.0, 1.0); }
         )";
-        // BT.601 limited range, matching the libyuv path used for BGRA input.
+        // BT.709 limited range, matching Windows D3D11 and shared CPU BGRA->NV12 conversion.
         constexpr auto fragment = R"(
             precision highp float;
             uniform sampler2D video;
@@ -85,13 +85,13 @@ private:
                 return texture2D(video, vec2(x, y) / image_size).rgb;
             }
             float luma(float x, float y) {
-                return 16.0 / 255.0 + dot(rgb(x, y), vec3(0.256788, 0.504129, 0.097906));
+                return 16.0 / 255.0 + dot(rgb(x, y), vec3(0.182586, 0.614231, 0.062007));
             }
             vec2 chroma(float x, float y) {
                 vec3 c = rgb(x, y);
                 return vec2(128.0 / 255.0) + vec2(
-                    dot(c, vec3(-0.148223, -0.290993, 0.439216)),
-                    dot(c, vec3(0.439216, -0.367788, -0.071427)));
+                    dot(c, vec3(-0.100644, -0.338572, 0.439216)),
+                    dot(c, vec3(0.439216, -0.398942, -0.040274)));
             }
             void main() {
                 float x = gl_FragCoord.x * 4.0 - 2.0;

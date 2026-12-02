@@ -25,6 +25,7 @@ patches=(
     "$tools_dir/DesktopSettledKeyframe.patch"
     "$tools_dir/DesktopSettledKeyframeLinux.patch"
     "$tools_dir/DesktopQualityFirstStartup.patch"
+    "$tools_dir/DesktopHighQualityAndRecovery.patch"
     "$tools_dir/LinuxFastIce.patch"
     "$tools_dir/LinuxVaapiEncoder.patch"
 )

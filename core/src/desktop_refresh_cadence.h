@@ -8,21 +8,23 @@ namespace p2premote {
 class DesktopRefreshCadence {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr auto refinement_interval = std::chrono::microseconds(1'000'000 / 15);
+    static constexpr auto refinement_interval = std::chrono::milliseconds(40);
+    static constexpr unsigned refinement_burst_frames = 8;
+    static constexpr auto settled_keyframe_delay = std::chrono::milliseconds(100);
+    static constexpr auto motion_gap = std::chrono::milliseconds(200);
 
-    void SubmitCapture(Clock::time_point now, bool refine) noexcept {
-        // Finish motion with a short run of repeats before the idle heartbeat.
-        if (!last_capture_ || now - *last_capture_ > std::chrono::milliseconds(150)) {
+    void SubmitCapture(Clock::time_point now, bool refine, bool large_change = false) noexcept {
+        // Finish motion with a rapid burst of repeats before settling into idle heartbeats.
+        if (!last_capture_ || now - *last_capture_ > motion_gap) {
             motion_frames_ = 1;
-            motion_started_ = now;
-        } else if (motion_frames_ < 3) {
+        } else if (motion_frames_ < 2) {
             ++motion_frames_;
         }
-        if (motion_frames_ == 3 && now - motion_started_ >= std::chrono::milliseconds(100)) {
+        if (refine && (motion_frames_ >= 2 || large_change)) {
             keyframe_pending_ = true;
         }
         last_capture_ = now;
-        if (refine) refinements_ = 6;
+        if (refine) refinements_ = refinement_burst_frames;
         last_submission_ = now;
     }
 
@@ -35,7 +37,7 @@ public:
     }
 
     bool KeyframeDue(Clock::time_point now) const noexcept {
-        return keyframe_pending_ && last_capture_ && now - *last_capture_ >= std::chrono::milliseconds(200);
+        return keyframe_pending_ && last_capture_ && now - *last_capture_ >= settled_keyframe_delay;
     }
 
     void SubmitRepeat(Clock::time_point now) noexcept {

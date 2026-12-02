@@ -17,13 +17,16 @@ enum class InputButton : std::uint16_t { left = 1, right, middle };
 enum class StreamQuality : std::uint16_t { p720 = 1, p1080, p1440 };
 enum class VideoBitratePreset : std::uint16_t { economy = 1, automatic, detail };
 
+inline constexpr std::uint32_t legacy_max_video_bitrate_bps = 16'000'000;
+inline constexpr std::uint32_t max_video_bitrate_bps = 32'000'000;
+
 constexpr std::uint32_t VideoBitrateLimit(VideoBitratePreset preset) noexcept {
     switch (preset) {
     case VideoBitratePreset::economy: return 2'000'000;
-    case VideoBitratePreset::detail: return 16'000'000;
-    case VideoBitratePreset::automatic: return 8'000'000;
+    case VideoBitratePreset::detail: return 24'000'000;
+    case VideoBitratePreset::automatic: return 12'000'000;
     }
-    return 8'000'000;
+    return 12'000'000;
 }
 
 constexpr bool IsVideoSettingsMessage(InputKind kind) noexcept {

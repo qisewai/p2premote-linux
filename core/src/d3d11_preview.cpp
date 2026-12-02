@@ -37,10 +37,10 @@ float4 ps_main(Vertex vertex) : SV_Target {
 }
 
 float4 Nv12Color(float luma, float2 chroma_value) {
-    // Match the limited-range BT.709 coefficients used by the libyuv fallback.
-    float y = (luma * 255.0 - 16.0) / 219.0;
-    float2 uv = (chroma_value - 128.0 / 255.0) / 64.0;
-    float3 rgb = y + float3(115.0 * uv.y, dot(uv, float2(-14.0, -34.0)), 128.0 * uv.x);
+    // Limited-range BT.709 matching Windows/Linux capture conversion and the OpenGL viewer.
+    float y = (luma - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 uv = (chroma_value - 128.0 / 255.0) * (255.0 / 224.0);
+    float3 rgb = y + float3(1.5748 * uv.y, dot(uv, float2(-0.187324, -0.468124)), 1.8556 * uv.x);
     return float4(saturate(rgb), 1);
 }
 

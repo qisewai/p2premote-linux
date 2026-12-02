@@ -1,5 +1,6 @@
 #include "capture_pixels.h"
 
+#include "bt709_nv12.h"
 #include "d3d11_video.h"
 #include "dxgi_capturer.h"
 #include "video_frame.h"
@@ -11,36 +12,8 @@ namespace p2premote {
 namespace {
 
 void ConvertBgraToNv12Cpu(const std::uint8_t* src, int src_pitch, int src_w, int src_h,
-    std::uint8_t* dst_y, std::uint8_t* dst_uv, int dst_w, int dst_h) noexcept {
-    const auto map_x = [src_w, dst_w](int x) noexcept {
-        return std::min(src_w - 1, static_cast<int>((static_cast<std::int64_t>(x) * src_w) / dst_w));
-    };
-    const auto map_y = [src_h, dst_h](int y) noexcept {
-        return std::min(src_h - 1, static_cast<int>((static_cast<std::int64_t>(y) * src_h) / dst_h));
-    };
-    for (int y = 0; y < dst_h; ++y) {
-        const auto* row = src + static_cast<std::size_t>(map_y(y)) * src_pitch;
-        auto* out_y = dst_y + static_cast<std::size_t>(y) * dst_w;
-        for (int x = 0; x < dst_w; ++x) {
-            const auto* p = row + static_cast<std::size_t>(map_x(x)) * 4;
-            const int b = p[0], g = p[1], r = p[2];
-            out_y[x] = static_cast<std::uint8_t>(std::clamp(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16, 16, 235));
-        }
-    }
-    for (int y = 0; y < dst_h; y += 2) {
-        const auto* row0 = src + static_cast<std::size_t>(map_y(y)) * src_pitch;
-        const auto* row1 = src + static_cast<std::size_t>(map_y(y + 1)) * src_pitch;
-        auto* out_uv = dst_uv + static_cast<std::size_t>(y / 2) * dst_w;
-        for (int x = 0; x < dst_w; x += 2) {
-            const auto sx0 = static_cast<std::size_t>(map_x(x)) * 4;
-            const auto sx1 = static_cast<std::size_t>(map_x(x + 1)) * 4;
-            const int b = (row0[sx0] + row0[sx1] + row1[sx0] + row1[sx1] + 2) >> 2;
-            const int g = (row0[sx0 + 1] + row0[sx1 + 1] + row1[sx0 + 1] + row1[sx1 + 1] + 2) >> 2;
-            const int r = (row0[sx0 + 2] + row0[sx1 + 2] + row1[sx0 + 2] + row1[sx1 + 2] + 2) >> 2;
-            out_uv[x] = static_cast<std::uint8_t>(std::clamp(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128, 16, 240));
-            out_uv[x + 1] = static_cast<std::uint8_t>(std::clamp(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128, 16, 240));
-        }
-    }
+    std::uint8_t* dst_y, std::uint8_t* dst_uv, int dst_w, int dst_h) {
+    ConvertBgraToNv12Bt709Scaled(src, src_pitch, src_w, src_h, dst_y, dst_w, dst_uv, dst_w, dst_w, dst_h);
 }
 
 } // namespace
