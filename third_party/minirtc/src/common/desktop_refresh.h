@@ -5,11 +5,8 @@
 
 namespace minirtc {
 
-constexpr std::size_t EstimateDesktopRefreshKeyframeBytes(
-    std::size_t sample, bool measured_refresh, bool severe_idle_retry) {
-  // Keep a margin for the first estimate based on an ordinary IDR. A measured
-  // recovery frame, or a severe retry on a drained queue, uses the sample.
-  return measured_refresh || severe_idle_retry ? sample : sample + (sample + 3) / 4;
+constexpr bool DesktopCaptureIsQuiet(int64_t capture_us, int64_t now_us) {
+  return capture_us > 0 && now_us - capture_us >= 40'000;
 }
 
 struct DesktopRefreshSubmission {

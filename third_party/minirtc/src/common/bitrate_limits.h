@@ -22,9 +22,6 @@ struct DesktopVideoProfile {
   static constexpr int kRefreshOpenH264Fps = 4;
   static constexpr int64_t kMaxHardwareSampleDurationUs = 250'000;
   static constexpr float kSettledKeyframeMinNormalizedQp = 0.36f;
-  static constexpr float kSettledKeyframeSevereNormalizedQp = 0.65f;
-  static constexpr int64_t kSettledKeyframeBudgetMs = 200;
-  static constexpr int64_t kSettledKeyframeCooldownMs = 500;
   static constexpr int64_t kSettledKeyframeMaxQueueMs = 40;
 
   static constexpr int VbvBufferBytes(int bitrate_bps) {

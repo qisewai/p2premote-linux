@@ -21,6 +21,8 @@
 
 namespace minirtc {
 
+bool H264HasIndependentIdr(const uint8_t* data, size_t size);
+
 // Stateful H.264 Annex-B bitstream parser used to extract the base QP from
 // the last VCL slice. SPS/PPS state is retained between frames.
 class H264BitstreamParser {

@@ -261,7 +261,6 @@ class IceTransportController
     size_t last_keyframe_bytes = 0;
     int64_t last_keyframe_bitrate_bps = 0;
     int64_t desktop_refresh_capacity_bps = 0;
-    bool last_keyframe_was_refinement = false;
     int64_t latest_desktop_capture_us = 0;
     int64_t latest_desktop_output_capture_us = 0;
     uint64_t latest_desktop_output_generation = 0;
@@ -494,17 +493,17 @@ class IceTransportController
                                  int retry_width, int retry_height);
   int64_t DesktopRefreshMediaBitrate(const StreamContext& context) const;
   float DesktopRefreshSourceQp(const StreamContext& context, DesktopRefreshSubmission refresh) const;
-  size_t DesktopSettledReferenceBudget(const StreamContext& context, DesktopRefreshSubmission refresh) const;
+  size_t DesktopSettledReferenceBudget(const StreamContext& context, DesktopRefreshSubmission refresh,
+                                      int64_t deadline_us = 0) const;
   bool TryDesktopSettledReference(const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
                                   DesktopRefreshSubmission refresh, RawFrame& frame, uint64_t generation,
                                   int64_t source_us, int64_t deadline_us);
+  struct StagedDesktopReference;
+  void QueueStagedDesktopReference(std::shared_ptr<StagedDesktopReference> job);
   void ScheduleDesktopKeyframeRepair(const std::string& channel, RawFrame pixels,
                                      int64_t source_us, uint64_t generation);
   bool CanEncodeDesktopRefresh(const StreamContext& context,
                                DesktopRefreshSubmission refresh) const;
-  bool ShouldUseDesktopRefreshKeyframe(const StreamContext& context,
-                                       DesktopRefreshSubmission refresh,
-                                       int width, int height, int64_t now_ms) const;
   int OnVideoEncoded(const std::string& channel_name,
                      const std::shared_ptr<StreamContext>& context,
                      int queue_delay_ms, bool measure_encode_delay,
@@ -512,7 +511,8 @@ class IceTransportController
                      uint64_t settings_generation, int64_t desktop_source_us,
                      bool desktop_refresh_keyframe, std::shared_ptr<MediaCodec> replacement = {},
                      DesktopRefreshSubmission refresh = {}, int64_t deadline_us = 0,
-                     const DesktopReferenceCommit& commit_reference = {});
+                     const DesktopReferenceCommit& commit_reference = {},
+                     std::optional<int> replacement_bitrate = std::nullopt);
 
   std::map<std::string, std::shared_ptr<StreamContext>> stream_senders_;
   std::map<std::string, std::shared_ptr<StreamContext>> stream_receivers_;
@@ -588,6 +588,10 @@ class IceTransportController
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
+  // Only the encode queue starts staging jobs. Stop it before joining this
+  // worker during teardown.
+  std::unique_ptr<TaskQueueLockFree> task_queue_desktop_reference_;
+  std::weak_ptr<StagedDesktopReference> staged_desktop_reference_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;
   webrtc::DataSize congestion_window_size_;

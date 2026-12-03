@@ -181,6 +181,16 @@ class PacingController {
   // packets in the queue, given the current size and bitrate, ignoring prio.
   TimeDelta ExpectedQueueTime() const;
 
+  struct MediaPacingState {
+    DataRate rate = DataRate::Zero();
+    DataSize burst = DataSize::Zero();
+    DataSize debt = DataSize::Zero();
+    Timestamp debt_time = Timestamp::MinusInfinity();
+
+    DataSize BytesAvailable(Timestamp now, TimeDelta window, DataSize queued) const;
+  };
+  MediaPacingState GetMediaPacingState() const;
+
   void SetQueueTimeLimit(TimeDelta limit);
   void SetDrainLargeQueues(bool drain) { drain_large_queues_ = drain; }
 

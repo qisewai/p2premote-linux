@@ -126,6 +126,7 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
 void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill) {
   RunOrPost([this, burst_interval, incremental_refill] {
     pacing_controller_.SetSendBurstInterval(burst_interval, incremental_refill);
+    MaybeScheduleProcessPackets();
   });
 }
 
@@ -329,6 +330,11 @@ webrtc::TimeDelta PacedSender::ExpectedQueueTime() const {
   return GetStats().expected_queue_time;
 }
 
+webrtc::DataSize PacedSender::MediaSendBudget(webrtc::TimeDelta window) const {
+  const auto stats = GetStats();
+  return stats.media_pacing.BytesAvailable(clock_->CurrentTime(), window, stats.queue_size);
+}
+
 webrtc::DataSize PacedSender::QueueSizeData() const {
   return GetStats().queue_size;
 }
@@ -451,6 +457,7 @@ void PacedSender::UpdateStats() {
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();
   new_stats.queue_size = pacing_controller_.QueueSizeData();
+  new_stats.media_pacing = pacing_controller_.GetMediaPacingState();
   OnStatsUpdated(new_stats);
 }
 

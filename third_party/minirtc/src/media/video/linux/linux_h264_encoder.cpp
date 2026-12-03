@@ -38,12 +38,7 @@ public:
     }
 
     int Init(const MediaCodecConfig& config) override {
-        config_ = config;
-        max_bitrate_ = std::max(config.max_bitrate, 1);
-        wanted_bitrate_.store(std::clamp(config.init_bitrate, 1, max_bitrate_));
-        packet_ = av_packet_alloc();
-        surface_ = av_frame_alloc();
-        if (!packet_ || !surface_) return -1;
+        if (!InitBuffers(config)) return -1;
         const auto bitrate = wanted_bitrate_.load();
         if ((codec_ = avcodec_find_encoder_by_name("h264_vaapi"))) {
             for (int index = 128; index < 144; ++index) {
@@ -122,7 +117,44 @@ public:
         return using_nvenc_ ? "FFmpeg H.264 NVENC" : "FFmpeg H.264 VAAPI";
     }
 
+    bool SupportsStagedDesktopReference() const override {
+        return config_.allow_controlled_desktop_reference &&
+            config_.video_content_type == VideoContentType::ScreenContent &&
+            config_.video_degradation_preference == VideoDegradationPreference::MaintainResolution &&
+            !using_software_.load();
+    }
+
+    DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const override {
+        if (!SupportsStagedDesktopReference() || !encoder_) return {};
+        std::shared_ptr<AVBufferRef> device;
+        if (device_) {
+            auto* ref = av_buffer_ref(device_);
+            if (!ref) return {};
+            device.reset(ref, [](AVBufferRef* buffer) { av_buffer_unref(&buffer); });
+        }
+        return [clock = clock_, codec = codec_, device = std::move(device)](
+                   const MediaCodecConfig& config) -> std::shared_ptr<MediaCodec> {
+            auto candidate = std::make_shared<LinuxH264Encoder>(clock);
+            if (!candidate->InitBuffers(config)) return {};
+            candidate->codec_ = codec;
+            if (device && !(candidate->device_ = av_buffer_ref(device.get()))) return {};
+            candidate->using_nvenc_ = !device;
+            if (!candidate->Open(config.init_width, config.init_height,
+                                 candidate->wanted_bitrate_.load())) return {};
+            return candidate;
+        };
+    }
+
 private:
+    bool InitBuffers(const MediaCodecConfig& config) {
+        config_ = config;
+        max_bitrate_ = std::max(config.max_bitrate, 1);
+        wanted_bitrate_.store(std::clamp(config.init_bitrate, 1, max_bitrate_));
+        packet_ = av_packet_alloc();
+        surface_ = av_frame_alloc();
+        return packet_ && surface_;
+    }
+
     bool Open(int width, int height, int bitrate) {
 #ifdef AV_PROFILE_H264_HIGH
         constexpr int baseline = AV_PROFILE_H264_BASELINE;
@@ -158,6 +190,10 @@ private:
         encoder_->bit_rate = bitrate;
         encoder_->rc_max_rate = DesktopVideoProfile::PeakBitrateBps(bitrate, max_bitrate_);
         encoder_->rc_buffer_size = DesktopVideoProfile::VbvBufferBits(bitrate);
+        if (config_.desktop_reference_buffer_bits > 0) {
+            encoder_->rc_initial_buffer_occupancy =
+                std::min(config_.desktop_reference_buffer_bits, encoder_->rc_buffer_size);
+        }
         encoder_->qmin = DesktopVideoProfile::kMinQp;
         encoder_->qmax = DesktopVideoProfile::kMaxQp;
         encoder_->color_range = AVCOL_RANGE_MPEG;
@@ -184,6 +220,10 @@ private:
                 av_opt_set_int(options, "zerolatency", 1, 0) < 0 ||
                 av_opt_set_int(options, "forced-idr", 1, 0) < 0 ||
                 av_opt_set_int(options, "delay", 0, 0) < 0) return false;
+            if (config_.desktop_reference_initial_qp >= 0) {
+                // Seed the first IDR without changing the motion VBR QP bounds.
+                av_opt_set_int(options, "init_qpI", config_.desktop_reference_initial_qp, 0);
+            }
         }
         if (avcodec_open2(encoder_, codec_, nullptr) < 0) {
             avcodec_free_context(&encoder_);
@@ -192,6 +232,8 @@ private:
         width_.store(width);
         height_.store(height);
         active_bitrate_ = bitrate;
+        config_.desktop_reference_buffer_bits = 0;
+        config_.desktop_reference_initial_qp = -1;
         last_open_ = std::chrono::steady_clock::now();
         request_idr_.store(true);
         return true;

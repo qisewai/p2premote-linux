@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 
 namespace minirtc {
 enum class FecMode { kOff, kFixed, kAdaptive };
@@ -27,6 +28,8 @@ enum class FecDecision {
 };
 const char *FecDecisionName(FecDecision reason);
 
+inline constexpr double kDefaultMediaPayloadFraction = 0.94;
+
 struct FecFeedbackSnapshot {
   size_t samples = 0, lost = 0, max_loss_run = 0;
   int64_t last_feedback_ms = -1;
@@ -34,7 +37,7 @@ struct FecFeedbackSnapshot {
   // Actual successful sends in the last second, in the caller's byte domain.
   std::array<int64_t, 4> sent_bps{};
   int64_t recent_rtx_bps = 0;  // Successful RTX sends in the last 200 ms.
-  double payload_fraction = 0.94;
+  double payload_fraction = kDefaultMediaPayloadFraction;
   double loss_rate() const { return samples ? double(lost) / samples : 0; }
 };
 
@@ -126,7 +129,8 @@ private:
 // conservative reservation, corrected by the actual sender's byte budget.
 FecProtectionConfig AllocateFecBudget(FecProtectionConfig config,
                                       int64_t available_bps,
-                                      double payload_fraction);
+                                      double payload_fraction,
+                                      std::optional<int64_t> recent_media_wire_bps = std::nullopt);
 
 // A bounded time budget shared by all repair streams in one pacer. No refund
 // for failed/dropped sends: this avoids feedback-driven retransmission bursts.

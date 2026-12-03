@@ -341,8 +341,10 @@ void CheckVideoCadence() {
     motion.SubmitCapture(now + 100ms, true);
     Check(!motion.TakeRepeat(now + 120ms)); // New motion cancels the earlier second attempt.
     motion.SubmitCapture(now + 150ms, false);
-    Check(motion.TakeRepeat(now + 160ms).value().attempt == 1);
-    const auto second_after_motion = motion.TakeRepeat(now + 220ms);
+    Check(!motion.TakeRepeat(now + 160ms));
+    Check(motion.NextWake() == now + 195ms);
+    Check(motion.TakeRepeat(now + 195ms).value().attempt == 1);
+    const auto second_after_motion = motion.TakeRepeat(now + 255ms);
     Check(second_after_motion && second_after_motion->attempt == 2 && second_after_motion->allow_keyframe);
     motion.SubmitCapture(now + 1s, true, true);
     Check(!motion.TakeRepeat(now + 1250ms));
@@ -358,6 +360,14 @@ void CheckVideoCadence() {
     motion.SubmitCapture(now + 1020ms, true);
     Check(!motion.TakeRepeat(now + 1050ms));
     Check(motion.TakeRepeat(now + 1080ms).value().attempt == 1);
+
+    motion.SubmitCapture(now, true, true);
+    for (auto delay : {60ms, 120ms, 320ms})
+        Check(motion.TakeRepeat(now + delay).has_value());
+    for (auto delay : {545ms, 562ms, 579ms})
+        motion.SubmitCapture(now + delay, false);
+    Check(!motion.TakeRepeat(now + 600ms));
+    Check(motion.TakeRepeat(now + 624ms).value().attempt == 4);
 
     p2premote::DesktopRefreshCadence delayed{true};
     delayed.SubmitCapture(now, true, true);

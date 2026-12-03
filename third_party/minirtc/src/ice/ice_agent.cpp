@@ -376,8 +376,8 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
     g_object_set(agent, "upnp", FALSE, nullptr);
     LOG_DEBUG("ICE UPnP mapping disabled in mobile builds");
 #else
-    // Enable port mapping unless the caller explicitly requires relay-only ICE.
-#if defined(__linux__) && !defined(__ANDROID__)
+    // A direct-only desktop session without ICE servers needs no port mapping.
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
     const bool enable_upnp =
         !IsTurnForced(turn_mode_) &&
         (!stun_endpoints.empty() || IsTurnEnabled(turn_mode_));

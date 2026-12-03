@@ -168,9 +168,9 @@ struct ActiveStream {
     void CacheVideo(std::shared_ptr<Nv12Frame> frame, bool refine, bool large_change = false) {
         last_video = std::move(frame);
         last_video_quality = quality;
-        if (!refine) return;
-        refresh_cadence.SubmitCapture(DesktopRefreshCadence::Clock::now(), true, large_change);
-        ArmRefinementTimer();
+        const auto previous_wake = refresh_cadence.NextWake();
+        refresh_cadence.SubmitCapture(DesktopRefreshCadence::Clock::now(), refine, large_change);
+        if (refresh_cadence.NextWake() != previous_wake) ArmRefinementTimer();
     }
 
     void ArmRefinementTimer() {

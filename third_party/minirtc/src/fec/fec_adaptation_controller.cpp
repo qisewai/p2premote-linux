@@ -302,17 +302,25 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
 }
 
 FecProtectionConfig AllocateFecBudget(FecProtectionConfig c, int64_t bps,
-                                      double fraction) {
+                                      double fraction,
+                                      std::optional<int64_t> recent_media_wire_bps) {
   bps = std::clamp<int64_t>(bps, 0, 1000000000);
   c.source_ratio =
       std::isfinite(c.source_ratio) ? std::clamp(c.source_ratio, 0.0, 0.25) : 0;
   c.keyframe_source_ratio = std::isfinite(c.keyframe_source_ratio)
                                 ? std::clamp(c.keyframe_source_ratio, 0.0, 0.50)
                                 : 0;
-  fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.94;
-  const auto media = static_cast<int64_t>(bps / (1 + c.source_ratio));
-  c.fec_bitrate_bps = bps - media;
-  c.media_bitrate_bps = static_cast<int64_t>(media * fraction);
+  fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0)
+                                    : kDefaultMediaPayloadFraction;
+  const auto media_wire_bps = static_cast<int64_t>(bps / (1 + c.source_ratio));
+  c.fec_bitrate_bps = bps - media_wire_bps;
+  // A few tiny desktop packets describe the bandwidth already spent on them.
+  // Allow normal RTP payload efficiency for the unused portion of the budget.
+  const auto measured_bps = std::clamp(recent_media_wire_bps.value_or(media_wire_bps),
+                                       int64_t{0}, media_wire_bps);
+  const auto unused_bps = media_wire_bps - measured_bps;
+  c.media_bitrate_bps = static_cast<int64_t>(
+      measured_bps * fraction + unused_bps * std::max(fraction, kDefaultMediaPayloadFraction));
   return c;
 }
 void FecRateBudget::Refill(int64_t now_ms) {

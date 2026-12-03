@@ -24,6 +24,8 @@ public:
     explicit DesktopRefreshCadence(bool enabled = desktop_static_refresh_enabled) noexcept : enabled_(enabled) {}
 
     static constexpr auto interval = std::chrono::milliseconds(60);
+    // Leave room for the transport's 40 ms guard after a fresh submission.
+    static constexpr auto capture_quiet_interval = std::chrono::milliseconds(45);
     static constexpr auto window = std::chrono::milliseconds(250);
     static constexpr auto first_keyframe_retry = std::chrono::milliseconds(320);
     static constexpr auto keyframe_retry_interval = std::chrono::milliseconds(240);
@@ -33,7 +35,17 @@ public:
     static constexpr auto late_recovery_window = std::chrono::milliseconds(1900);
 
     void SubmitCapture(Clock::time_point now, bool meaningful, bool large_change = false) noexcept {
-        if (!enabled_ || !meaningful) return;
+        if (!enabled_) return;
+        if (!meaningful) {
+            // A small or unsampled update can be the start of new motion.
+            // Defer an outstanding attempt without consuming it or starting a
+            // new recovery window for every small change.
+            if (due_) {
+                if (now >= Deadline()) due_.reset();
+                else *due_ = std::max(*due_, now + capture_quiet_interval);
+            }
+            return;
+        }
         // Keep a broad change eligible through the smaller updates at the end of an animation.
         large_change_ = large_change || (large_change_ && now < motion_ + window);
         motion_ = now;

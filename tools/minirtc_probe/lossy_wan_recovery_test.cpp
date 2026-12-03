@@ -1,8 +1,11 @@
+#include "api/ntp/ntp_time_util.h"
 #include "congestion_control.h"
 #include "desktop_refresh.h"
 #include "fec_adaptation_controller.h"
+#include "pacing_controller.h"
 #include "rtp_fec.h"
 #include "send_side_bandwidth_estimation.h"
+#include "transport_feedback_adapter.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -61,13 +64,65 @@ void TestDesktopStartupBudget() {
     }
 }
 
+void TestFeedbackClockDrift() {
+    using namespace webrtc;
+
+    const auto check_timing = [](int clock_drift_ppm, int queue_growth_ms) {
+        TransportFeedbackAdapter adapter;
+        const auto start = Timestamp::Millis(10'000);
+        const auto report_delay = TimeDelta::Millis(10);
+        const auto arrival_offset = TimeDelta::Millis(2);
+        constexpr uint32_t ssrc = 42;
+        for (uint16_t seq = 0; seq < 80; ++seq) {
+            const auto send_time = start + TimeDelta::Millis(seq * 25);
+            const auto queue = TimeDelta::Millis(seq * queue_growth_ms);
+            const auto received_feedback = send_time + queue + report_delay;
+            const auto elapsed = (received_feedback - start).us();
+            const auto drift_us = elapsed * clock_drift_ppm / 1'000'000;
+            const auto remote_report = TimeDelta::Micros(20'000'000 + elapsed + drift_us);
+            RtpPacketToSend packet;
+            packet.SetSsrc(ssrc);
+            packet.SetSequenceNumber(seq);
+            packet.set_transport_sequence_number(seq);
+            adapter.AddPacket(packet, {}, 0, send_time);
+            adapter.ProcessSentPacket(rtc::SentPacket(seq, send_time.ms()));
+            const rtcp::CongestionControlFeedback feedback({{ssrc, seq, arrival_offset}},
+                                                          SaturatedToCompactNtp(remote_report));
+            const auto result = adapter.ProcessCongestionControlFeedback(feedback, received_feedback);
+            const auto expected_arrival = received_feedback - arrival_offset;
+            if (!result || result->packet_feedbacks.size() != 1 ||
+                (result->packet_feedbacks.front().receive_time - expected_arrival).Abs() > TimeDelta::Millis(1)) {
+                throw std::runtime_error("feedback clock drift changed the measured network delay");
+            }
+        }
+    };
+
+    check_timing(64'000, 0);
+    check_timing(0, 3);
+}
+
 void TestMeasuredDesktopRecoveryBudget() {
-    constexpr std::size_t measured = 222'597;
-    constexpr std::size_t drained_budget = 223'403;
-    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, true, false) <= drained_budget);
-    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, false, false) > drained_budget);
-    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, false, true) <= drained_budget);
-    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, true, false) > 220'000);
+    using namespace webrtc;
+    static_assert(!DesktopCaptureIsQuiet(0, 40'000));
+    static_assert(!DesktopCaptureIsQuiet(1'000, 40'999));
+    static_assert(DesktopCaptureIsQuiet(1'000, 41'000));
+
+    const auto now = Timestamp::Millis(1'000);
+    const auto window = TimeDelta::Millis(40);
+    const PacingController::MediaPacingState direct{
+        DataRate::BitsPerSec(20'000'000), DataSize::Bytes(63'000), DataSize::Bytes(30'000), now};
+    if (direct.BytesAvailable(now, window, DataSize::Zero()).bytes() != 133'000 ||
+        direct.BytesAvailable(now + TimeDelta::Millis(20), window, DataSize::Bytes(24'000)).bytes() != 139'000 ||
+        direct.BytesAvailable(now, window, DataSize::Bytes(150'000)) != DataSize::Zero() ||
+        direct.BytesAvailable(now, TimeDelta::Zero(), DataSize::Zero()) != DataSize::Zero()) {
+        throw std::runtime_error("desktop reference did not account for pacer debt, backlog, and the send window");
+    }
+    const PacingController::MediaPacingState relay{
+        DataRate::BitsPerSec(8'000'000), DataSize::Zero(), DataSize::Zero(), now};
+    if (relay.BytesAvailable(now, window, DataSize::Zero()).bytes() != 40'000 ||
+        relay.BytesAvailable(now, TimeDelta::Millis(120), DataSize::Zero()).bytes() != 120'000) {
+        throw std::runtime_error("relayed desktop reference borrowed direct-path burst credit");
+    }
 }
 
 void TestDesktopRecoveryUnderLoss() {
@@ -340,6 +395,7 @@ void TestKeyframeBurst3FecRecovery() {
 int main() {
     try {
         TestDesktopStartupBudget();
+        TestFeedbackClockDrift();
         TestMeasuredDesktopRecoveryBudget();
         TestDesktopRecoveryUnderLoss();
         TestBweRandomLossVsCongestion();

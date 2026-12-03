@@ -111,14 +111,16 @@ int main() {
             recovered_bytes = encoded.Size();
             recovered = DecodePsnr(decoder, encoded, page);
         };
-        const auto result = encoder->EncodeControlledDesktopReference(still, budget, clock->CurrentTimeUs() + 250'000, accept);
+        const auto full_budget = [budget] { return budget; };
+        const auto result = encoder->EncodeControlledDesktopReference(still, full_budget, clock->CurrentTimeUs() + 250'000, accept);
         std::printf("Controlled IDR: QP=%d bytes=%zu PSNR=%.2f dB\n", recovered_qp, recovered_bytes, recovered);
         if (result != 0 || recovered_qp < 21 || recovered_qp > 31 || recovered_bytes > budget || recovered < 34.0)
             throw std::runtime_error("The controlled reference missed its quality or byte budget");
 
         const auto sharper_qp = recovered_qp;
         const auto smaller_budget = recovered_bytes * 9 / 10;
-        if (encoder->EncodeControlledDesktopReference(still, smaller_budget, clock->CurrentTimeUs() + 250'000, accept) != 0 ||
+        if (encoder->EncodeControlledDesktopReference(still, [&] { return smaller_budget; },
+            clock->CurrentTimeUs() + 250'000, accept) != 0 ||
             recovered_qp <= sharper_qp || recovered_bytes > smaller_budget)
             throw std::runtime_error("The encoder did not choose a higher QP to fit the smaller budget");
         std::printf("Smaller budget: QP=%d bytes=%zu PSNR=%.2f dB\n", recovered_qp, recovered_bytes, recovered);
@@ -131,13 +133,19 @@ int main() {
             stale_pixels.begin(), [](uint8_t value) { return static_cast<uint8_t>(255 - value); });
         const auto stale = Frame(stale_pixels, *clock);
         unsigned rejected{};
-        if (encoder->EncodeControlledDesktopReference(stale, budget, clock->CurrentTimeUs() + 250'000,
+        if (encoder->EncodeControlledDesktopReference(stale, full_budget, clock->CurrentTimeUs() + 250'000,
             [&](const EncodedFrame&, const DesktopReferenceCommit&) { ++rejected; }) != 0 || rejected != 1)
             throw std::runtime_error("No stale candidate reached the admission callback");
-        if (encoder->EncodeControlledDesktopReference(stale, 1, clock->CurrentTimeUs() + 250'000,
+        if (encoder->EncodeControlledDesktopReference(stale, [] { return size_t{1}; }, clock->CurrentTimeUs() + 250'000,
             [](const EncodedFrame&, const DesktopReferenceCommit&) {
                 throw std::runtime_error("An oversized candidate reached the admission callback");
             }) != 0) throw std::runtime_error("Cannot continue after rejecting the oversized IDR");
+        unsigned budget_checks{};
+        if (encoder->EncodeControlledDesktopReference(stale,
+            [&] { return ++budget_checks <= 2 ? budget : size_t{0}; }, clock->CurrentTimeUs() + 250'000,
+            [](const EncodedFrame&, const DesktopReferenceCommit&) {
+                throw std::runtime_error("A candidate was offered after motion resumed");
+            }) != 0 || budget_checks != 3) throw std::runtime_error("Cannot cancel the controlled IDR during encode");
 
         for (unsigned row = 0; row < 16; ++row) std::fill_n(page.data() + row * width, 16, uint8_t{80});
         const auto resumed = send(VideoFrameType::kVideoFrameDelta);

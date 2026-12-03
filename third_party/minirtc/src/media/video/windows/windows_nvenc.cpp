@@ -98,11 +98,11 @@ public:
 
     bool SupportsControlledDesktopReference() const override { return true; }
 
-    int EncodeControlledDesktopReference(const RawFrame& raw, size_t budget, int64_t deadline_us,
+    int EncodeControlledDesktopReference(const RawFrame& raw, const DesktopReferenceBudget& budget, int64_t deadline_us,
         const DesktopReferenceOutput& output) override {
         // A resolution change belongs to a real capture and its first IDR.
         if (!picture_index_ || raw.Width() != width_ || raw.Height() != height_ ||
-            clock_->CurrentTimeUs() >= deadline_us) return 0;
+            clock_->CurrentTimeUs() >= deadline_us || !budget()) return 0;
         if (!Upload(raw)) return -1;
 
         auto fixed_quality = encoder_config_;
@@ -116,7 +116,7 @@ public:
         const auto index = picture_index_++;
         bool valid = true;
         for (unsigned slot = 0; slot < kDesktopReferenceQps.size(); ++slot) {
-            if (clock_->CurrentTimeUs() >= deadline_us) break;
+            if (clock_->CurrentTimeUs() >= deadline_us || !budget()) break;
             const auto qp = kDesktopReferenceQps[slot];
             std::fill(qp_deltas_.begin(), qp_deltas_.end(), static_cast<int8_t>(qp - kDesktopReferenceQps.front()));
             const auto encoded = EncodePicture(raw, index, true, 1'000'000 / init_.frameRateNum, slot);
@@ -126,9 +126,11 @@ public:
                 valid = false;
                 break;
             }
-            if (encoded->Size() > budget) {
+            const auto available = budget();
+            if (!available) break;
+            if (encoded->Size() > available) {
                 LOG_DEBUG("NVENC desktop IDR exceeds budget: qp={} bytes={} budget={}",
-                    qp, encoded->Size(), budget);
+                    qp, encoded->Size(), available);
                 continue;
             }
             // The transport checks freshness and the current byte budget under
@@ -184,8 +186,14 @@ private:
         rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         rc.averageBitRate = bitrate;
         rc.maxBitRate = DesktopVideoProfile::PeakBitrateBps(bitrate, MaxBitrate());
-        rc.vbvBufferSize = DesktopVideoProfile::VbvBufferBits(bitrate);
-        rc.vbvInitialDelay = rc.vbvBufferSize;
+        const auto initial_buffer_bits = DesktopVideoProfile::VbvBufferBits(bitrate);
+        // NVENC's rate control advances at the configured frame rate. A sparse
+        // desktop can carry keyframe pressure into the next scrolling burst.
+        // Allow one second of VBV capacity at higher rates while keeping the
+        // startup fullness appropriate for a low-latency first picture.
+        rc.vbvBufferSize = bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
+            ? bitrate : initial_buffer_bits;
+        rc.vbvInitialDelay = initial_buffer_bits;
     }
 
     bool Open(uint32_t width, uint32_t height) {

@@ -264,6 +264,27 @@ TimeDelta PacingController::ExpectedQueueTime() const {
   return QueueSizeData() / adjusted_media_rate_;
 }
 
+DataSize PacingController::MediaPacingState::BytesAvailable(
+    Timestamp now, TimeDelta window, DataSize queued) const {
+  if (rate.IsZero() || window <= TimeDelta::Zero()) return DataSize::Zero();
+  const auto elapsed = debt_time.IsFinite() ? std::max(TimeDelta::Zero(), now - debt_time)
+                                           : TimeDelta::Zero();
+  const auto outstanding = debt - std::min(debt, rate * elapsed);
+  const auto capacity = rate * window + burst;
+  return capacity - std::min(capacity, outstanding + queued);
+}
+
+PacingController::MediaPacingState PacingController::GetMediaPacingState() const {
+  if (paused_ || congested_) return {};
+  // Budget against the configured rate, without relying on probes or the
+  // temporary speedup used to drain large queues. Only incremental refill
+  // can reliably use burst credit throughout the send window.
+  const auto burst = incremental_burst_refill_
+      ? std::min(max_burst_size_, pacing_rate_ * send_burst_interval_)
+      : DataSize::Zero();
+  return {pacing_rate_, burst, media_debt_, last_process_time_};
+}
+
 size_t PacingController::QueueSizePackets() const {
   return rtc::checked_cast<size_t>(packet_queue_.SizeInPackets());
 }

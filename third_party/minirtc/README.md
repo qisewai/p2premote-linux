@@ -211,7 +211,7 @@ Params MakeParams(const char* login_identity,
 
 - 与当前 CrossDesk Server 配合时，登录和协商消息会携带临时 TURN 凭据。库收到时校验 `host`、`port`、`username`、`password`、`expires_at`，更新后续连接配置；无需把 `COTURN_AUTH_SECRET` 写入应用。
 - 示例参数将静态 TURN 地址与用户名 / 密码留空，使用服务端下发值。需要中继时，服务端必须正确配置 Coturn、公布可达地址并签发有效凭据；`TurnAutoUdpTcp` 本身不会部署中继服务。
-- UPnP 依赖始终编入；原生 ICE 路径在非强制中继模式尝试网关映射。能否成功取决于网络与网关支持。
+- Windows 和 Linux 在配置 STUN 或启用 TURN 的非强制中继会话中尝试 UPnP 网关映射。没有配置 ICE 服务器的直连会话直接收集本机候选。映射能否成功取决于网络与网关支持。
 - 匹配的 libnice 补丁允许受支持的原生对端在使用中继后继续尝试升级到 P2P；强制中继模式不执行这种升级。不要将其理解为所有对端都能无条件切回直连。
 - 默认忽略若干虚拟接口前缀，包括 Docker、TUN / TAP、WireGuard、Tailscale、ZeroTier。需要通过这些接口收集候选时，以 `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true` 重新配置并构建。列表与补丁见 [libnice 配方](thirdparty/libnice/xmake.lua)。
 

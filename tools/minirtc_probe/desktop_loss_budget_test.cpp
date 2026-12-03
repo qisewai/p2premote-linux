@@ -79,13 +79,36 @@ void TestRecoveryAfterJitterAndRollback() {
     link.Expect(0, 60, 8'000'000, "a stable link did not retry after cooldown");
 }
 
+void TestSparseDesktopPayloadBudget() {
+    minirtc::FecProtectionConfig protection;
+    protection.source_ratio = 0.10;
+    constexpr int64_t wire_budget = 11'000'000;
+    constexpr double sparse_payload_fraction = 0.25;
+    const auto measured = minirtc::AllocateFecBudget(protection, wire_budget, sparse_payload_fraction);
+    const auto after_idle = minirtc::AllocateFecBudget(protection, wire_budget, sparse_payload_fraction, 400);
+    if (after_idle.media_bitrate_bps < 9'390'000 || after_idle.media_bitrate_bps > 9'400'000 ||
+        after_idle.fec_bitrate_bps != measured.fec_bitrate_bps ||
+        after_idle.media_bitrate_bps + after_idle.fec_bitrate_bps > wire_budget) {
+        throw std::runtime_error("Tiny desktop packets consumed the motion bitrate or changed the FEC reserve");
+    }
+    const auto busy = minirtc::AllocateFecBudget(protection, wire_budget, sparse_payload_fraction, wire_budget);
+    if (busy.media_bitrate_bps != measured.media_bitrate_bps) {
+        throw std::runtime_error("A busy link did not retain its measured header cost");
+    }
+    const auto stopped = minirtc::AllocateFecBudget(protection, 0, sparse_payload_fraction, 400);
+    if (stopped.media_bitrate_bps != 0 || stopped.fec_bitrate_bps != 0) {
+        throw std::runtime_error("A stopped link received a media budget");
+    }
+}
+
 }  // namespace
 
 int main() {
     try {
         TestLossTiers();
         TestRecoveryAfterJitterAndRollback();
-        std::puts("desktop loss tiers passed");
+        TestSparseDesktopPayloadBudget();
+        std::puts("desktop loss tiers and media budget passed");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "desktop_loss_budget_test failed: %s\n", e.what());

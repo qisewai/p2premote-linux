@@ -192,6 +192,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // current packets in the queue, given the current size and bitrate, ignoring
   // priority.
   webrtc::TimeDelta ExpectedQueueTime() const override;
+  webrtc::DataSize MediaSendBudget(webrtc::TimeDelta window) const;
 
   // Set the average upper bound on pacer queuing delay. The pacer may send at
   // a higher rate than what was configured via SetPacingRates() in order to
@@ -209,6 +210,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
     webrtc::Timestamp oldest_packet_enqueue_time;
     webrtc::DataSize queue_size;
     webrtc::TimeDelta expected_queue_time;
+    webrtc::PacingController::MediaPacingState media_pacing;
     std::optional<webrtc::Timestamp> first_sent_packet_time;
   };
   void OnStatsUpdated(const Stats& stats);

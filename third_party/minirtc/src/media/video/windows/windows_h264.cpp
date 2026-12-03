@@ -9,6 +9,7 @@
 #include "openh264_decoder.h"
 
 #include <codecapi.h>
+#include <d3d11_4.h>
 #include <dxgi.h>
 #include <mfapi.h>
 #include <mferror.h>
@@ -231,6 +232,15 @@ public:
             resolution_.store(static_cast<uint64_t>(config.init_width) << 32 | config.init_height,
                 std::memory_order_relaxed);
             controlled_reference_.store(native_encoder_->SupportsControlledDesktopReference());
+            if (config.allow_controlled_desktop_reference && !controlled_reference_.load() &&
+                !(device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
+                com_ptr<ID3D11DeviceContext> context;
+                device_->GetImmediateContext(context.put());
+                if (const auto protection = context.try_as<ID3D11Multithread>()) {
+                    if (!protection->GetMultithreadProtected()) protection->SetMultithreadProtected(TRUE);
+                    staged_reference_.store(protection->GetMultithreadProtected() != FALSE);
+                }
+            }
             return 0;
         }
         Apartment apartment;
@@ -329,6 +339,7 @@ public:
                 LOG_WARN("Switching from {} to Media Foundation H.264", native_encoder_->GetEncoderName());
             }
             controlled_reference_.store(false);
+            staged_reference_.store(false);
             native_encoder_.reset();
         }
         Apartment apartment;
@@ -353,11 +364,22 @@ public:
 
     bool SupportsControlledDesktopReference() const override { return controlled_reference_.load(); }
 
+    bool SupportsStagedDesktopReference() const override { return staged_reference_.load(); }
+
+    DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const override {
+        if (!SupportsStagedDesktopReference()) return {};
+        return [clock = clock_, device = device_](const MediaCodecConfig& config) -> std::shared_ptr<MediaCodec> {
+            auto candidate = std::make_shared<WindowsEncoder>(clock, device.get());
+            if (candidate->Init(config) != 0 || !candidate->SupportsStagedDesktopReference()) return {};
+            return candidate;
+        };
+    }
+
     void SetStartupVideoBitrateLimit(int bitrate) override {
         if (!has_encoded_frame_) startup_bitrate_limit_ = bitrate;
     }
 
-    int EncodeControlledDesktopReference(const RawFrame& raw, size_t budget, int64_t deadline_us,
+    int EncodeControlledDesktopReference(const RawFrame& raw, const DesktopReferenceBudget& budget, int64_t deadline_us,
         const DesktopReferenceOutput& output) override {
         if (!native_encoder_ || !controlled_reference_.load() || native_encoder_failed_) return -1;
         const int result = native_encoder_->EncodeControlledDesktopReference(raw, budget, deadline_us, output);
@@ -580,6 +602,7 @@ private:
     MediaCodecConfig config_;
     std::unique_ptr<MediaCodec> native_encoder_;
     std::atomic_bool controlled_reference_{};
+    std::atomic_bool staged_reference_{};
     bool native_encoder_failed_{};
     int startup_bitrate_limit_{};
     std::unique_ptr<Transform> transform_;
