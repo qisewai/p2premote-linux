@@ -25,6 +25,7 @@ inline constexpr unsigned abi_version = 5;
 inline constexpr unsigned desktop_refresh_api_version = 6;
 inline constexpr unsigned desktop_refinement_api_version = 7;
 inline constexpr unsigned desktop_adaptive_refinement_api_version = 8;
+inline constexpr unsigned desktop_repeat_api_version = 9;
 using GetApi = const Api* (*)(unsigned);
 
 // The base table remains usable by clients that only need version 5.
@@ -40,6 +41,11 @@ struct DesktopRefinementApi : Api {
 struct DesktopAdaptiveRefinementApi : DesktopRefinementApi {
     int (*send_adaptive_refinement)(PeerPtr*, const MiniRtcVideoFrame*, const char*, unsigned attempt,
         bool allow_keyframe, unsigned remaining_ms, bool allow_for_high_compression);
+};
+
+struct DesktopRepeatApi : Api {
+    // Returns zero when queued and positive when the transport is busy.
+    decltype(&SendVideoFrame) send_repeat;
 };
 
 class DesktopRefinementSender {

@@ -38,6 +38,14 @@ int SendDesktopRefresh(PeerPtr* peer, const MiniRtcVideoFrame* frame, const char
     return SendDesktopRefinement(peer, frame, stream_id, 2, true, 40);
 }
 
+int SendDesktopRepeat(PeerPtr* peer, const MiniRtcVideoFrame* frame, const char* stream_id) {
+    if (!peer || !peer->peer_connection || !stream_id || !minirtc::IsValidVideoFrameInput(frame)) return -1;
+    minirtc::DesktopRefreshSubmission repeat;
+    repeat.remaining_ms = 34;
+    repeat.ordinary_repeat = true;
+    return peer->peer_connection->SendVideoFrame(frame, stream_id, repeat);
+}
+
 } // namespace
 
 extern "C"
@@ -54,6 +62,8 @@ const p2premote::native_minirtc::Api* P2PRemoteMiniRtcApi(unsigned version) {
     static const DesktopRefreshApi desktop_refresh{api, &SendDesktopRefresh};
     static const DesktopRefinementApi desktop_refinement{api, &SendDesktopRefinement};
     static const DesktopAdaptiveRefinementApi adaptive{desktop_refinement, &SendDesktopAdaptiveRefinement};
+    static const DesktopRepeatApi repeat{api, &SendDesktopRepeat};
+    if (version == desktop_repeat_api_version) return &repeat;
     if (version == desktop_adaptive_refinement_api_version) return &adaptive;
     if (version == desktop_refinement_api_version) return &desktop_refinement;
     if (version == desktop_refresh_api_version) return &desktop_refresh;

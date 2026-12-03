@@ -116,6 +116,7 @@ struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
     decltype(&RequestVideoKeyFrame) request_video_keyframe{};
     native_minirtc::DesktopRefinementSender desktop_refinement;
+    const native_minirtc::DesktopRepeatApi* desktop_repeat{};
     AudioApi audio;
 };
 
@@ -136,6 +137,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
                 out.request_video_keyframe = reinterpret_cast<decltype(&RequestVideoKeyFrame)>(
                     GetProcAddress(module, "RequestVideoKeyFrame"));
                 out.desktop_refinement = native_minirtc::DesktopRefinementSender(get_api);
+                out.desktop_repeat = static_cast<const native_minirtc::DesktopRepeatApi*>(
+                    get_api(native_minirtc::desktop_repeat_api_version));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -527,11 +530,20 @@ void MiniRtcCall::Video(const MiniRtcVideoFrame* frame, const char*, size_t, con
 
 void MiniRtcCall::Submit(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh,
     std::int64_t capture_qpc) {
-    if (!host_ || !connected_) return;
-    const auto& refinement = LoadMiniRtc().desktop_refinement;
-    if (refresh && !refinement) return;
+    SendVideo(frame, refresh, capture_qpc, false);
+}
+
+bool MiniRtcCall::SupportsDesktopRepeat() const noexcept { return LoadMiniRtc().desktop_repeat != nullptr; }
+
+bool MiniRtcCall::RepeatDesktop(const Nv12Frame& frame) { return SendVideo(frame, std::nullopt, 0, true); }
+
+bool MiniRtcCall::SendVideo(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh,
+    std::int64_t capture_qpc, bool repeat) {
+    if (!host_ || !connected_) return false;
+    const auto& api = LoadMiniRtc();
+    if ((refresh && !api.desktop_refinement) || (repeat && !api.desktop_repeat)) return false;
     const int width = frame.width, height = frame.height;
-    if (width <= 0 || height <= 0 || ((width | height) & 1)) return;
+    if (width <= 0 || height <= 0 || ((width | height) & 1)) return false;
     const auto luma = static_cast<std::size_t>(width) * height;
     MiniRtcVideoFrame input{};
     input.size = luma * 3 / 2;
@@ -540,24 +552,28 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::optional<DesktopRefreshReq
     const auto send = [&] {
         // An animation can resume while a refresh is in flight. If its
         // capture predates that submission, keep the RTP timeline in order.
-        if (!refresh && capture_qpc > last_video_submit_qpc_) {
+        if (!refresh && !repeat && capture_qpc > last_video_submit_qpc_) {
             input.captured_timestamp = static_cast<std::uint64_t>(QpcMilliseconds(capture_qpc) * 1000);
         }
-        last_video_submit_qpc_ = QpcNow();
+        const auto submitted = QpcNow();
+        int result;
         if (refresh) {
-            refinement.Send(peer_, &input, video_name,
+            result = api.desktop_refinement.Send(peer_, &input, video_name,
                 refresh->attempt, refresh->allow_keyframe, refresh->remaining_ms, refresh->allow_for_high_compression);
+        } else if (repeat) {
+            result = api.desktop_repeat->send_repeat(peer_, &input, video_name);
         } else {
-            api_->send_video(peer_, &input, video_name);
+            result = api_->send_video(peer_, &input, video_name);
         }
+        if (result == 0) last_video_submit_qpc_ = submitted;
+        return result == 0;
     };
     if (frame.texture) {
         using native_minirtc::DxgiNv12Frame;
         const auto native = std::unique_ptr<DxgiNv12Frame, decltype(&DxgiNv12Frame::Release)>(
             new DxgiNv12Frame(frame.texture.get(), 0, width, height), &DxgiNv12Frame::Release);
         input.native_frame = &native->descriptor;
-        send();
-        return;
+        return send();
     }
     const char* payload = nullptr;
     if (frame.IsTightlyPacked()) {
@@ -577,7 +593,7 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::optional<DesktopRefreshReq
         payload = reinterpret_cast<const char*>(nv12_.data());
     }
     input.data = payload;
-    send();
+    return send();
 }
 
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {

@@ -230,6 +230,19 @@ bool WinDesktopChannel::Publish(const Nv12Frame& frame, std::int64_t capture_qpc
     return SetEvent(ready_.get()) != FALSE;
 }
 
+void WinDesktopChannel::ClearFrame() noexcept {
+    if (!publisher_) return;
+    const SectionLock lock(mutex_.get());
+    if (lock || lock.Abandoned()) frame_->number = 0;
+}
+
+bool WinDesktopChannel::LatestFrameCurrent() const noexcept {
+    if (publisher_ || !Running()) return false;
+    const SectionLock lock(mutex_.get());
+    if (lock.Abandoned()) frame_->number = 0;
+    return lock && last_frame_ && frame_->number == last_frame_;
+}
+
 std::optional<WinDesktopChannel::Frame> WinDesktopChannel::TakeLatest() {
     if (publisher_ || !Running()) return {};
     const SectionLock lock(mutex_.get());

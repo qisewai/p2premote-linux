@@ -107,9 +107,7 @@ int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
-  ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_refresh);
-
-  return 0;
+  return ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_refresh);
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {

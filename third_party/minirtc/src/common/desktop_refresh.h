@@ -17,8 +17,9 @@ struct DesktopRefreshSubmission {
   // Internal retries carry the identity of the cached source and encoder.
   int64_t repair_source_us = 0;
   uint64_t repair_generation = 0;
+  bool ordinary_repeat = false;
 
-  explicit operator bool() const { return attempt != 0; }
+  explicit operator bool() const { return ordinary_repeat || attempt != 0; }
 };
 
 inline constexpr int64_t kDesktopLossRefreshWindowMs = 750;

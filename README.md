@@ -214,17 +214,11 @@ Viewer 状态栏显示「直写上屏」时，GPU 在一次视频处理操作里
 
 Windows Host 使用 DXGI Desktop Duplication 采集桌面。视频会话启动时会请求唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若 Windows 被控服务等待 DXGI 首帧超过一秒，会在普通桌面上用 GDI 以最高 60 fps 采样，静止时复用已转换的画面，DXGI 恢复出帧后自动切回。若主控端仍未收到首帧，会显示提示并继续等待画面。
 
-Windows 和 Linux 被控端共用补帧策略。画面变化时优先发送真实帧。停稳约 60 ms 和 120 ms 各有一次早期补帧机会，第二次可按同分辨率最近的关键帧大小估算预算，发送恢复关键帧。大范围变化后仍模糊，或局部画面压缩特别重时，约 320 ms 和 560 ms 各有一次恢复机会。大范围变化若错过这些机会，约 1.05 秒和 1.65 秒还会检查链路是否恢复。新动作会取消旧画面的后续检查，持续静止时最多检查到 1.9 秒。
+Windows 和 Linux 被控端共用停稳策略。源画面保持相同时，以最高 30 fps 复用最后一张源画面提交普通帧，最多追加 10 张，然后按每秒一帧发送。编码或发送积压会提前结束这一轮补帧。画面重新变化时立即清零并优先提交新采集帧，排队的旧画面会在编码前失效。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧对照版。
 
 Windows 被控服务会尝试创建 D3D11 编码设备，编码控制台工作进程通过共享内存送来的 NV12 画面。根据编码设备的显卡和驱动，选用 Intel Quick Sync（oneVPL）、AMD AMF 或 NVIDIA NVENC 编码 H.264 Baseline。专用编码器不可用时，先尝试 Media Foundation，再回退到 OpenH264。运动时按链路预算使用可变码率。
 
-NVIDIA 显卡和驱动支持 NVENC 12.2 的编码状态保存、首帧视频预算达到 4 Mbps 时，直接使用 NVENC。大范围变化停稳后，从约 120 ms 开始在同一编码会话内尝试 QP 22、26、30 的 IDR，采用第一个符合实际字节预算、源画面仍有效的候选。后续画面沿用已发送的参考帧。可用环境变量 `P2PREMOTE_DISABLE_NVENC=1` 对照测量 Media Foundation。
-
-Windows 的 Intel Quick Sync 和 AMD AMF，以及 Linux 的 FFmpeg VA-API 和 NVENC，可在独立编码会话按当前运动码率试编码停稳画面。FFmpeg NVENC 按补帧机会使用 22、26、30 作为初始 I 帧的 QP 提示。候选须带有可独立解码的 SPS、PPS 和 IDR，实际 QP 不超过 30，大小符合预算且源画面仍有效。RTP 接受候选帧后才切换参考帧。候选超预算、过期或被新画面取代时，运动帧沿用之前的编码会话。
-
-Media Foundation 和软件编码继续使用基于实测量化改善的补帧。各方式的单帧字节预算均按可用带宽折算，早期最多占用 200 ms，后续为 420～580 ms，绝对上限为 384,000 字节。预算考虑其他流量、重传、关键帧纠错和丢包档位。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧版本。
-
-恢复关键帧成功发送后的 1.9 秒内，被控端也会检查普通关键帧。如果新的普通关键帧压缩明显加重，就针对覆盖时的源画面再次尝试恢复细节。新采集或编码设置变化会使旧画面的恢复任务失效。发送端识别来自同一主控的重复 FIR（完整帧请求），若请求在编码期间到达，成功送入发送队列的关键帧也可满足这次请求。
+NVIDIA 显卡和驱动支持 NVENC 12.2 的编码状态保存、首帧视频预算达到 4 Mbps 时，直接使用 NVENC。停稳补帧沿用运动阶段的编码器和参考帧链。可用环境变量 `P2PREMOTE_DISABLE_NVENC=1` 对照测量 Media Foundation。主控请求完整帧（FIR）时，被控端按正常恢复流程编码关键帧。
 
 使用 `--latency-trace` 时，`h264_gop` 记录驱动接受的 GOP 帧数，`h264_encoded` 的位 0 表示实际 IDR、位 1 表示 WebRTC 请求了关键帧。Viewer 的 `h264_decode_input` 与 `frame_present_submitted` 使用同一个 RTP 时间戳，可对齐关键帧和呈现时间。进行静止画质对照时，让全屏静态图覆盖被控端的状态栏、系统时钟和其他会更新的界面。
 
@@ -249,7 +243,7 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 运行 `idle_scroll_test.exe --static-detail` 可检查编码器在低码率下的静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和连续提交 36 张静止源帧后的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
 
-`idle_scroll_test.exe --settled-recovery` 验证按需补帧，`--settled-recovery-p` 和 `--settled-recovery-none` 用于比较仅允许普通补帧和关闭补帧。`--settled-keyframe` 连续两次模拟全屏滚动后回到小窗口，验证关键帧恢复及后续补帧使用实测关键帧大小。`--settled-keyframe-retry` 分别验证约 320 ms 和 1.05 秒的恢复机会，并检查恢复后下一张运动帧的文字区域。输出停稳首帧、约 200 ms 和 500 ms 内的文字区域 PSNR，以及补帧机会与实际解码帧数。 `--settled-overwrite` 在恢复后请求低码率普通关键帧，验证主控端文字能再次恢复，并检查滚动开始后旧画面不会回到屏幕。
+`idle_scroll_test.exe --ordinary-desktop-repeat` 验证停稳后的 10 张普通补帧、每秒一帧的静止节拍，以及补帧排队时出现第一张新画面后的解码延迟。测试覆盖 CPU NV12 和 D3D11 纹理输入。`--settled-recovery`、`--settled-keyframe-retry` 和 `--settled-overwrite` 用于验证 MiniRTC 的按需关键帧恢复接口。
 
 ## 公网连接测试
 

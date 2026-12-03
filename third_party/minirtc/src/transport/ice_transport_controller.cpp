@@ -815,7 +815,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
-  if (video_send_paused_) return 0;
+  const int skipped = desktop_refresh.ordinary_repeat ? 1 : 0;
+  if (video_send_paused_) return skipped;
   const auto now_us = clock_->CurrentTimeUs();
   const bool fixed_desktop_size =
       media_config_.video_content_type == VideoContentType::ScreenContent &&
@@ -839,13 +840,13 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       ? now_us + static_cast<int64_t>(desktop_refresh.remaining_ms) * 1000 : 0;
   // Encoder minimum rates must not defeat an exhausted transport allocation.
   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
-    return 0;
+    return skipped;
 
   // ICE can become usable before DTLS has installed the SRTP sessions. Do not
   // copy, encode or queue video while the pacer is unable to send it. Keep
   // pending key-frame requests intact for the first frame after readiness.
   if (!media_transport_ready_.load()) {
-    return 0;
+    return skipped;
   }
 
   if (task_queue_encode_) {
@@ -855,10 +856,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     if (desktop_refresh &&
         (!fixed_desktop_size || task_queue_encode_->PendingTasks() != 0 ||
          context->queued_desktop_refresh_us != 0 ||
-         (context->remote_fir_pending
+         (context->remote_fir_pending && !desktop_refresh.ordinary_repeat
               ? !DesktopCaptureIsQuiet(refresh_source_us, now_us)
               : !CanEncodeDesktopRefresh(*context, desktop_refresh)))) {
-      return 0;
+      return skipped;
     }
 #if defined(_WIN32)
     const bool replaceable = native_frame &&
@@ -870,7 +871,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     constexpr bool replaceable = false;
 #endif
     const auto pending = replaceable ? context->pending_native_frame : nullptr;
-    if (desktop_refresh && pending) return 0;
+    if (desktop_refresh && pending) return skipped;
     auto& cadence = video_frame_cadences_[channel_name];
     cadence.SetFrameRateLimit(context->desktop_loss_budget.LimitFrameRate(media_config_.max_frame_rate));
     const bool resume_desktop =
@@ -901,7 +902,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       // content the viewer will only see long after it was captured.
       context->pacer_rejected_frame_total.fetch_add(
           1, std::memory_order_relaxed);
-      return 0;
+      return skipped;
     }
 
     // A new native capture can replace the one queued for this stream. Other
@@ -910,7 +911,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     if (!pending && task_queue_encode_->PendingTasks() > allowed_backlog) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
-      return 0;
+      return skipped;
     }
 
     RawFrame raw_frame = native_frame
@@ -1088,6 +1089,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         if (job->desktop_refresh) context->queued_desktop_refresh_us = 0;
         if (self->video_send_paused_ ||
             context->video_settings_generation != job->settings_generation) return;
+        if (job->desktop_refresh.ordinary_repeat &&
+            job->refresh_source_us != context->latest_desktop_capture_us) {
+          if (job->force_i_frame) self->FullIntraRequest(channel_name);
+          return;
+        }
       }
       // No capture can replace this frame once the pending slot is released.
       auto& frame = job->frame;
@@ -1168,14 +1174,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         const auto now_us = self->clock_->CurrentTimeUs();
         if (job->refresh_source_us != context->latest_desktop_capture_us ||
             now_us >= job->refresh_deadline_us ||
-            (!job->force_i_frame && !self->CanEncodeDesktopRefresh(*context, job->desktop_refresh))) {
+            ((!job->force_i_frame || job->desktop_refresh.ordinary_repeat) &&
+             !self->CanEncodeDesktopRefresh(*context, job->desktop_refresh))) {
           if (job->force_i_frame) self->FullIntraRequest(channel_name);
           return;
         }
         refresh_keyframe_only = DesktopRefreshRequiresKeyframe(
             job->desktop_refresh, context->desktop_loss_budget.tier());
-        LOG_INFO("Desktop refinement: channel={} attempt={} normalized_qp={:.2f}",
-                 channel_name, job->desktop_refresh.attempt, context->latest_desktop_output_qp);
+        if (!job->desktop_refresh.ordinary_repeat) {
+          LOG_INFO("Desktop refinement: channel={} attempt={} normalized_qp={:.2f}",
+                   channel_name, job->desktop_refresh.attempt, context->latest_desktop_output_qp);
+        }
       }
       const auto input_capture_us = frame.CapturedTimestamp();
       if (job->force_i_frame) {
@@ -1217,9 +1226,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                 encoded_frame.CapturedTimestamp() == input_capture_us ? desktop_source_us : 0, false);
           });
     });
+    return 0;
   }
 
-  return 0;
+  return skipped;
 }
 
 int64_t IceTransportController::DesktopRefreshMediaBitrate(
@@ -1537,9 +1547,14 @@ void IceTransportController::ScheduleDesktopKeyframeRepair(
 
 bool IceTransportController::CanEncodeDesktopRefresh(
     const StreamContext& context, DesktopRefreshSubmission refresh) const {
-  if (!paced_sender_ || !DesktopCaptureIsQuiet(context.latest_desktop_capture_us, clock_->CurrentTimeUs())) return false;
+  if (!paced_sender_) return false;
   const auto queue_ms = std::max(paced_sender_->ExpectedQueueTime(),
                                  paced_sender_->OldestPacketWaitTime()).ms();
+  if (refresh.ordinary_repeat) {
+    // Leave a normal capture slot free as soon as the desktop starts moving.
+    return context.latest_desktop_capture_us > 0 && !is_congested_.load() && queue_ms < 20;
+  }
+  if (!DesktopCaptureIsQuiet(context.latest_desktop_capture_us, clock_->CurrentTimeUs())) return false;
   const auto media_bps = DesktopRefreshMediaBitrate(context);
   const auto loss_tier = context.desktop_loss_budget.tier();
   const bool latest_sent =

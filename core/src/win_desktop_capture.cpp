@@ -4,7 +4,6 @@
 #include "cursor_shape.h"
 #include "d3d11_preview.h"
 #include "d3d11_video.h"
-#include "desktop_refresh_cadence.h"
 #include "desktop_switch.h"
 #include "dxgi_capturer.h"
 #include "qpc.h"
@@ -277,7 +276,6 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
             DesktopCapturePacing fallback_pacing(frequency / console_capture_fps);
             std::optional<GdiDesktopCapture> fallback;
             std::shared_ptr<Nv12Frame> last_fallback;
-            std::int64_t last_fallback_qpc{};
             bool published_dxgi{};
             ULONGLONG next_desktop_check{};
             bool separate{};
@@ -314,13 +312,12 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     if (!fallback) fallback.emplace();
                     auto output = fallback->Capture(monitor, size, !separate);
                     if (!output || !connected() || !desktop.OnDefaultInputDesktop()) continue;
-                    if (last_fallback && (!desktop_static_refresh_enabled || capture_qpc - last_fallback_qpc < frequency) &&
+                    if (last_fallback &&
                         (last_fallback == output || (last_fallback->width == output->width &&
                             last_fallback->height == output->height && last_fallback->data == output->data))) continue;
                     if (frames->Publish(*output, capture_qpc)) {
                         cursor_frame |= separate;
                         last_fallback = std::move(output);
-                        last_fallback_qpc = capture_qpc;
                     }
                     continue;
                 }
@@ -347,6 +344,7 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
         } catch (const winrt::hresult_error&) {
             // The desktop or display may be unavailable during a WTS transition.
         }
+        frames->ClearFrame();
         if (WaitForSingleObject(stop, 200) != WAIT_TIMEOUT) break;
     }
     return true;

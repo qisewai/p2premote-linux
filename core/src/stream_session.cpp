@@ -7,9 +7,8 @@
 #include "cursor_shape.h"
 #include "d3d11_preview.h"
 #include "d3d11_video.h"
-#include "desktop_frame_difference.h"
 #include "desktop_input.h"
-#include "desktop_refresh_cadence.h"
+#include "desktop_repeat_cadence.h"
 #include "desktop_switch.h"
 #include "direct_signal.h"
 #include "dxgi_capturer.h"
@@ -123,7 +122,7 @@ struct ActiveStream {
     std::unique_ptr<D3d11FrameDifference> frame_difference;
     std::shared_ptr<Nv12Frame> last_video;
     StreamQuality last_video_quality{};
-    DesktopRefreshCadence refresh_cadence;
+    DesktopRepeatCadence repeat_cadence;
     PTP_TIMER refinement_timer{};
     std::int64_t last_real_frame_qpc{};
     std::int64_t last_frame_comparison_qpc{};
@@ -165,16 +164,17 @@ struct ActiveStream {
     HCURSOR remote_cursor{};
     std::uint32_t outgoing_input_sequence{};
 
-    void CacheVideo(std::shared_ptr<Nv12Frame> frame, bool refine, bool large_change = false) {
+    void CacheVideo(std::shared_ptr<Nv12Frame> frame) {
         last_video = std::move(frame);
         last_video_quality = quality;
-        const auto previous_wake = refresh_cadence.NextWake();
-        refresh_cadence.SubmitCapture(DesktopRefreshCadence::Clock::now(), refine, large_change);
-        if (refresh_cadence.NextWake() != previous_wake) ArmRefinementTimer();
+        if constexpr (!desktop_static_refresh_enabled) return;
+        if (!dynamic_cadence || !rtc->SupportsDesktopRepeat()) return;
+        repeat_cadence.Captured(DesktopRepeatCadence::Clock::now());
+        ArmRefinementTimer();
     }
 
     void ArmRefinementTimer() {
-        const auto wake = refresh_cadence.NextWake();
+        const auto wake = repeat_cadence.NextWake();
         if (!wake) {
             StopRefinementTimer();
             return;
@@ -187,7 +187,7 @@ struct ActiveStream {
         }
         if (refinement_timer) {
             const auto delay = std::chrono::ceil<std::chrono::milliseconds>(
-                *wake - DesktopRefreshCadence::Clock::now()).count();
+                *wake - DesktopRepeatCadence::Clock::now()).count();
             LARGE_INTEGER due{};
             due.QuadPart = -10'000LL * std::max<std::int64_t>(1, delay);
             FILETIME first{due.LowPart, static_cast<DWORD>(due.HighPart)};
@@ -214,12 +214,9 @@ struct ActiveStream {
         return last_real_frame_qpc && now - last_real_frame_qpc < QpcFrequency() / 6;
     }
 
-    bool ShouldSubmit(const CapturedFrame& frame, bool& refine, bool& large_change) {
-        refine = false;
-        large_change = false;
+    bool ShouldSubmit(const CapturedFrame& frame) {
         const auto now = QpcNow();
         if (!frame_difference) {
-            refine = true;
             last_real_frame_qpc = now;
             return true;
         }
@@ -228,13 +225,10 @@ struct ActiveStream {
         if (desktop && desktop->DragRecentlyActive()) {
             frame_difference->Reset();
             last_frame_comparison_qpc = 0;
-            refine = true;
             last_real_frame_qpc = now;
             return true;
         }
         // Sample during motion without paying for a GPU readback on every capture.
-        // The next sample compares against the last sampled image, so small or
-        // duplicate captures alone cannot keep restarting the refresh delay.
         if (last_video && last_video_quality == quality && RecentCapture(now) &&
             last_frame_comparison_qpc && now - last_frame_comparison_qpc < QpcFrequency() / 20) {
             last_real_frame_qpc = now;
@@ -251,25 +245,7 @@ struct ActiveStream {
                 trace->Record("frame_comparison_unavailable", static_cast<std::uint32_t>(error.code().value));
             }
         }
-        if (!last_video || last_video_quality != quality) {
-            refine = true;
-            large_change = true;
-            last_real_frame_qpc = now;
-            return true;
-        }
-        if (!had_previous) {
-            refine = true;
-            large_change = true;
-            return true;
-        }
-        if (changed && *changed == 0) return false;
-        if (changed) {
-            const DesktopFrameChanges changes{*changed, D3d11FrameDifference::TileCount(width, height)};
-            refine = changes.NeedsRefinement();
-            large_change = changes.IsLarge();
-        } else {
-            refine = true;
-        }
+        if (last_video && last_video_quality == quality && had_previous && changed && *changed == 0) return false;
         last_real_frame_qpc = now;
         return true;
     }
@@ -302,7 +278,7 @@ struct ActiveStream {
         last_video.reset();
         last_real_frame_qpc = 0;
         last_frame_comparison_qpc = 0;
-        refresh_cadence.Reset();
+        repeat_cadence.Reset();
         StopRefinementTimer();
         capture_pacing.Reset();
     }
@@ -1069,10 +1045,8 @@ void StreamSession::ProcessEvents() {
             break;
         }
     }
-    if (impl_->host && impl_->active && impl_->state == StreamState::streaming) {
-        if (impl_->active->refresh_cadence.RepeatDue(DesktopRefreshCadence::Clock::now())) Capture();
-        RefreshCachedVideo();
-    }
+    if (desktop_static_refresh_enabled && impl_->host && impl_->active && impl_->state == StreamState::streaming &&
+        impl_->active->repeat_cadence.Due(DesktopRepeatCadence::Clock::now())) Capture();
     if (poll_cursor) PollCursor();
     if (impl_->active && impl_->active->rtc) impl_->active->rtc->ProbeWorkspace();
     ProcessPluginActions();
@@ -1304,24 +1278,24 @@ void StreamSession::Capture() {
         if (const auto frame = active.console_frames->TakeLatest()) {
             auto& stats = impl_->stats;
             ++stats.captured;
-            ++stats.submitted;
-            stats.width = static_cast<unsigned>(frame->pixels->width);
-            stats.height = static_cast<unsigned>(frame->pixels->height);
-            const auto now = QpcNow();
-            impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
-            stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.captured);
-            const bool layout_changed = !active.last_video || active.last_video_quality != active.quality ||
-                active.last_video->width != frame->pixels->width || active.last_video->height != frame->pixels->height;
-            DesktopFrameChanges changes;
-            if (active.dynamic_cadence && !layout_changed) {
-                changes = SampleDesktopFrameChanges(frame->pixels->DataY(), frame->pixels->stride_y,
-                    active.last_video->DataY(), active.last_video->stride_y, frame->pixels->width,
-                    frame->pixels->height, 1);
+            const bool same = desktop_static_refresh_enabled && active.dynamic_cadence &&
+                active.rtc->SupportsDesktopRepeat() && active.last_video && active.last_video_quality == active.quality &&
+                active.last_video->width == frame->pixels->width && active.last_video->height == frame->pixels->height &&
+                active.last_video->data == frame->pixels->data;
+            if (same) {
+                RefreshCachedVideo();
+            } else {
+                ++stats.submitted;
+                stats.width = static_cast<unsigned>(frame->pixels->width);
+                stats.height = static_cast<unsigned>(frame->pixels->height);
+                const auto now = QpcNow();
+                impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
+                stats.capture_to_submit_ms = impl_->capture_to_submit_total /
+                    static_cast<double>(stats.submitted - active.refinement_repeats);
+                active.rtc->Submit(*frame->pixels, std::nullopt, frame->capture_qpc);
+                active.CacheVideo(frame->pixels);
+                impl_->detail = active.SharingStatus();
             }
-            const bool refine = active.dynamic_cadence && (layout_changed || changes.NeedsRefinement());
-            active.CacheVideo(frame->pixels, refine, layout_changed || changes.IsLarge());
-            impl_->detail = active.SharingStatus();
-            active.rtc->Submit(*frame->pixels, std::nullopt, frame->capture_qpc);
         } else {
             RefreshCachedVideo();
         }
@@ -1358,9 +1332,7 @@ void StreamSession::Capture() {
         trace->Record("frame_captured", frame->metadata.frame_id, 0, 0, 0, frame->metadata.capture_qpc);
     }
     active.capture_pacing.Captured(frame->metadata);
-    bool refine = false;
-    bool large_change = false;
-    if (!active.ShouldSubmit(*frame, refine, large_change)) {
+    if (!active.ShouldSubmit(*frame)) {
         RefreshCachedVideo();
         return;
     }
@@ -1374,11 +1346,11 @@ void StreamSession::Capture() {
     if (!nv12) nv12 = active.pixels->ConvertNv12Cpu(*frame, width, height);
     impl_->stats.gpu_conversion = gpu_converted;
     impl_->stats.gpu_native = nv12->texture != nullptr;
-    if (active.dynamic_cadence) active.CacheVideo(nv12, refine, large_change);
     active.quality_refresh_due = 0;
     if (trace) trace->Record("frame_submitted", frame->metadata.frame_id);
     active.rtc->Submit(*nv12, std::nullopt,
         frame->metadata.source_qpc ? frame->metadata.source_qpc : frame->metadata.capture_qpc);
+    if (active.dynamic_cadence) active.CacheVideo(nv12);
     if (active.cursor_frame_pending) {
         active.cursor_frame_pending = false;
         if (trace) trace->Record("cursor_clean_frame_submitted", frame->metadata.frame_id, 1);
@@ -1396,24 +1368,25 @@ void StreamSession::Capture() {
 }
 
 void StreamSession::RefreshCachedVideo() {
+    if constexpr (!desktop_static_refresh_enabled) return;
     auto& active = *impl_->active;
-    const auto wake = active.refresh_cadence.NextWake();
-    const auto now = DesktopRefreshCadence::Clock::now();
-    if (!wake || now < *wake) return;
-    if (!active.last_video || active.last_video_quality != active.quality || active.transport_close_deadline) {
-        active.refresh_cadence.Reset();
-        active.StopRefinementTimer();
+    const auto now = DesktopRepeatCadence::Clock::now();
+    if (!active.repeat_cadence.Due(now)) return;
+    if (!active.last_video || active.last_video_quality != active.quality || active.transport_close_deadline ||
+        (active.console_frames && !active.console_frames->LatestFrameCurrent())) {
+        active.InvalidateCachedVideo();
         return;
     }
-    const auto refresh = active.refresh_cadence.TakeRepeat(now);
+    const bool burst = active.repeat_cadence.InBurst();
+    const bool queued = active.rtc->RepeatDesktop(*active.last_video);
+    active.repeat_cadence.Complete(DesktopRepeatCadence::Clock::now(), queued);
     active.ArmRefinementTimer();
-    if (!refresh) return;
+    if (!queued) return;
     ++active.refinement_repeats;
     ++impl_->stats.submitted;
     if (const auto& trace = active.events->Trace()) {
-        trace->Record("frame_refinement_repeat", active.refinement_repeats, refresh->attempt);
+        trace->Record("frame_desktop_repeat", active.refinement_repeats, burst ? 1 : 0);
     }
-    active.rtc->Submit(*active.last_video, refresh);
 }
 
 void StreamSession::Present() {
@@ -1532,7 +1505,7 @@ void StreamSession::Tick() {
                 impl_->detail = active.SharingStatus();
             }
         }
-        RefreshCachedVideo();
+        if (!active.console_capture && active.repeat_cadence.Due(DesktopRepeatCadence::Clock::now())) Capture();
         UpdateVideoSettings();
         active.rtc->RequestStats();
     }

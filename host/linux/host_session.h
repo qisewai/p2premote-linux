@@ -83,7 +83,7 @@ private:
     HostConfig config_;
     std::optional<CloudCallbacks> cloud_;
     const p2premote::native_minirtc::Api* api_{};
-    p2premote::native_minirtc::DesktopRefinementSender desktop_refinement_;
+    const p2premote::native_minirtc::DesktopRepeatApi* desktop_repeat_{};
     std::unique_ptr<DesktopSession> desktop_;
     DesktopAccess desktop_access_;
 

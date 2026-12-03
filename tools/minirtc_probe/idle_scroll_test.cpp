@@ -1,5 +1,6 @@
 #include "d3d11_preview.h"
 #include "desktop_refresh_cadence.h"
+#include "desktop_repeat_cadence.h"
 #include "direct_signal.h"
 #include "dxgi_capturer.h"
 #include "minirtc_call.h"
@@ -85,7 +86,10 @@ Nv12Frame MakeFrame(ID3D11Device* device, int marker) {
         std::fill_n(row, width, static_cast<std::uint8_t>(((y + marker) / 12) % 2 ? 150 : 190));
         if (y < height / 4) std::fill_n(row, width / 4, static_cast<std::uint8_t>(marker));
     }
-    return Upload(device, pixels);
+    if (device) return Upload(device, pixels);
+    auto frame = Nv12Frame::Create(width, height);
+    frame->data = std::move(pixels);
+    return std::move(*frame);
 }
 
 std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, std::vector<std::uint8_t>* final_pixels = nullptr,
@@ -295,6 +299,59 @@ int CheckStaticDetail(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& view
     const double final = measure();
     std::printf("Static text luma PSNR: first %.2f dB, refined %.2f dB\n", first, final);
     return final >= first + 1.0 || (first >= 40 && final >= 40) ? 0 : 1;
+}
+
+int CheckDesktopRepeats(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
+    const std::function<void()>& pump) {
+    if (!host.SupportsDesktopRepeat()) throw std::runtime_error("MiniRTC desktop repeat API is missing");
+    if (!host.SetVideoBitrate(12'000'000)) throw std::runtime_error("Cannot set the desktop repeat test bitrate");
+    const auto wait_for = [&](int marker, Clock::time_point deadline) {
+        while (Clock::now() < deadline) {
+            pump();
+            if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, marker)) return true;
+            std::this_thread::sleep_for(1ms);
+        }
+        return false;
+    };
+
+    for (auto* input_device : {static_cast<ID3D11Device*>(nullptr), device}) {
+        const auto still = MakeFrame(input_device, 32);
+        const auto changed = MakeFrame(input_device, 220);
+        host.Submit(still);
+        if (!wait_for(32, Clock::now() + 1s)) throw std::runtime_error("Desktop repeat test did not show the first frame");
+        DesktopRepeatCadence cadence{true};
+        cadence.Captured(Clock::now());
+        for (unsigned i = 0; i < DesktopRepeatCadence::burst_frames; ++i) {
+            std::this_thread::sleep_until(*cadence.NextWake());
+            const bool queued = host.RepeatDesktop(still);
+            cadence.Complete(Clock::now(), queued);
+            if (!queued || !wait_for(32, Clock::now() + 500ms))
+                throw std::runtime_error("The idle link did not deliver the desktop repeat");
+        }
+        const auto idle_due = *cadence.NextWake();
+        if (cadence.InBurst() || cadence.Due(idle_due - 1ms))
+            throw std::runtime_error("Desktop repeats did not reduce to idle pacing");
+        std::this_thread::sleep_until(idle_due);
+        const bool idle_queued = host.RepeatDesktop(still);
+        cadence.Complete(Clock::now(), idle_queued);
+        if (!idle_queued || !wait_for(32, Clock::now() + 500ms))
+            throw std::runtime_error("The one-second idle frame did not arrive");
+
+        // First changed frame after a repeat must remain eligible immediately.
+        // Exercise both the console's CPU NV12 path and a native DXGI texture.
+        host.Submit(still);
+        if (!wait_for(32, Clock::now() + 500ms))
+            throw std::runtime_error("Could not start the second repeat window");
+        std::this_thread::sleep_for(DesktopRepeatCadence::burst_interval);
+        if (!host.RepeatDesktop(still)) throw std::runtime_error("Could not queue the interruptible repeat");
+        const auto resumed = Clock::now();
+        host.Submit(changed);
+        if (!wait_for(220, resumed + 500ms)) throw std::runtime_error("Ordinary repeat delayed the first changed frame");
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - resumed).count();
+        std::printf("Desktop repeats input=%s: 10 burst frames, one-second idle frame, first changed frame %.2f ms\n",
+            input_device ? "D3D11 NV12" : "CPU NV12", ms);
+    }
+    return 0;
 }
 
 double ComputeTextPsnr(const DecodedFrame& frame, const std::vector<std::uint8_t>& reference) {
@@ -545,6 +602,7 @@ int Run(std::string_view mode) {
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
     if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
+    if (mode == "--ordinary-desktop-repeat") return CheckDesktopRepeats(device.get(), host, viewer, pump);
     const bool defer_keyframe = mode == "--settled-keyframe-retry";
     const bool replace_reference = mode == "--settled-overwrite";
     const bool compact_page = mode == "--settled-keyframe" || defer_keyframe || replace_reference;
@@ -701,8 +759,8 @@ int main(int argc, char** argv) {
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
                 mode != "--lan-video" && mode != "--static-detail" && mode != "--settled-recovery" &&
                 mode != "--settled-recovery-p" && mode != "--settled-recovery-none" && mode != "--settled-keyframe" &&
-                mode != "--settled-keyframe-retry" && mode != "--settled-overwrite") {
-            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery | --settled-recovery-p | --settled-recovery-none | --settled-keyframe | --settled-keyframe-retry | --settled-overwrite]");
+                mode != "--settled-keyframe-retry" && mode != "--settled-overwrite" && mode != "--ordinary-desktop-repeat") {
+            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery | --settled-recovery-p | --settled-recovery-none | --settled-keyframe | --settled-keyframe-retry | --settled-overwrite | --ordinary-desktop-repeat]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();
