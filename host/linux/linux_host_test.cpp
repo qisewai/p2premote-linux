@@ -281,6 +281,21 @@ void CheckVideoCadence() {
     const auto second = cadence.TakeRefinement(now + 120ms);
     Check(second && second->attempt == 2 && second->allow_keyframe &&
         !second->allow_for_high_compression && second->remaining_ms == 130);
+    Check(cadence.Next(frame, 2, 2, now + 319ms) == FrameSubmission::skip);
+    Check(cadence.Next(frame, 2, 2, now + 320ms) == FrameSubmission::repeat);
+    const auto first_retry = cadence.TakeRefinement(now + 320ms);
+    Check(first_retry && first_retry->attempt == 3 && first_retry->allow_keyframe &&
+        first_retry->remaining_ms == 250);
+    Check(cadence.Next(frame, 2, 2, now + 559ms) == FrameSubmission::skip);
+    Check(cadence.Next(frame, 2, 2, now + 560ms) == FrameSubmission::repeat);
+    const auto last_retry = cadence.TakeRefinement(now + 560ms);
+    Check(last_retry && last_retry->attempt == 4 && last_retry->allow_keyframe &&
+        last_retry->remaining_ms == 190);
+    Check(cadence.Next(frame, 2, 2, now + 600ms) == FrameSubmission::skip);
+    Check(cadence.Next(frame, 2, 2, now + 1050ms) == FrameSubmission::repeat);
+    Check(cadence.TakeRefinement(now + 1050ms).value().attempt == 5);
+    Check(cadence.Next(frame, 2, 2, now + 1650ms) == FrameSubmission::repeat);
+    Check(cadence.TakeRefinement(now + 1650ms).value().attempt == 6);
     Check(cadence.Next(frame, 2, 2, now + 2s) == FrameSubmission::skip);
     now += 2s;
     pixels[4] = 255;
@@ -331,7 +346,18 @@ void CheckVideoCadence() {
     Check(second_after_motion && second_after_motion->attempt == 2 && second_after_motion->allow_keyframe);
     motion.SubmitCapture(now + 1s, true, true);
     Check(!motion.TakeRepeat(now + 1250ms));
+    Check(motion.NextWake() == now + 1320ms);
+    motion.SubmitCapture(now + 1300ms, true);
+    Check(!motion.TakeRepeat(now + 1320ms)); // New motion cancels the recovery retry.
+    Check(!motion.TakeRepeat(now + 2050ms)); // The whole recovery window expired.
     Check(!motion.NextWake() && !motion.RepeatDue(now + 2s));
+
+    motion.SubmitCapture(now, true, true);
+    for (auto delay : {60ms, 120ms, 320ms, 560ms})
+        Check(motion.TakeRepeat(now + delay).has_value());
+    motion.SubmitCapture(now + 1020ms, true);
+    Check(!motion.TakeRepeat(now + 1050ms));
+    Check(motion.TakeRepeat(now + 1080ms).value().attempt == 1);
 
     p2premote::DesktopRefreshCadence delayed{true};
     delayed.SubmitCapture(now, true, true);

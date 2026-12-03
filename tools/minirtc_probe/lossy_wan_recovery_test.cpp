@@ -1,4 +1,5 @@
 #include "congestion_control.h"
+#include "desktop_refresh.h"
 #include "fec_adaptation_controller.h"
 #include "rtp_fec.h"
 #include "send_side_bandwidth_estimation.h"
@@ -58,6 +59,54 @@ void TestDesktopStartupBudget() {
     if (!relay.target_rate || relay.target_rate->target_rate.bps() != 650'000) {
         throw std::runtime_error("default TURN startup changed for other media");
     }
+}
+
+void TestMeasuredDesktopRecoveryBudget() {
+    constexpr std::size_t measured = 222'597;
+    constexpr std::size_t drained_budget = 223'403;
+    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, true, false) <= drained_budget);
+    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, false, false) > drained_budget);
+    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, false, true) <= drained_budget);
+    static_assert(EstimateDesktopRefreshKeyframeBytes(measured, true, false) > 220'000);
+}
+
+void TestDesktopRecoveryUnderLoss() {
+    constexpr DesktopRefreshSubmission broad_retry{3, true, 250};
+    constexpr DesktopRefreshSubmission small_retry{3, false, 250, true};
+    static_assert(CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 0, 2'400'000, 0.63f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 8, 2'400'000, 0.63f));
+    static_assert(CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 0, 800'000, 0.76f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 0, 700'000, 0.76f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 0, 2'400'000, 0.58f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(broad_retry, 1, 0, 2'400'000, -1.0f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(broad_retry, 2, 0, 6'000'000, 0.80f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss(small_retry, 1, 0, 6'000'000, 0.80f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss({2, true, 130}, 1, 0, 6'000'000, 0.80f));
+    static_assert(!CanRecoverDesktopRefreshUnderLoss({4, true, 190}, 1, 0, 6'000'000, 0.80f));
+    static_assert(!DesktopRefreshRequiresKeyframe(broad_retry, 1));
+    static_assert(DesktopRefreshRequiresKeyframe(broad_retry, 0));
+    static_assert(DesktopRefreshRequiresKeyframe(broad_retry, 2));
+    static_assert(DesktopRefreshRequiresKeyframe({4, true, 190}, 1));
+    static_assert(SettledReferenceBudget(broad_retry, 0, 0, 3'000'000, 0.72f) == 157'500);
+    static_assert(SettledReferenceBudget({2, true, 130}, 1, 0, 6'000'000, 0.75f) == 150'000);
+    static_assert(!SettledReferenceBudget({2, true, 130}, 1, 0, 3'000'000, 0.75f));
+    static_assert(SettledReferenceBudget({4, true, 190}, 1, 0, 3'000'000, 0.72f) == 217'500);
+    static_assert(SettledReferenceBudget(broad_retry, 0, 0, 24'000'000, 0.72f) == 384'000);
+    static_assert(!SettledReferenceBudget(broad_retry, 2, 0, 8'000'000, 0.85f));
+    static_assert(!SettledReferenceBudget(broad_retry, 1, 1, 8'000'000, 0.85f));
+    static_assert(!SettledReferenceBudget(broad_retry, 0, 0, 900'000, 0.85f));
+    static_assert(!SettledReferenceBudget(broad_retry, 0, 0, 8'000'000, 0.45f));
+    static_assert(!SettledReferenceBudget(small_retry, 1, 0, 3'000'000, 0.72f));
+    static_assert(SettledReferenceBudget(small_retry, 1, 0, 3'000'000, 0.82f) == 157'500);
+    static_assert(!SettledReferenceQualityImproved(2, 0.88f, 0.65f));
+    static_assert(SettledReferenceQualityImproved(2, 0.73f, 0.53f));
+    static_assert(!SettledReferenceQualityImproved(3, 0.62f, 0.58f));
+    static_assert(!SettledReferenceQualityImproved(4, 0.85f, -1.0f));
+    static_assert(DesktopKeyframeLostDetail(0.51f, 0.71f));
+    static_assert(!DesktopKeyframeLostDetail(0.51f, 0.55f));
+    static_assert(!DesktopKeyframeLostDetail(-1.0f, 0.71f));
+    static_assert(SettledReferenceBudget({6, true, 250}, 1, 0, 3'000'000, 0.72f) == 217'500);
+    static_assert(!SettledReferenceBudget({5, false, 250, true}, 0, 0, 6'000'000, 0.88f));
 }
 
 void TestBweRandomLossVsCongestion() {
@@ -291,6 +340,8 @@ void TestKeyframeBurst3FecRecovery() {
 int main() {
     try {
         TestDesktopStartupBudget();
+        TestMeasuredDesktopRecoveryBudget();
+        TestDesktopRecoveryUnderLoss();
         TestBweRandomLossVsCongestion();
         TestFecAdaptationController();
         TestKeyframeBurst3FecRecovery();

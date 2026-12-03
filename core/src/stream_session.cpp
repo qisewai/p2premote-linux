@@ -575,7 +575,16 @@ void StreamSession::Approve(StreamInputMode input) {
     impl_->state = StreamState::negotiating;
     impl_->detail = L"已授权，正在建立视频连接";
     const bool allow_input = input == StreamInputMode::desktop;
-    if (!active.console_capture) active.device = CreateD3d11Device(true);
+    try {
+        // Console capture supplies NV12 pixels through shared memory. The
+        // service can still use its own D3D11 device to encode those pixels.
+        active.device = CreateD3d11Device(true);
+    } catch (const winrt::hresult_error& error) {
+        if (!active.console_capture) throw;
+        if (const auto& trace = active.events->Trace()) {
+            trace->Record("console_encoder_device_failed", static_cast<std::uint32_t>(error.code().value));
+        }
+    }
     active.rtc = std::make_unique<MiniRtcCall>(true, active.events, impl_->connection, allow_input,
         impl_->stats.target_fps, active.device.get());
     active.signal->Send("accept", allow_input ? "control" : "view");

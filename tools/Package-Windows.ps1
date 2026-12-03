@@ -101,7 +101,7 @@ try {
     $MiniRtcDir = Get-FullPath $MiniRtcDir
     foreach ($file in @('minirtc.h', 'p2premote_minirtc.dll')) {
         if (!(Test-Path -LiteralPath (Join-Path $MiniRtcDir $file) -PathType Leaf)) {
-            throw "Missing $file in $MiniRtcDir. Run tools/minirtc_probe/Build.ps1 once or pass -MiniRtcDir."
+            throw "Missing $file in $MiniRtcDir. Build MiniRTC with third_party/minirtc/Build-Windows.ps1 -OutputDirectory out/minirtc or pass -MiniRtcDir."
         }
     }
 

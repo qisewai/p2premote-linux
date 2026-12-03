@@ -10,6 +10,7 @@ on:
       - CMakePresets.json
       - vcpkg.json
       - tools/minirtc_probe/**
+      - third_party/minirtc/**
   workflow_dispatch:
 
 permissions:
@@ -83,8 +84,11 @@ jobs:
         with:
           path: |
             out/minirtc/minirtc.h
+            out/minirtc/managed_api.h
+            out/minirtc/dxgi_nv12_frame.h
             out/minirtc/p2premote_minirtc.dll
-          key: minirtc-windows-2022-${{ runner.arch }}-${{ env.XMAKE_VERSION }}-${{ steps.windows-toolchain.outputs.fingerprint }}-${{ hashFiles('tools/minirtc_probe/**') }}
+            out/minirtc/licenses
+          key: minirtc-windows-2022-${{ runner.arch }}-${{ env.XMAKE_VERSION }}-${{ steps.windows-toolchain.outputs.fingerprint }}-${{ hashFiles('third_party/minirtc/**') }}
       - name: Build and stage Windows
         shell: pwsh
         env:
@@ -102,9 +106,13 @@ jobs:
           & (Join-Path $env:VCPKG_ROOT 'bootstrap-vcpkg.bat') -disableMetrics
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-          $miniRtcFiles = @('out/minirtc/minirtc.h', 'out/minirtc/p2premote_minirtc.dll')
+          $miniRtcFiles = @('out/minirtc/minirtc.h', 'out/minirtc/managed_api.h',
+            'out/minirtc/dxgi_nv12_frame.h', 'out/minirtc/p2premote_minirtc.dll',
+            'out/minirtc/licenses/minirtc-lgpl-3.0.txt', 'out/minirtc/licenses/minirtc-third-party.md',
+            'out/minirtc/licenses/amd-amf.txt', 'out/minirtc/licenses/intel-libvpl.txt',
+            'out/minirtc/licenses/intel-libvpl-third-party.txt')
           if ($miniRtcFiles | Where-Object { (Get-Item -LiteralPath $_ -ErrorAction SilentlyContinue).Length -le 0 }) {
-            ./tools/minirtc_probe/Build.ps1
+            ./third_party/minirtc/Build-Windows.ps1 -OutputDirectory out/minirtc -DependenciesDirectory out/minirtc-deps
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } else {
             Write-Host 'Using cached Windows MiniRTC.'
@@ -172,9 +180,10 @@ jobs:
         uses: actions/cache@v5
         with:
           path: |
-            ~/.local/share/p2premote/minirtc/include/minirtc.h
+            ~/.local/share/p2premote/minirtc/include
             ~/.local/share/p2premote/minirtc/lib/libp2premote_minirtc.so
-          key: minirtc-ubuntu-22.04-${{ runner.arch }}-${{ env.XMAKE_VERSION }}-${{ steps.linux-toolchain.outputs.fingerprint }}-${{ hashFiles('tools/minirtc_probe/**') }}
+            ~/.local/share/p2premote/minirtc/licenses
+          key: minirtc-ubuntu-22.04-${{ runner.arch }}-${{ env.XMAKE_VERSION }}-${{ steps.linux-toolchain.outputs.fingerprint }}-${{ hashFiles('third_party/minirtc/**') }}
       - name: Build libei for the Ubuntu 22.04 runtime baseline
         shell: bash
         run: |
@@ -197,10 +206,12 @@ jobs:
           export PATH="$HOME/.local/bin:$PATH"
 
           minirtc="$HOME/.local/share/p2premote/minirtc"
-          if [[ -s "$minirtc/include/minirtc.h" && -s "$minirtc/lib/libp2premote_minirtc.so" ]]; then
+          if [[ -s "$minirtc/include/minirtc.h" && -s "$minirtc/include/managed_api.h" &&
+                -s "$minirtc/lib/libp2premote_minirtc.so" && -s "$minirtc/licenses/minirtc-lgpl-3.0.txt" &&
+                -s "$minirtc/licenses/minirtc-third-party.md" ]]; then
             echo 'Using cached Linux MiniRTC.'
           else
-            bash tools/minirtc_probe/Build-Linux.sh
+            bash third_party/minirtc/Build-Linux.sh
           fi
           cmake --preset linux-x64 -DCMAKE_INSTALL_PREFIX=/usr/local \
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR" \

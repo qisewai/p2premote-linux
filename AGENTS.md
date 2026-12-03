@@ -11,14 +11,15 @@ P2P Remote 是一个 Windows x64 远程桌面项目。Windows 客户端兼具主
 | `core/`、`proto/` | 采集、编解码、MiniRTC、会话、输入、插件宿主和协议。Qt 通过 `core/include/p2premote/core_api.h` 中的 C ABI 调用核心。 |
 | `signaling/` | 独立的 Go 账号、设备登记、WebSocket 信令和 STUN/TURN 服务。Windows 本地构建可命名为 `p2premote_signaling.exe`。 |
 | `plugins/`、`agent/` | 内置 Lua 插件、只读诊断的 CLI 和 MCP 入口。 |
-| `cmake/`、`tools/` | 构建、打包、MiniRTC 依赖补丁和诊断探针。 |
+| `third_party/minirtc/` | 可独立构建的 MiniRTC 源码、编解码后端和应用桥接。 |
+| `cmake/`、`tools/` | 构建、打包、测试和诊断探针。 |
 
 涉及设计取舍时，按需查阅 [远程桌面设计](windows-remote-desktop-design.md)、[Lua 插件设计](lua-plugin-design.md) 或 [AI Agent 诊断设计](ai-agent-design.md)。
 
 ## 构建与打包
 
 - Windows 构建使用 x64 Visual Studio Developer PowerShell、VS 2022、Windows SDK 10.0.22621.0 或更新版本和 CMake 3.23 或更新版本。Qt 预设还需要 Ninja。将 `VCPKG_ROOT` 指向已完成初始化的 vcpkg 目录。
-- MiniRTC 默认从 `out/minirtc/` 读取 `minirtc.h` 和 `p2premote_minirtc.dll`。缺少依赖时按 README 运行 `tools/minirtc_probe/Build.ps1`。非默认依赖目录可用 `P2PREMOTE_MINIRTC_DIR` 指定。
+- MiniRTC 默认从 `out/minirtc/` 读取 `minirtc.h` 和 `p2premote_minirtc.dll`。缺少依赖时按 README 运行 `third_party/minirtc/Build-Windows.ps1 -OutputDirectory out/minirtc -DependenciesDirectory out/minirtc-deps`。非默认依赖目录可用 `P2PREMOTE_MINIRTC_DIR` 指定。
 - 从仓库根目录运行下列命令。已有可用的 Qt 构建目录时可直接执行单目标构建。这个命令把新版可执行文件留在 `out/build/windows-x64-qt/`。
 
 ```powershell

@@ -1,0 +1,124 @@
+--- a/libvpl/src/mfx_dispatcher_vpl_loader.cpp
++++ b/libvpl/src/mfx_dispatcher_vpl_loader.cpp
+@@ -372,34 +372,9 @@
+-    mfxStatus sts = MFX_ERR_UNSUPPORTED;
+-    STRING_TYPE msdkPath;
+-
+-    // get path via dispatcher regkey - HKCU
+-    msdkPath.clear();
+-    sts = MFX::MFXLibraryIterator::GetRegkeyDir(msdkPath,
+-                                                MAX_VPL_SEARCH_PATH,
+-                                                MFX::MFX_CURRENT_USER_KEY);
+-    if (sts == MFX_ERR_NONE)
+-        searchDirs.push_back(msdkPath);
+-
+-    // get path via dispatcher regkey - HKLM
+-    msdkPath.clear();
+-    sts = MFX::MFXLibraryIterator::GetRegkeyDir(msdkPath,
+-                                                MAX_VPL_SEARCH_PATH,
+-                                                MFX::MFX_LOCAL_MACHINE_KEY);
+-    if (sts == MFX_ERR_NONE)
+-        searchDirs.push_back(msdkPath);
+-
+-    // get path to %windir%\system32 and %windir%\syswow64
+-    std::list<STRING_TYPE> winSysDir;
+-    ParseEnvSearchPaths(L"windir", winSysDir);
+-
+-    // should resolve to a single directory, otherwise something went wrong
+-    if (winSysDir.size() == 1) {
+-        msdkPath = winSysDir.front() + L"\\system32";
+-        searchDirs.push_back(msdkPath);
+-
+-        msdkPath = winSysDir.front() + L"\\syswow64";
+-        searchDirs.push_back(msdkPath);
+-    }
++    // Drivers on the system and in DriverStore are available to the service
++    // without loading code from paths supplied by the interactive user.
++    wchar_t systemDir[MAX_VPL_SEARCH_PATH]{};
++    const UINT length = GetSystemDirectoryW(systemDir, MAX_VPL_SEARCH_PATH);
++    if (length && length < MAX_VPL_SEARCH_PATH)
++        searchDirs.push_back(systemDir);
+ 
+ #else
+     // MSDK open-source installation directories
+@@ -451,6 +426,7 @@
+     std::list<STRING_TYPE> searchDirList;
+     std::list<STRING_TYPE>::iterator it;
+ 
++#if !defined(_WIN32) && !defined(_WIN64)
+     // special case: ONEVPL_PRIORITY_PATH may be used to specify user-defined path
+     //   and bypass priority sorting (API >= 2.6)
+     searchDirList.clear();
+@@ -464,6 +440,7 @@
+ 
+     if (searchDirList.size() > 0)
+         m_bPriorityPathEnabled = true;
++#endif
+ 
+ #if defined(_WIN32) || defined(_WIN64)
+     // retrieve list of DX11 graphics adapters (lightweight)
+@@ -482,36 +459,6 @@
+     while (it != searchDirList.end()) {
+         STRING_TYPE nextDir = (*it);
+         sts                 = SearchDirForLibs(nextDir, m_libInfoList, LIB_PRIORITY_01, true);
+-        it++;
+-    }
+-
+-    // second priority: path to current executable
+-    searchDirList.clear();
+-    GetSearchPathsCurrentExe(searchDirList);
+-    it = searchDirList.begin();
+-    while (it != searchDirList.end()) {
+-        STRING_TYPE nextDir = (*it);
+-        sts                 = SearchDirForLibs(nextDir, m_libInfoList, LIB_PRIORITY_02);
+-        it++;
+-    }
+-
+-    // third priority: PATH environment variable
+-    searchDirList.clear();
+-    ParseEnvSearchPaths(L"PATH", searchDirList);
+-    it = searchDirList.begin();
+-    while (it != searchDirList.end()) {
+-        STRING_TYPE nextDir = (*it);
+-        sts                 = SearchDirForLibs(nextDir, m_libInfoList, LIB_PRIORITY_04);
+-        it++;
+-    }
+-
+-    // fourth priority: ONEVPL_SEARCH_PATH environment variable
+-    searchDirList.clear();
+-    ParseEnvSearchPaths(L"ONEVPL_SEARCH_PATH", searchDirList);
+-    it = searchDirList.begin();
+-    while (it != searchDirList.end()) {
+-        STRING_TYPE nextDir = (*it);
+-        sts                 = SearchDirForLibs(nextDir, m_libInfoList, LIB_PRIORITY_05);
+         it++;
+     }
+ 
+--- a/libvpl/src/windows/mfx_load_dll.cpp
++++ b/libvpl/src/windows/mfx_load_dll.cpp
+@@ -131,7 +131,13 @@
+ 
+     // load the library's module
+ #if !defined(MEDIASDK_ARM_LOADER)
+-    hModule = LoadLibraryExW(pFileName, NULL, 0);
++    DWORD flags = LOAD_LIBRARY_SEARCH_SYSTEM32;
++    const bool drivePath = pFileName && pFileName[0] && pFileName[1] == L':' &&
++        (pFileName[2] == L'\\' || pFileName[2] == L'/');
++    const bool uncPath = pFileName && pFileName[0] == L'\\' && pFileName[1] == L'\\';
++    if (drivePath || uncPath)
++        flags |= LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR;
++    hModule = LoadLibraryExW(pFileName, NULL, flags);
+ #endif
+ 
+ #if !defined(MEDIASDK_UWP_DISPATCHER)
+--- a/libvpl/src/windows/mfx_dxva2_device.cpp
++++ b/libvpl/src/windows/mfx_dxva2_device.cpp
+@@ -87,7 +87,7 @@
+ #endif // !defined(MEDIASDK_UWP_DISPATCHER)
+ 
+     // load specified library
+-    m_hModule = LoadLibraryExW(pModuleName, NULL, 0);
++    m_hModule = LoadLibraryExW(pModuleName, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+ 
+ #if !defined(MEDIASDK_UWP_DISPATCHER)
+     // set the previous error mode

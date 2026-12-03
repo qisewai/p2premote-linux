@@ -15,7 +15,7 @@ find_path(P2PREMOTE_LINUX_MINIRTC_INCLUDE minirtc.h
 find_library(P2PREMOTE_LINUX_MINIRTC_LIBRARY NAMES p2premote_minirtc
     PATHS "${P2PREMOTE_LINUX_MINIRTC_DIR}/lib" NO_DEFAULT_PATH)
 if(NOT P2PREMOTE_LINUX_MINIRTC_INCLUDE OR NOT P2PREMOTE_LINUX_MINIRTC_LIBRARY)
-    message(FATAL_ERROR "Build the Linux MiniRTC library with bash tools/minirtc_probe/Build-Linux.sh first.")
+    message(FATAL_ERROR "Build the Linux MiniRTC library with bash third_party/minirtc/Build-Linux.sh first.")
 endif()
 
 add_library(p2premote_linux_core STATIC
@@ -41,7 +41,7 @@ target_compile_options(p2premote_linux_core PRIVATE -Wall -Wextra -Wpedantic)
 target_compile_definitions(p2premote_linux_core PRIVATE
     P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins")
 target_include_directories(p2premote_linux_core PUBLIC core/include
-    PRIVATE proto/include core/src tools/minirtc_probe viewer/linux)
+    PRIVATE proto/include core/src third_party/minirtc/include viewer/linux)
 target_include_directories(p2premote_linux_core SYSTEM PRIVATE
     "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}" "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6::WebSockets Qt6::OpenGLWidgets
@@ -87,7 +87,7 @@ target_compile_definitions(p2premote_linux_viewer PRIVATE
 target_compile_features(p2premote_linux_viewer PRIVATE cxx_std_20)
 target_compile_options(p2premote_linux_viewer PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(p2premote_linux_viewer PRIVATE
-    proto/include core/include core/src tools/minirtc_probe viewer/linux)
+    proto/include core/include core/src third_party/minirtc/include viewer/linux)
 target_link_libraries(p2premote_linux_viewer PRIVATE p2premote_linux_core p2premote_update_core
     Qt6::Widgets Qt6::Network OpenSSL::Crypto PkgConfig::LINUX_SECRET)
 if(TARGET Qt6::QOffscreenIntegrationPlugin)

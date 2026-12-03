@@ -301,7 +301,7 @@ double ComputeTextPsnr(const DecodedFrame& frame, const std::vector<std::uint8_t
     std::vector<std::uint8_t> readback;
     int stride{};
     const auto* y = ReadLuma(frame, readback, stride);
-    if (!y || y[16 * stride + 16] <= 180) return -1.0;
+    if (!y || std::abs(y[16 * stride + 16] - reference[16 * width + 16]) > 30) return -1.0;
     double squared_error{};
     for (unsigned row = 0; row < height; ++row) {
         for (unsigned x = 100; x < 1370; ++x) {
@@ -348,7 +348,8 @@ void CheckSoftwareDecodeHighProfile(ID3D11Device* device, const std::vector<Nv12
 }
 
 int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
-    const std::function<void()>& pump, bool refine, bool allow_keyframe, bool compact_page) {
+    const std::function<void()>& pump, bool refine, bool allow_keyframe, bool compact_page, bool defer_keyframe,
+    bool replace_reference) {
     std::vector<std::uint8_t> reference;
     const auto pages = ScrollingPage(device, &reference, compact_page ? 360 : height);
     // Start with a smaller window than the two settled scenes. The first
@@ -357,7 +358,8 @@ int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& v
     const auto full_screen_pages = compact_page ? ScrollingPage(device) : std::vector<Nv12Frame>{};
     const auto& motion_pages = compact_page ? full_screen_pages : pages;
 
-    const auto run_pass = [&](int bitrate_bps, double min_sharp_psnr, bool seed_page = false) {
+    const auto run_pass = [&](int bitrate_bps, double min_sharp_psnr, bool seed_page = false,
+                              bool resume_after_keyframe = false) {
         if (!host.SetVideoBitrate(bitrate_bps)) throw std::runtime_error("Cannot set settled-recovery test bitrate");
         DesktopRefreshCadence cadence(refine);
         // The second settled scene exercises severe compression without a broad-change hint.
@@ -414,27 +416,96 @@ int CheckSettledRecovery(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& v
         };
 
         // Keep observing beyond the old idle-refresh interval.
-        while (DesktopRefreshCadence::Clock::now() - stop_time < 1200ms) {
+        while (DesktopRefreshCadence::Clock::now() - stop_time < DesktopRefreshCadence::late_recovery_window + 100ms) {
             const auto now = DesktopRefreshCadence::Clock::now();
-            if (auto refresh = cadence.TakeRepeat(now)) {
+            if (auto refresh = cadence.TakeRepeat(now); refresh && (allow_keyframe || refresh->attempt <= 2)) {
                 ++repeats;
-                refresh->allow_keyframe &= allow_keyframe;
-                refresh->allow_for_high_compression &= allow_keyframe;
+                // On the broad scene, withhold the first three reference opportunities
+                // as a busy link would. The smaller scene exercises the 320 ms retry.
+                const unsigned first_reference = !defer_keyframe ? 2 : seed_page ? 5 : 3;
+                const bool keyframe_allowed = allow_keyframe && refresh->attempt >= first_reference;
+                refresh->allow_keyframe &= keyframe_allowed;
+                refresh->allow_for_high_compression &= keyframe_allowed;
                 host.Submit(pages.back(), refresh);
             }
             poll();
+            if (replace_reference && latest_psnr >= min_sharp_psnr && repeats >= 2) {
+                const double sharp = latest_psnr;
+                if (!host.SetVideoBitrate(2'000'000)) return false;
+                std::this_thread::sleep_for(160ms);
+                poll();
+                if (!host.RequestLocalVideoKeyframe()) return false;
+                host.Submit(pages.back());
+                const auto decoded_before = decoded_after_stop;
+                const auto time_limit = Clock::now() + 600ms;
+                while (decoded_before == decoded_after_stop && Clock::now() < time_limit) {
+                    poll();
+                    std::this_thread::sleep_for(2ms);
+                }
+                if (decoded_after_stop == decoded_before || !host.SetVideoBitrate(bitrate_bps)) return false;
+                const double ordinary = latest_psnr;
+                const auto until = Clock::now() + 1900ms;
+                if (resume_after_keyframe) {
+                    host.Submit(MakeFrame(device, 32));
+                    const auto first_frame_deadline = Clock::now() + 500ms;
+                    bool seen_new = false;
+                    while (Clock::now() < until) {
+                        pump();
+                        if (auto frame = viewer.TakeFrame()) {
+                            if (Matches(*frame, 32)) seen_new = true;
+                            else if (seen_new) return false;
+                        }
+                        if (!seen_new && Clock::now() >= first_frame_deadline) return false;
+                        std::this_thread::sleep_for(2ms);
+                    }
+                    std::puts("Moving frame stayed current throughout the keyframe repair window");
+                    return seen_new;
+                }
+                // No new capture or application refinement. The outgoing keyframe
+                // itself must rearm recovery if it undid the earlier improvement.
+                while (Clock::now() < until) {
+                    poll();
+                    std::this_thread::sleep_for(2ms);
+                }
+                std::printf("Ordinary IDR after recovery: before=%.2f ordinary=%.2f final=%.2f dB\n",
+                    sharp, ordinary, latest_psnr);
+                return latest_psnr >= sharp - 3.0 && latest_psnr >= min_sharp_psnr;
+            }
             std::this_thread::sleep_for(5ms);
         }
         std::printf("Settled recovery (%d bps): first=%.2f dB, 200ms=%.2f dB, 500ms=%.2f dB, last=%.2f dB, time_to_%.0fdB=%.1f ms, attempts=%u, decoded=%u\n",
             bitrate_bps, first_psnr, best_200, best_500, latest_psnr, min_sharp_psnr, sharp_ms, repeats, decoded_after_stop);
-        const unsigned max_decoded = !refine ? 1 : bitrate_bps < 4'000'000 ? 2 : 3;
+        const unsigned expected_repeats = !refine ? 0 : !allow_keyframe ? 2 : broad_change ? 6 : 4;
+        const unsigned max_decoded = !refine ? 1 : bitrate_bps < 4'000'000 ? 2 : allow_keyframe ? 4 : 3;
         const bool recovered = !compact_page || !refine || latest_psnr >= first_psnr + 3.0;
-        return first_psnr >= 0.0 && repeats == (refine ? 2u : 0u) &&
-            decoded_after_stop <= max_decoded && recovered;
+        const auto retry_at = seed_page ? DesktopRefreshCadence::late_retry : DesktopRefreshCadence::first_keyframe_retry;
+        const bool recovered_on_retry = !defer_keyframe || !refine || sharp_ms >= retry_at.count();
+        if (refine && defer_keyframe) {
+            // The first moving P-frame must reference the same picture at both ends.
+            // Keep most of the recovered text unchanged and alter only its marker.
+            auto resumed_pixels = reference;
+            for (unsigned row = 0; row < 32; ++row)
+                std::fill_n(resumed_pixels.data() + row * width, 32, std::uint8_t{32});
+            host.Submit(Upload(device, resumed_pixels));
+            const auto deadline = Clock::now() + 500ms;
+            bool resumed = false;
+            while (!resumed && Clock::now() < deadline) {
+                pump();
+                if (auto frame = viewer.TakeFrame(); frame && frame->width == width && frame->height == height) {
+                    const auto psnr = ComputeTextPsnr(*frame, resumed_pixels);
+                    resumed = psnr >= 0 && psnr >= latest_psnr - 2.0;
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            if (!resumed) return false;
+        }
+        return !replace_reference && first_psnr >= 0.0 && repeats == expected_repeats &&
+            decoded_after_stop <= max_decoded && recovered && recovered_on_retry;
     };
 
     if (compact_page) {
         const bool first = run_pass(12'000'000, 32.0, true);
+        if (replace_reference) return first && run_pass(12'000'000, 32.0, true, true) ? 0 : 1;
         const bool second = run_pass(12'000'000, 32.0);
         return first && second ? 0 : 1;
     }
@@ -474,11 +545,15 @@ int Run(std::string_view mode) {
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
     if (mode == "--static-detail") return CheckStaticDetail(device.get(), host, viewer, pump);
-    if (mode == "--settled-keyframe" || mode == "--settled-recovery" || mode == "--settled-recovery-p" ||
+    const bool defer_keyframe = mode == "--settled-keyframe-retry";
+    const bool replace_reference = mode == "--settled-overwrite";
+    const bool compact_page = mode == "--settled-keyframe" || defer_keyframe || replace_reference;
+    if (replace_reference && !desktop_static_refresh_enabled) return 77;
+    if (compact_page || mode == "--settled-recovery" || mode == "--settled-recovery-p" ||
         mode == "--settled-recovery-none") {
         return CheckSettledRecovery(device.get(), host, viewer, pump,
             desktop_static_refresh_enabled && mode != "--settled-recovery-none",
-            mode == "--settled-recovery" || mode == "--settled-keyframe", mode == "--settled-keyframe");
+            mode == "--settled-recovery" || compact_page, compact_page, defer_keyframe, replace_reference);
     }
     if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
@@ -625,8 +700,9 @@ int main(int argc, char** argv) {
         if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
         if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
                 mode != "--lan-video" && mode != "--static-detail" && mode != "--settled-recovery" &&
-                mode != "--settled-recovery-p" && mode != "--settled-recovery-none" && mode != "--settled-keyframe") {
-            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery | --settled-recovery-p | --settled-recovery-none | --settled-keyframe]");
+                mode != "--settled-recovery-p" && mode != "--settled-recovery-none" && mode != "--settled-keyframe" &&
+                mode != "--settled-keyframe-retry" && mode != "--settled-overwrite") {
+            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --static-detail | --settled-recovery | --settled-recovery-p | --settled-recovery-none | --settled-keyframe | --settled-keyframe-retry | --settled-overwrite]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();

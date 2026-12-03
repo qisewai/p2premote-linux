@@ -11,10 +11,14 @@
 #include "video_frame.h"
 #include "win_desktop_channel.h"
 
+#include <cstring>
 #include <thread>
+#include <vector>
 
 namespace p2premote {
 namespace {
+
+constexpr unsigned console_capture_fps = 60;
 
 class ConsoleDisplayRequest {
 public:
@@ -79,8 +83,19 @@ public:
         if (capture_cursor) DrawCursor(bounds);
         if (!GdiFlush()) return {};
         const auto [output_width, output_height] = ScaledCaptureSize(width, height, limit.first, limit.second);
-        return ConvertBgraToNv12(static_cast<const std::uint8_t*>(pixels_), width * 4, width, height,
+        // GDI has no frame-ready signal. Poll at the console capture rate and
+        // reuse the converted frame whenever the desktop pixels stayed still.
+        const auto byte_count = static_cast<std::size_t>(width) * height * 4;
+        if (last_frame_ && last_frame_->width == output_width && last_frame_->height == output_height &&
+            last_bgra_.size() == byte_count && std::memcmp(last_bgra_.data(), pixels_, byte_count) == 0) {
+            return last_frame_;
+        }
+        auto frame = ConvertBgraToNv12(static_cast<const std::uint8_t*>(pixels_), width * 4, width, height,
             output_width, output_height);
+        last_bgra_.resize(byte_count);
+        std::memcpy(last_bgra_.data(), pixels_, byte_count);
+        last_frame_ = frame;
+        return frame;
     }
 
 private:
@@ -114,6 +129,7 @@ private:
         bitmap_ = nullptr;
         surface_ = nullptr;
         width_ = height_ = 0;
+        last_frame_.reset();
     }
 
     void DrawCursor(const RECT& bounds) const noexcept {
@@ -134,6 +150,8 @@ private:
     void* pixels_{};
     int width_{};
     int height_{};
+    std::vector<std::uint8_t> last_bgra_;
+    std::shared_ptr<Nv12Frame> last_frame_;
 };
 
 void RunConsoleCommands(WinDesktopChannel& channel, int monitor_index, DWORD session,
@@ -253,9 +271,10 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 // DXGI capture can still use CPU conversion on this adapter.
             }
             auto capture = StartDesktopDuplication(monitor, device.get());
-            auto capture_pacing = DesktopCapturePacing::ForDisplay(monitor, 60);
+            auto capture_pacing = DesktopCapturePacing::ForDisplay(monitor, console_capture_fps);
             const auto frequency = QpcFrequency();
-            auto next_fallback = QpcNow() + frequency;
+            const auto fallback_start = QpcNow() + frequency;
+            DesktopCapturePacing fallback_pacing(frequency / console_capture_fps);
             std::optional<GdiDesktopCapture> fallback;
             std::shared_ptr<Nv12Frame> last_fallback;
             std::int64_t last_fallback_qpc{};
@@ -288,15 +307,16 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 const auto frame = capture->TakeFrame();
                 if (!frame || !frame->metadata.width || !frame->metadata.height) {
                     // Some outputs start DXGI duplication successfully but never deliver a first frame.
-                    if (published_dxgi || capture_qpc < next_fallback || capture->IsSourceClosed()) continue;
-                    next_fallback = capture_qpc + frequency / 15;
+                    if (published_dxgi || capture_qpc < fallback_start || capture->IsSourceClosed() ||
+                        !fallback_pacing.PollDue(capture_qpc)) continue;
+                    fallback_pacing.Captured({.capture_qpc = capture_qpc});
                     if (!desktop.OnDefaultInputDesktop()) continue;
                     if (!fallback) fallback.emplace();
                     auto output = fallback->Capture(monitor, size, !separate);
                     if (!output || !connected() || !desktop.OnDefaultInputDesktop()) continue;
                     if (last_fallback && (!desktop_static_refresh_enabled || capture_qpc - last_fallback_qpc < frequency) &&
-                        last_fallback->width == output->width && last_fallback->height == output->height &&
-                        last_fallback->data == output->data) continue;
+                        (last_fallback == output || (last_fallback->width == output->width &&
+                            last_fallback->height == output->height && last_fallback->data == output->data))) continue;
                     if (frames->Publish(*output, capture_qpc)) {
                         cursor_frame |= separate;
                         last_fallback = std::move(output);

@@ -212,9 +212,17 @@ Host 和 Viewer 在局域网整桌面控制中会协商本地光标。Host 单�
 
 Viewer 状态栏显示「直写上屏」时，GPU 在一次视频处理操作里完成色彩转换和缩放，直接写入交换链。驱动不支持时使用原有的 GPU 转换和绘制路径。
 
-Windows Host 使用 DXGI Desktop Duplication 采集桌面。视频会话启动时会请求唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若 Windows 被控服务等待 DXGI 首帧超过一秒，会在普通桌面上用 GDI 采集，DXGI 恢复出帧后自动切回。若主控端仍未收到首帧，会显示提示并继续等待画面。
+Windows Host 使用 DXGI Desktop Duplication 采集桌面。视频会话启动时会请求唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若 Windows 被控服务等待 DXGI 首帧超过一秒，会在普通桌面上用 GDI 以最高 60 fps 采样，静止时复用已转换的画面，DXGI 恢复出帧后自动切回。若主控端仍未收到首帧，会显示提示并继续等待画面。
 
-Windows 和 Linux 被控端共用补帧策略。局域网直连和云端会话在画面变化时优先发送真实帧。停稳后约 60 ms 和 120 ms 各有一次补帧机会。最新画面已经以足够画质进入发送队列，或队列出现积压时，跳过补帧。弱网最多使用第一次机会。大范围变化后画质仍偏低，或局部变化后画质严重下降时，第二次可以用关键帧提升细节。链路须保持健康，关键帧预计传输时间须在 200 ms 内。画面重新变化时取消尚未编码的旧补帧。停稳 250 ms 后结束补帧，持续静止时没有周期补帧。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧版本。
+Windows 和 Linux 被控端共用补帧策略。画面变化时优先发送真实帧。停稳约 60 ms 和 120 ms 各有一次早期补帧机会，第二次可按同分辨率最近的关键帧大小估算预算，发送恢复关键帧。大范围变化后仍模糊，或局部画面压缩特别重时，约 320 ms 和 560 ms 各有一次恢复机会。大范围变化若错过这些机会，约 1.05 秒和 1.65 秒还会检查链路是否恢复。新动作会取消旧画面的后续检查，持续静止时最多检查到 1.9 秒。
+
+Windows 被控服务会尝试创建 D3D11 编码设备，编码控制台工作进程通过共享内存送来的 NV12 画面。根据编码设备的显卡和驱动，选用 Intel Quick Sync（oneVPL）、AMD AMF 或 NVIDIA NVENC 编码 H.264 Baseline。专用编码器不可用时，先尝试 Media Foundation，再回退到 OpenH264。运动时按链路预算使用可变码率。
+
+NVIDIA 显卡和驱动支持 NVENC 12.2 的编码状态保存、首帧视频预算达到 4 Mbps 时，直接使用 NVENC。大范围变化停稳后，从约 120 ms 开始在同一编码会话内尝试 QP 22、26、30 的 IDR，采用第一个符合实际字节预算、源画面仍有效的候选。后续画面沿用已发送的参考帧。可用环境变量 `P2PREMOTE_DISABLE_NVENC=1` 对照测量 Media Foundation。
+
+其他编码后端在低丢包档或第一降档、发送队列排空时，可用相同类型的 H.264 编码器试编码当前画面。只有实测量化值改善、实际帧大小符合预算且源画面仍有效时才发送，后续动画沿用该参考帧。两种方式的单帧字节预算均按可用带宽折算，早期最多占用 200 ms，后续为 420～580 ms，绝对上限为 384,000 字节。预算考虑其他流量、重传、关键帧纠错和丢包档位。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧版本。
+
+恢复关键帧成功发送后的 1.9 秒内，被控端也会检查普通关键帧。如果新的普通关键帧压缩明显加重，就针对覆盖时的源画面再次尝试恢复细节。新采集或编码设置变化会使旧画面的恢复任务失效。发送端识别来自同一主控的重复 FIR（完整帧请求），若请求在编码期间到达，成功送入发送队列的关键帧也可满足这次请求。
 
 使用 `--latency-trace` 时，`h264_gop` 记录驱动接受的 GOP 帧数，`h264_encoded` 的位 0 表示实际 IDR、位 1 表示 WebRTC 请求了关键帧。Viewer 的 `h264_decode_input` 与 `frame_present_submitted` 使用同一个 RTP 时间戳，可对齐关键帧和呈现时间。进行静止画质对照时，让全屏静态图覆盖被控端的状态栏、系统时钟和其他会更新的界面。
 
@@ -239,7 +247,7 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 运行 `idle_scroll_test.exe --static-detail` 可检查编码器在低码率下的静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和连续提交 36 张静止源帧后的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
 
-`idle_scroll_test.exe --settled-recovery` 验证按需补帧，`--settled-recovery-p` 和 `--settled-recovery-none` 用于比较仅允许普通补帧和关闭补帧。`--settled-keyframe` 连续两次模拟全屏滚动后回到小窗口，验证关键帧恢复及后续补帧使用实测关键帧大小。输出停稳首帧、约 200 ms 和 500 ms 内的文字区域 PSNR，以及补帧机会与实际解码帧数。
+`idle_scroll_test.exe --settled-recovery` 验证按需补帧，`--settled-recovery-p` 和 `--settled-recovery-none` 用于比较仅允许普通补帧和关闭补帧。`--settled-keyframe` 连续两次模拟全屏滚动后回到小窗口，验证关键帧恢复及后续补帧使用实测关键帧大小。`--settled-keyframe-retry` 分别验证约 320 ms 和 1.05 秒的恢复机会，并检查恢复后下一张运动帧的文字区域。输出停稳首帧、约 200 ms 和 500 ms 内的文字区域 PSNR，以及补帧机会与实际解码帧数。 `--settled-overwrite` 在恢复后请求低码率普通关键帧，验证主控端文字能再次恢复，并检查滚动开始后旧画面不会回到屏幕。
 
 ## 公网连接测试
 
@@ -335,7 +343,7 @@ out\minirtc-probe\p2premote_minirtc_probe.exe viewer wss://127.0.0.1:47000/signa
 使用 x64 Visual Studio 开发终端构建库和正式客户端。将完整安装目录复制到两台电脑，并保持相对路径。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools/minirtc_probe/Build.ps1
+powershell -ExecutionPolicy Bypass -File third_party/minirtc/Build-Windows.ps1 -OutputDirectory out/minirtc -DependenciesDirectory out/minirtc-deps
 cmake --preset windows-x64-qt -DP2PREMOTE_MINIRTC_DIR=out/minirtc
 cmake --build --preset windows-x64-qt-release
 ```
@@ -387,7 +395,7 @@ Windows 和 Linux 的设置中心共用两级导航，搜索框可以按页面�
 
 [发版工作流](.github/workflows/release.yml) 在推送与 `VERSION` 一致的 `vX.Y.Z` 标签时构建 Windows 和 Linux x64。两端测试通过后，发布任务签名并校验清单、整包和可用的增量包，随后把完整的草稿 Release 发布为最新版本。在 Actions 手动运行工作流可验证构建、签名和草稿上传。临时草稿会自动清理，签名后的验证产物可在对应运行中下载。
 
-工作流缓存 Windows 的 vcpkg 二进制包以及两端的 MiniRTC 库和头文件。发版配置或依赖文件推送到 `main` 时会运行构建和测试，为后续版本标签预热缓存。也可以在 `main` 手动运行来预热。工具链或依赖变化造成缓存缺失时，工作流会重新编译对应依赖。
+工作流缓存 Windows 的 vcpkg 二进制包以及两端的 MiniRTC 库、头文件和许可文件。MiniRTC 缓存随独立库源码和工具链变动更新。发版配置或依赖文件推送到 `main` 时会运行构建和测试，为后续版本标签预热缓存。也可以在 `main` 手动运行来预热。
 
 首次发版前，把 `p2prelease keygen` 生成的公钥保存到 `cmake/update-public.key`，并把对应私钥的 Base64 内容存为仓库的 Actions secret `P2PREMOTE_UPDATE_PRIVATE_KEY`。发布新版本时先更新 `VERSION` 和 `CHANGELOG.md`，再给该提交打标签并推送标签。普通的分支推送可以继续用于提交代码。
 
@@ -413,7 +421,7 @@ Wayland 前台被控支持局域网直连。用当前登录的桌面用户启动
 
 KMS 已在 Intel UHD 630 和 GNOME 上验证，提供画面和键鼠。屏幕方向、显示平面和像素格式取决于驱动支持，显示配置不兼容时服务会等待可用桌面。系统服务使用已有的管理员授权，KMS 采集和键鼠由本机辅助进程处理。
 
-通过命令行启动 KMS 被控时，超过 30 fps 会优先使用 VAAPI H.264 编码。它需要可用的 VAAPI 编码驱动和 DRM render 节点的访问权限。初始化或编码失败时回退到 OpenH264。支持 NV12 转换的 KMS 图形路径直接传输 NV12，旧主控需要合成硬件光标时仍可接收画面。
+通过命令行启动 KMS 被控时，超过 30 fps 会优先使用 H.264 硬件编码。启用硬件编码后，程序先探测可访问的 DRM render 节点上的 VA-API 编码器（Intel、AMD），再尝试 FFmpeg 提供的 NVIDIA NVENC。两者都不可用或编码失败时回退到 OpenH264。支持 NV12 转换的 KMS 图形路径直接传输 NV12，旧主控需要合成硬件光标时仍可接收画面。
 
 使用系统被控服务时，可在「本机」开启「优先使用硬件编码」。该开关默认关闭，对下一次局域网或云端被控连接生效。软硬件能力不足时会使用软件编码。
 
@@ -436,7 +444,7 @@ Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 �
 Ubuntu 上还需安装 `libavcodec-dev libavutil-dev` 来构建 MiniRTC，安装 `zlib1g-dev libbz2-dev` 来构建更新模块，以及安装 `libxcb1-dev libxcb-shm0-dev libxcb-xfixes0-dev libxau-dev libsystemd-dev libpulse-dev` 来构建被控服务。安装 `libpipewire-0.3-dev` 可编译 Wayland Portal 后端。安装 `libdrm-dev libgbm-dev libegl-dev libgles-dev` 并设置 `-DP2PREMOTE_LINUX_HOST_KMS=ON` 可编译 KMS 后端。运行 Portal 后端需要 PipeWire 以及支持 `RemoteDesktop` 和 `ScreenCast` 的桌面 Portal。
 
 ```bash
-bash tools/minirtc_probe/Build-Linux.sh
+bash third_party/minirtc/Build-Linux.sh
 cmake --preset linux-x64 -DCMAKE_PREFIX_PATH="$HOME/.local/share/p2premote/qt/6.8.3/gcc_64"
 cmake --build --preset linux-x64
 ctest --preset linux-x64
@@ -446,6 +454,8 @@ p2premote
 ```
 
 MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时给脚本设置 `P2PREMOTE_LINUX_MINIRTC_DIR`，并把同一路径作为 CMake 的 `-DP2PREMOTE_LINUX_MINIRTC_DIR`。Xmake 可通过 `XMAKE_BIN` 指定。
+
+两端都从 [MiniRTC 独立模块](third_party/minirtc/BUILDING.md) 编译。RTC 协议、码率和画质恢复使用共用源码，平台编解码器位于各自的后端目录。原 Windows 中继恢复对照实验已[归档](tools/minirtc_probe/archive/RelayRecovery.patch)，正式构建沿用恢复包排序算法。
 
 安装后，在「本机」打开「允许远程控制本机」，通过桌面的 PolicyKit 授权，再按需打开「允许局域网连接」。首次安装默认关闭被控。接收授权保存在当前安装的 `host.enabled` 标记中。Xorg 被控跟随活动的虚拟终端，已登录的 Wayland 桌面按前述条件自动选择 KMS。
 

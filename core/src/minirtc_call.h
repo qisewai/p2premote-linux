@@ -39,6 +39,7 @@ public:
     void Submit(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh = std::nullopt,
         std::int64_t capture_qpc = 0);
     bool SetVideoBitrate(int max_bitrate_bps);
+    bool RequestLocalVideoKeyframe();
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
     bool SendInput(const InputPacket& input);

@@ -38,7 +38,7 @@ find_path(P2PREMOTE_LINUX_MINIRTC_INCLUDE minirtc.h
 find_library(P2PREMOTE_LINUX_MINIRTC_LIBRARY NAMES p2premote_minirtc
     PATHS "${P2PREMOTE_LINUX_MINIRTC_DIR}/lib" NO_DEFAULT_PATH)
 if(NOT P2PREMOTE_LINUX_MINIRTC_INCLUDE OR NOT P2PREMOTE_LINUX_MINIRTC_LIBRARY)
-    message(FATAL_ERROR "Build the Linux MiniRTC library with bash tools/minirtc_probe/Build-Linux.sh first.")
+    message(FATAL_ERROR "Build the Linux MiniRTC library with bash third_party/minirtc/Build-Linux.sh first.")
 endif()
 
 add_library(p2premote_linux_host_session STATIC
@@ -62,7 +62,7 @@ target_compile_definitions(p2premote_linux_host_session PRIVATE
 target_compile_features(p2premote_linux_host_session PUBLIC cxx_std_20)
 target_compile_options(p2premote_linux_host_session PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(p2premote_linux_host_session
-    PUBLIC proto/include core/include core/src tools/minirtc_probe host/linux PRIVATE core viewer/linux)
+    PUBLIC proto/include core/include core/src third_party/minirtc/include host/linux PRIVATE core viewer/linux)
 target_include_directories(p2premote_linux_host_session SYSTEM PUBLIC "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}")
 target_include_directories(p2premote_linux_host_session SYSTEM PRIVATE "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_host_session PRIVATE p2premote_update_core Qt6::Core Qt6::Network

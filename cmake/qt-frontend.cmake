@@ -110,6 +110,7 @@ set_tests_properties(file_transfer_dialog_test PROPERTIES TIMEOUT 15)
 
 install(TARGETS p2premote_qt p2premote_service p2premote_core p2premote_mcp p2p_cli RUNTIME DESTINATION .)
 install(FILES "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll" DESTINATION .)
+install(DIRECTORY "${P2PREMOTE_MINIRTC_DIR}/licenses/" DESTINATION licenses OPTIONAL)
 install(FILES "${P2PREMOTE_LUA_NOTICE}" DESTINATION . RENAME lua-notice.html)
 foreach(plugin IN LISTS P2PREMOTE_BUILTIN_PLUGINS)
     install(FILES "plugins/${plugin}/plugin.json" "plugins/${plugin}/main.lua" DESTINATION "plugins/${plugin}")

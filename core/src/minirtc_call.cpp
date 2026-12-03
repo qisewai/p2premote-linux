@@ -114,6 +114,7 @@ struct AudioApi {
 
 struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
+    decltype(&RequestVideoKeyFrame) request_video_keyframe{};
     native_minirtc::DesktopRefinementSender desktop_refinement;
     AudioApi audio;
 };
@@ -132,6 +133,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
             if (const auto* result = get_api(native_minirtc::abi_version)) {
                 LoadedMiniRtc out;
                 out.api = result;
+                out.request_video_keyframe = reinterpret_cast<decltype(&RequestVideoKeyFrame)>(
+                    GetProcAddress(module, "RequestVideoKeyFrame"));
                 out.desktop_refinement = native_minirtc::DesktopRefinementSender(get_api);
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
@@ -579,6 +582,11 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::optional<DesktopRefreshReq
 
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {
     return host_ && connected_ && api_->set_bitrate(peer_, "viewer", 6, bitrate) == 0;
+}
+
+bool MiniRtcCall::RequestLocalVideoKeyframe() {
+    const auto request = LoadMiniRtc().request_video_keyframe;
+    return host_ && connected_ && request && request(peer_, video_name) == 0;
 }
 
 void MiniRtcCall::RequestStats() {
