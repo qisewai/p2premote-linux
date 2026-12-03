@@ -313,56 +313,7 @@ void CheckVideoCadence() {
     ++frame.desktop_epoch;
     Check(cadence.Next(frame, 4, 4, now + 73ms) == FrameSubmission::convert);
 
-    p2premote::DesktopRefreshCadence isolated_update{true};
-    isolated_update.SubmitCapture(now, false);
-    Check(!isolated_update.NextWake() && !isolated_update.RepeatDue(now + 900ms));
-    isolated_update.SubmitCapture(now + 1s, true);
-    Check(isolated_update.TakeRepeat(now + 1060ms).value().attempt == 1);
-    const auto second_small = isolated_update.TakeRepeat(now + 1120ms);
-    Check(second_small && second_small->attempt == 2 && !second_small->allow_keyframe &&
-        second_small->allow_for_high_compression);
-
-    p2premote::DesktopRefreshCadence motion{true};
-    motion.SubmitCapture(now, true, true);
-    Check(motion.TakeRepeat(now + 60ms).value().attempt == 1);
-    motion.SubmitCapture(now + 100ms, true);
-    Check(!motion.TakeRepeat(now + 120ms)); // New motion cancels the earlier second attempt.
-    motion.SubmitCapture(now + 150ms, false);
-    Check(!motion.TakeRepeat(now + 160ms));
-    Check(motion.NextWake() == now + 195ms);
-    Check(motion.TakeRepeat(now + 195ms).value().attempt == 1);
-    const auto second_after_motion = motion.TakeRepeat(now + 255ms);
-    Check(second_after_motion && second_after_motion->attempt == 2 && second_after_motion->allow_keyframe);
-    motion.SubmitCapture(now + 1s, true, true);
-    Check(!motion.TakeRepeat(now + 1250ms));
-    Check(motion.NextWake() == now + 1320ms);
-    motion.SubmitCapture(now + 1300ms, true);
-    Check(!motion.TakeRepeat(now + 1320ms)); // New motion cancels the recovery retry.
-    Check(!motion.TakeRepeat(now + 2050ms)); // The whole recovery window expired.
-    Check(!motion.NextWake() && !motion.RepeatDue(now + 2s));
-
-    motion.SubmitCapture(now, true, true);
-    for (auto delay : {60ms, 120ms, 320ms, 560ms})
-        Check(motion.TakeRepeat(now + delay).has_value());
-    motion.SubmitCapture(now + 1020ms, true);
-    Check(!motion.TakeRepeat(now + 1050ms));
-    Check(motion.TakeRepeat(now + 1080ms).value().attempt == 1);
-
-    motion.SubmitCapture(now, true, true);
-    for (auto delay : {60ms, 120ms, 320ms})
-        Check(motion.TakeRepeat(now + delay).has_value());
-    for (auto delay : {545ms, 562ms, 579ms})
-        motion.SubmitCapture(now + delay, false);
-    Check(!motion.TakeRepeat(now + 600ms));
-    Check(motion.TakeRepeat(now + 624ms).value().attempt == 4);
-
-    p2premote::DesktopRefreshCadence delayed{true};
-    delayed.SubmitCapture(now, true, true);
-    Check(delayed.TakeRepeat(now + 150ms).value().attempt == 1);
-    Check(!delayed.TakeRepeat(now + 151ms));
-    Check(delayed.TakeRepeat(now + 210ms).value().attempt == 2);
-
-    // Sequence-only KMS updates still need to detect an isolated full-screen change.
+    // Sequence-only KMS updates still start a new repeat window.
     auto tracked_pixels = std::make_shared<std::vector<std::uint8_t>>(96 * 96 * 4);
     VideoFrameView tracked{96, 96, VideoPixelFormat::bgrx32, tracked_pixels->data(),
         96 * 4, nullptr, 0, 1, 0, tracked_pixels, 1, false, true};

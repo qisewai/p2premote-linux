@@ -9,7 +9,6 @@
 
 #include "bitrate_limits.h"
 #include "data_channel_send.h"
-#include "h264_bitstream_parser.h"
 #include "native_video_frame.h"
 #include "resolution_adapter.h"
 #include "video_adaptation_policy.h"
@@ -41,10 +40,11 @@ constexpr int64_t kDesktopFrameAdmissionQueueMs = 80;
 // At the normal 2.5x pacing rate this occupies at most 72 ms of the queue,
 // leaving room for RTP overhead and recovery within the 350 ms deadline.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
-constexpr int64_t kDesktopReferenceSendWindowMs = 40;
-constexpr int64_t kDesktopSlowReferenceSendWindowMs = 120;
-constexpr int64_t kDesktopSecondRefreshMinMediaBps = 4'000'000;
-constexpr int kDesktopReferenceMaxQp = 30;
+constexpr int64_t kDesktopRepeatDeadlineUs = 34'000;
+constexpr int64_t kDesktopRepeatMaxQueueMs = 20;
+constexpr int64_t kDesktopAllocationHoldMs = 750;
+constexpr int64_t kDesktopAllocationHighQpHoldMs = 1900;
+constexpr float kDesktopAllocationHighQp = 0.60f;
 // Only the initial keyframe may borrow extra queue time (at most 240 ms at
 // normal 2.5x pacing). Admission still pauses following frames as it drains.
 constexpr int64_t kStartupKeyFrameBudgetMs = 600;
@@ -123,9 +123,6 @@ IceTransportController::~IceTransportController() {
   }
   if (task_queue_encode_) {
     task_queue_encode_->Stop();
-  }
-  if (task_queue_desktop_reference_) {
-    task_queue_desktop_reference_->Stop();
   }
   if (task_queue_decode_) {
     task_queue_decode_->Stop();
@@ -477,9 +474,6 @@ void IceTransportController::Destroy() {
   if (task_queue_encode_) {
     task_queue_encode_->Stop();
   }
-  if (task_queue_desktop_reference_) {
-    task_queue_desktop_reference_->Stop();
-  }
   if (task_queue_decode_) {
     task_queue_decode_->Stop();
   }
@@ -783,7 +777,7 @@ bool IceTransportController::CheckSteamContext(
 
 int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
                                       const std::string& channel_name,
-                                      DesktopRefreshSubmission desktop_refresh) {
+                                      bool desktop_repeat) {
   if (!is_running_.load()) {
     return -1;
   }
@@ -815,7 +809,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     return -1;
   }
 
-  const int skipped = desktop_refresh.ordinary_repeat ? 1 : 0;
+  const int skipped = desktop_repeat ? 1 : 0;
   if (video_send_paused_) return skipped;
   const auto now_us = clock_->CurrentTimeUs();
   const bool fixed_desktop_size =
@@ -828,16 +822,12 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   const auto capture_us = static_cast<int64_t>(video_frame->captured_timestamp);
   const auto cadence_us = fixed_desktop_size && capture_us > 0 && capture_us <= now_us &&
       now_us - capture_us <= 100'000 ? capture_us : now_us;
-  if (!desktop_refresh) {
+  if (!desktop_repeat) {
     context->last_capture_time = clock_->CurrentTimeMs();
     if (fixed_desktop_size) context->latest_desktop_capture_us = now_us;
   }
-  const auto refresh_source_us = context->latest_desktop_capture_us;
-  if (desktop_refresh.repair_source_us &&
-      (desktop_refresh.repair_source_us != refresh_source_us ||
-       desktop_refresh.repair_generation != context->video_settings_generation)) return 0;
-  const int64_t refresh_deadline_us = desktop_refresh
-      ? now_us + static_cast<int64_t>(desktop_refresh.remaining_ms) * 1000 : 0;
+  const auto desktop_source_us = context->latest_desktop_capture_us;
+  const int64_t repeat_deadline_us = desktop_repeat ? now_us + kDesktopRepeatDeadlineUs : 0;
   // Encoder minimum rates must not defeat an exhausted transport allocation.
   if (context->desired_target_bitrate && *context->desired_target_bitrate <= 0)
     return skipped;
@@ -850,15 +840,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   }
 
   if (task_queue_encode_) {
-    // A refinement may neither replace nor wait behind a queued desktop update.
-    // A quiet cached frame can also answer a decoder FIR, independently of
-    // the optional reference-quality budget.
-    if (desktop_refresh &&
+    // A cached repeat must leave room for the next live capture.
+    if (desktop_repeat &&
         (!fixed_desktop_size || task_queue_encode_->PendingTasks() != 0 ||
-         context->queued_desktop_refresh_us != 0 ||
-         (context->remote_fir_pending && !desktop_refresh.ordinary_repeat
-              ? !DesktopCaptureIsQuiet(refresh_source_us, now_us)
-              : !CanEncodeDesktopRefresh(*context, desktop_refresh)))) {
+         context->desktop_repeat_queued || !CanQueueDesktopRepeat(*context))) {
       return skipped;
     }
 #if defined(_WIN32)
@@ -871,13 +856,13 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     constexpr bool replaceable = false;
 #endif
     const auto pending = replaceable ? context->pending_native_frame : nullptr;
-    if (desktop_refresh && pending) return skipped;
+    if (desktop_repeat && pending) return skipped;
     auto& cadence = video_frame_cadences_[channel_name];
     cadence.SetFrameRateLimit(context->desktop_loss_budget.LimitFrameRate(media_config_.max_frame_rate));
     const bool resume_desktop =
-        !desktop_refresh && media_config_.video_content_type == VideoContentType::ScreenContent &&
+        !desktop_repeat && media_config_.video_content_type == VideoContentType::ScreenContent &&
         cadence.CanResumeDesktop(cadence_us);
-    if (!desktop_refresh) {
+    if (!desktop_repeat) {
       // Replacing an already queued native capture does not increase encode or
       // pacer volume, so keep the pending slot fresh even when cadence or pacer
       // admission would reject an additional frame.
@@ -907,7 +892,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 
     // A new native capture can replace the one queued for this stream. Other
     // captures keep the existing backlog limit before copying any pixels.
-    const int allowed_backlog = resume_desktop || context->queued_desktop_refresh_us != 0 ? 1 : 0;
+    const int allowed_backlog = resume_desktop || context->desktop_repeat_queued ? 1 : 0;
     if (!pending && task_queue_encode_->PendingTasks() > allowed_backlog) {
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
@@ -925,18 +910,6 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         video_frame->captured_timestamp != 0
             ? static_cast<int64_t>(video_frame->captured_timestamp)
             : now_us);
-
-    // Keep the native handle or copy-on-write pixels only while an already
-    // delivered sharp reference could be overwritten by a poorer keyframe.
-    if (context->protected_reference_qp >= 0 &&
-        context->protected_reference_generation == context->video_settings_generation &&
-        clock_->CurrentTimeMs() - context->last_settled_reference_ms <= 1900) {
-      context->protected_input = raw_frame;
-      context->protected_input_us = refresh_source_us;
-    } else {
-      context->protected_reference_qp = -1;
-      context->protected_input.reset();
-    }
 
     // Adapt against the viewer's useful source size. This keeps recovery and
     // bandwidth probes from repeatedly trying to exceed the viewport ceiling.
@@ -1048,12 +1021,12 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 #endif
     StreamContext::VideoEncodeJob latest{std::move(raw_frame), force_i_frame,
         target_width, target_height, settings_generation, queued_at_ms,
-        desktop_refresh, refresh_source_us, refresh_deadline_us};
+        desktop_source_us, repeat_deadline_us};
     if (pending) {
       if (pending->settings_generation == settings_generation) {
         latest.force_i_frame |= pending->force_i_frame;
       }
-      if (pending->desktop_refresh) context->queued_desktop_refresh_us = 0;
+      if (pending->repeat_deadline_us) context->desktop_repeat_queued = false;
       *pending = std::move(latest);
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
@@ -1065,7 +1038,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     auto job = std::make_shared<StreamContext::VideoEncodeJob>(std::move(latest));
     if (replaceable) context->pending_native_frame = job;
 #endif
-    if (desktop_refresh) context->queued_desktop_refresh_us = refresh_deadline_us;
+    if (desktop_repeat) context->desktop_repeat_queued = true;
 #if defined(_WIN32)
     encode_queue->PostTask([weak_self, weak_context, channel_name, job = std::move(job)] {
 #else
@@ -1086,11 +1059,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           context->pending_native_frame.reset();
         }
 #endif
-        if (job->desktop_refresh) context->queued_desktop_refresh_us = 0;
+        if (job->repeat_deadline_us) context->desktop_repeat_queued = false;
         if (self->video_send_paused_ ||
             context->video_settings_generation != job->settings_generation) return;
-        if (job->desktop_refresh.ordinary_repeat &&
-            job->refresh_source_us != context->latest_desktop_capture_us) {
+        if (job->repeat_deadline_us &&
+            job->desktop_source_us != context->latest_desktop_capture_us) {
           if (job->force_i_frame) self->FullIntraRequest(channel_name);
           return;
         }
@@ -1116,7 +1089,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       std::optional<int> initial_bitrate;
       {
         std::shared_lock lock(self->stream_senders_mutex_);
-        if (context->last_keyframe_encoded_ms == 0 && context->codec->SupportsControlledDesktopReference()) {
+        if (context->last_keyframe_encoded_ms == 0) {
           // The requested cap can precede the congestion queue's allocation.
           // Use it for backend selection, leaving bitrate updates on their queue.
           context->codec->SetStartupVideoBitrateLimit(self->requested_video_bitrate_limit_bps_.load());
@@ -1164,26 +1137,13 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
 #if !defined(_WIN32)
       const auto queue_delay_ms = encode_queue->CurrentTaskQueueDelayMs();
 #endif
-      if (!job->force_i_frame && job->desktop_refresh.attempt >= 2 &&
-          self->TryDesktopSettledReference(channel_name, context, job->desktop_refresh, frame,
-                                          settings_generation, job->refresh_source_us, job->refresh_deadline_us)) return;
-      if (!job->force_i_frame && job->desktop_refresh.attempt > 4) return;
-      bool refresh_keyframe_only = false;
-      if (job->desktop_refresh) {
+      if (job->repeat_deadline_us) {
         std::shared_lock lock(self->stream_senders_mutex_);
-        const auto now_us = self->clock_->CurrentTimeUs();
-        if (job->refresh_source_us != context->latest_desktop_capture_us ||
-            now_us >= job->refresh_deadline_us ||
-            ((!job->force_i_frame || job->desktop_refresh.ordinary_repeat) &&
-             !self->CanEncodeDesktopRefresh(*context, job->desktop_refresh))) {
+        if (job->desktop_source_us != context->latest_desktop_capture_us ||
+            self->clock_->CurrentTimeUs() >= job->repeat_deadline_us ||
+            !self->CanQueueDesktopRepeat(*context)) {
           if (job->force_i_frame) self->FullIntraRequest(channel_name);
           return;
-        }
-        refresh_keyframe_only = DesktopRefreshRequiresKeyframe(
-            job->desktop_refresh, context->desktop_loss_budget.tier());
-        if (!job->desktop_refresh.ordinary_repeat) {
-          LOG_INFO("Desktop refinement: channel={} attempt={} normalized_qp={:.2f}",
-                   channel_name, job->desktop_refresh.attempt, context->latest_desktop_output_qp);
         }
       }
       const auto input_capture_us = frame.CapturedTimestamp();
@@ -1198,13 +1158,11 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         } else {
           LOG_DEBUG("Force I frame for stream [{}]", channel_name);
         }
-      } else if (refresh_keyframe_only) {
-        return;
       }
       context->codec->Encode(
           std::move(frame),
           [weak_self, weak_context, channel_name, queue_delay_ms,
-           settings_generation, input_capture_us, desktop_source_us = job->refresh_source_us,
+           settings_generation, input_capture_us, desktop_source_us = job->desktop_source_us,
            is_first_callback = true](
               const EncodedFrame& encoded_frame) mutable -> int {
             auto self = weak_self.lock();
@@ -1223,7 +1181,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             return self->OnVideoEncoded(
                 channel_name, context, static_cast<int>(queue_delay_ms),
                 measure_encode_delay, encoded_frame, settings_generation,
-                encoded_frame.CapturedTimestamp() == input_capture_us ? desktop_source_us : 0, false);
+                encoded_frame.CapturedTimestamp() == input_capture_us ? desktop_source_us : 0);
           });
     });
     return 0;
@@ -1232,349 +1190,10 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   return skipped;
 }
 
-int64_t IceTransportController::DesktopRefreshMediaBitrate(
-    const StreamContext& context) const {
-  const auto capacity = std::min(context.desktop_refresh_capacity_bps,
-                                 video_transport_bitrate_bps_.load());
-  const auto media = context.fec_protection.media_bitrate_bps;
-  // FEC clears the per-stream allocation after 100 ms of inactivity.
-  return std::min<int64_t>(
-      {capacity, media > 0 ? media : capacity, context.desired_target_bitrate.value_or(capacity)});
-}
-
-float IceTransportController::DesktopRefreshSourceQp(
-    const StreamContext& context, DesktopRefreshSubmission refresh) const {
-  if (context.latest_desktop_output_capture_us == 0 ||
-      context.latest_desktop_output_generation != context.video_settings_generation) {
-    return -1.0f;
-  }
-  const auto capture_age_us =
-      context.latest_desktop_capture_us - context.latest_desktop_output_capture_us;
-  // A small capture can advance the source timestamp even if cadence or queue
-  // admission drops it. Keep recent quality evidence for an idle retry.
-  constexpr int64_t kRecoveryQualityMaxAgeUs = kDesktopLossRefreshWindowMs * 1000;
-  return capture_age_us == 0 ||
-             (refresh.attempt > 2 && capture_age_us > 0 && capture_age_us <= kRecoveryQualityMaxAgeUs)
-      ? context.latest_desktop_output_qp : -1.0f;
-}
-
-size_t IceTransportController::DesktopSettledReferenceBudget(
-    const StreamContext& context, DesktopRefreshSubmission refresh, int64_t deadline_us) const {
-  if (!paced_sender_ || is_congested_.load() || video_codec_type_ != VideoCodecType::H264) return 0;
-  const auto now_us = clock_->CurrentTimeUs();
-  if (!DesktopCaptureIsQuiet(context.latest_desktop_capture_us, now_us)) return 0;
-  const bool controlled = context.codec->SupportsControlledDesktopReference() ||
-                          context.codec->SupportsStagedDesktopReference();
-  if (!refresh.repair_source_us) {
-    const int cooldown_ms = refresh.attempt == 6 ? 1700 : refresh.attempt == 5 ? 1100 : 650;
-    if (controlled ? (context.controlled_reference_source_us == context.latest_desktop_capture_us &&
-                      context.controlled_reference_generation == context.video_settings_generation)
-                   : (context.last_settled_reference_ms != 0 &&
-                      clock_->CurrentTimeMs() - context.last_settled_reference_ms < cooldown_ms)) return 0;
-  }
-  const auto queue = std::max(paced_sender_->ExpectedQueueTime(), paced_sender_->OldestPacketWaitTime());
-  const auto motion_bps = DesktopRefreshMediaBitrate(context);
-  if (motion_bps <= 0) return 0;
-  // Sparse motion may have a much smaller sustained encoder allocation than
-  // the measured link. Use the spare rate for one bounded, paced picture.
-  const auto recent_bps = clock_->CurrentTimeMs() - context.settled_feedback_ms <= 1900
-      ? context.settled_link_media_bps : 0;
-  const auto still_bps = std::clamp<int64_t>(recent_bps, motion_bps, motion_bps + 3'000'000);
-  const auto qp = DesktopRefreshSourceQp(context, refresh);
-  const auto tier = context.desktop_loss_budget.tier();
-  const auto quality_budget = controlled ? ControlledDesktopReferenceBudget(refresh, tier, queue.ms(), still_bps, qp)
-                                         : SettledReferenceBudget(refresh, tier, queue.ms(), still_bps, qp);
-  if (!quality_budget) return 0;
-
-  // Limit the time a new animation could have to wait behind this IDR. A
-  // late retry on a slow or relayed path gets more time once the image has
-  // actually settled, so a narrow link can still restore readable text.
-  const bool slow_retry = refresh.attempt >= 3 && now_us - context.latest_desktop_capture_us >= 250'000 &&
-      (tier != 0 || still_bps < kDesktopSecondRefreshMinMediaBps || relay_path_state_.load() == 1);
-  const auto window_ms = slow_retry ? kDesktopSlowReferenceSendWindowMs : kDesktopReferenceSendWindowMs;
-  const auto remaining_us = deadline_us ? deadline_us - now_us : static_cast<int64_t>(refresh.remaining_ms) * 1000;
-  const auto window = TimeDelta::Micros(std::min(window_ms * 1000, remaining_us));
-  const auto send_budget = static_cast<size_t>(paced_sender_->MediaSendBudget(window).bytes() * kDefaultMediaPayloadFraction);
-  return std::min(quality_budget, send_budget);
-}
-
-struct IceTransportController::StagedDesktopReference {
-  std::string channel;
-  std::weak_ptr<StreamContext> context;
-  std::weak_ptr<MediaCodec> active_encoder;
-  DesktopReferenceEncoderFactory factory;
-  RawFrame frame;
-  MediaCodecConfig config;
-  DesktopRefreshSubmission refresh;
-  uint64_t generation;
-  int64_t source_us;
-  int64_t deadline_us;
-  size_t budget;
-};
-
-void IceTransportController::QueueStagedDesktopReference(
-    std::shared_ptr<StagedDesktopReference> job) {
-  if (!task_queue_desktop_reference_) {
-    task_queue_desktop_reference_ = std::make_unique<TaskQueueLockFree>("desktop reference");
-  }
-  staged_desktop_reference_ = job;
-  std::weak_ptr<IceTransportController> weak = shared_from_this();
-  task_queue_desktop_reference_->PostTask(
-      [weak, clock = clock_, encode_queue = task_queue_encode_, pending = std::move(job)]() mutable {
-        auto job = std::move(pending);
-        {
-          auto self = weak.lock();
-          auto context = job->context.lock();
-          if (!self || !context || !self->is_running_.load()) return;
-          std::shared_lock lock(self->stream_senders_mutex_);
-          if (self->video_send_paused_ || context->latest_desktop_capture_us != job->source_us ||
-              context->video_settings_generation != job->generation || !context->codec ||
-              context->codec != job->active_encoder.lock()) return;
-          job->budget = std::min(job->budget, self->DesktopSettledReferenceBudget(
-              *context, job->refresh, job->deadline_us));
-          if (!job->budget) return;
-          job->config.desktop_reference_buffer_bits = static_cast<int>(job->budget * 8);
-        }
-        auto encoder = job->factory(job->config);
-        if (!encoder || clock->CurrentTimeUs() >= job->deadline_us) return;
-        if (const auto* native = job->frame.NativeFrame();
-            native && !encoder->SupportsNativeFrameInput(native->type) &&
-            !job->frame.MaterializeNativeFrame()) return;
-
-        // These hardware encoders report their first IDR synchronously. Keep
-        // the callback storage valid even if a driver falls back or delays it.
-        struct Output {
-          std::mutex mutex;
-          std::optional<EncodedFrame> frame;
-        };
-        auto output = std::make_shared<Output>();
-        const auto encoder_name = encoder->GetEncoderName();
-        if (encoder->Encode(job->frame, [output](const EncodedFrame& frame) {
-              std::lock_guard lock(output->mutex);
-              output->frame = frame;
-              return 0;
-            }) != 0 || !encoder->SupportsStagedDesktopReference() ||
-            encoder->GetEncoderName() != encoder_name) return;
-
-        std::optional<EncodedFrame> sample;
-        {
-          std::lock_guard lock(output->mutex);
-          sample = std::move(output->frame);
-        }
-        if (!sample || clock->CurrentTimeUs() >= job->deadline_us ||
-            sample->FrameType() != kVideoFrameKey ||
-            sample->CapturedTimestamp() != job->frame.CapturedTimestamp() ||
-            sample->EncodedWidth() != job->frame.Width() ||
-            sample->EncodedHeight() != job->frame.Height()) return;
-        const auto& quality = sample->QualityStats();
-        if (sample->Size() > job->budget || !quality.HasQp() ||
-            quality.qp > kDesktopReferenceMaxQp ||
-            !H264HasIndependentIdr(sample->Buffer(), sample->Size())) {
-          LOG_DEBUG("Desktop candidate rejected: encoder={} qp={} bytes={} budget={}",
-                    encoder_name, quality.qp, sample->Size(), job->budget);
-          return;
-        }
-
-        job->frame = RawFrame{};
-        encode_queue->PostTask(
-            [weak, pending = std::move(job), candidate = std::move(encoder),
-             encoded = std::move(*sample)]() mutable {
-              auto job = std::move(pending);
-              auto encoder = std::move(candidate);
-              auto self = weak.lock();
-              auto context = job->context.lock();
-              auto previous = job->active_encoder.lock();
-              if (!self || !context || !previous) return;
-              {
-                std::shared_lock lock(self->stream_senders_mutex_);
-                if (context->codec != previous || !previous->SupportsStagedDesktopReference()) return;
-              }
-              self->OnVideoEncoded(job->channel, context, 0, false, encoded,
-                  job->generation, job->source_us, true, std::move(encoder),
-                  job->refresh, job->deadline_us, {}, job->config.init_bitrate);
-            });
-      });
-}
-
-bool IceTransportController::TryDesktopSettledReference(
-    const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
-    DesktopRefreshSubmission refresh, RawFrame& frame, uint64_t generation,
-    int64_t source_us, int64_t deadline_us) {
-  MediaCodecConfig config;
-  size_t budget;
-  std::string encoder_name;
-  float previous_qp = -1.0f;
-  bool hardware = false;
-  const bool controlled = context->codec->SupportsControlledDesktopReference();
-  const bool staged = context->codec->SupportsStagedDesktopReference();
-  {
-    std::shared_lock lock(stream_senders_mutex_);
-    budget = DesktopSettledReferenceBudget(*context, refresh, deadline_us);
-    if (!budget) return controlled;
-    if (source_us != context->latest_desktop_capture_us || clock_->CurrentTimeUs() >= deadline_us) return true;
-    if (controlled || staged) {
-      if (context->keyframe_size_budget_bytes) budget = std::min(budget, context->keyframe_size_budget_bytes);
-      if (staged) {
-        if (!context->last_keyframe_encoded_ms || context->startup_keyframe_pending) return false;
-        config = media_config_;
-        config.init_width = frame.Width();
-        config.init_height = frame.Height();
-        config.init_bitrate = std::clamp(context->desired_target_bitrate.value_or(
-            static_cast<int>(DesktopRefreshMediaBitrate(*context))), 1, config.max_bitrate);
-        config.desktop_reference_buffer_bits = static_cast<int>(budget * 8);
-        config.desktop_reference_initial_qp =
-            std::min(kDesktopReferenceMaxQp, 22 + 4 * (static_cast<int>(refresh.attempt) - 2));
-      }
-    } else {
-      config = media_config_;
-      // Keep the active fallback backend if a native encoder failed midstream.
-      config.allow_controlled_desktop_reference = false;
-      encoder_name = context->codec->GetEncoderName();
-      hardware = video_encoder_hardware_ && encoder_name != "OpenH264";
-      previous_qp = DesktopRefreshSourceQp(*context, refresh);
-    }
-  }
-  if (controlled) {
-    // A new capture can arrive during a controlled quality trial. Stop before
-    // another hardware encode instead of making motion wait for all QP trials.
-    const auto current_budget = [&] {
-      std::shared_lock lock(stream_senders_mutex_);
-      if (!media_transport_ready_.load() || video_send_paused_ ||
-          context->latest_desktop_capture_us != source_us || context->video_settings_generation != generation)
-        return size_t{0};
-      return std::min(budget, DesktopSettledReferenceBudget(*context, refresh, deadline_us));
-    };
-    context->codec->EncodeControlledDesktopReference(frame, current_budget, deadline_us,
-        [&](const EncodedFrame& encoded, const DesktopReferenceCommit& commit) {
-          OnVideoEncoded(channel_name, context, 0, false, encoded, generation, source_us,
-                         true, {}, refresh, deadline_us, commit);
-        });
-    return true;
-  }
-  if (staged) {
-    if (!staged_desktop_reference_.expired()) return true;
-    auto factory = context->codec->GetDesktopReferenceEncoderFactory();
-    if (!factory) return false;
-    QueueStagedDesktopReference(std::make_shared<StagedDesktopReference>(
-        StagedDesktopReference{channel_name, context, context->codec, std::move(factory),
-                               std::move(frame), config, refresh, generation, source_us,
-                               deadline_us, budget}));
-    return true;
-  }
-  // Encode against a fresh reference. Until its measured quality and size
-  // pass admission, all future motion still references the original encoder.
-  config.init_width = frame.Width();
-  config.init_height = frame.Height();
-  // Only the measured byte count is admitted. Aim for a sharp picture on
-  // early attempts, then a smaller reference on the final opportunity.
-  const unsigned rate_per_byte = refresh.attempt == 2 ? 48 : refresh.attempt == 3 ? 36 : 25;
-  config.init_bitrate = std::min(config.max_bitrate, static_cast<int>(
-      std::clamp<size_t>(budget * rate_per_byte, 1'000'000, 16'000'000)));
-  std::shared_ptr<MediaCodec> encoder = VideoEncoderFactory::CreateInitializedVideoEncoder(
-      clock_, config, hardware, VideoCodecType::H264
-#ifdef _WIN32
-      , windows_d3d11_device_
-#endif
-  );
-  if (!encoder || encoder->GetEncoderName() != encoder_name) return false;
-  if (const auto* native = frame.NativeFrame();
-      native && !encoder->SupportsNativeFrameInput(native->type) && !frame.MaterializeNativeFrame()) return false;
-  struct Output {
-    std::mutex mutex;
-    std::optional<EncodedFrame> frame;
-  };
-  auto output = std::make_shared<Output>();
-  if (encoder->Encode(frame, [output](const EncodedFrame& result) {
-        std::lock_guard lock(output->mutex);
-        output->frame = result;
-        return 0;
-      }) != 0) return false;
-  // A delayed output cannot be promoted after the next motion frame.
-  std::optional<EncodedFrame> sample;
-  {
-    std::lock_guard lock(output->mutex);
-    sample = std::move(output->frame);
-  }
-  if (!sample || encoder->GetEncoderName() != encoder_name) return false;
-  const auto& encoded = *sample;
-  const float qp = encoded.QualityStats().NormalizedQp();
-  if (encoded.FrameType() != VideoFrameType::kVideoFrameKey ||
-      encoded.CapturedTimestamp() != frame.CapturedTimestamp() ||
-      encoded.EncodedWidth() != frame.Width() || encoded.EncodedHeight() != frame.Height() ||
-      !SettledReferenceQualityImproved(refresh.attempt, previous_qp, qp)) return true;
-  int motion_bps;
-  {
-    std::shared_lock lock(stream_senders_mutex_);
-    budget = DesktopSettledReferenceBudget(*context, refresh, deadline_us);
-    LOG_INFO("Desktop measured reference: attempt={} bytes={} budget={} qp={:.2f} previous_qp={:.2f}",
-             refresh.attempt, encoded.Size(), budget, qp, previous_qp);
-    if (!budget || encoded.Size() > budget ||
-        (context->keyframe_size_budget_bytes && encoded.Size() > context->keyframe_size_budget_bytes) ||
-        context->latest_desktop_capture_us != source_us || generation != context->video_settings_generation ||
-        clock_->CurrentTimeUs() >= deadline_us) return true;
-    motion_bps = static_cast<int>(DesktopRefreshMediaBitrate(*context));
-  }
-  if (encoder->SetTargetBitrate(motion_bps) != 0) return true;
-  OnVideoEncoded(channel_name, context, 0, false, encoded, generation, source_us, true,
-                 std::move(encoder), refresh, deadline_us);
-  return true;
-}
-
-void IceTransportController::ScheduleDesktopKeyframeRepair(
-    const std::string& channel, RawFrame pixels, int64_t source_us, uint64_t generation) {
-  // Use the control timer only to enqueue a regular, budget-checked encoder
-  // submission. A delayed job on the encode queue would block fresh captures.
-  auto frame = std::make_shared<const RawFrame>(std::move(pixels));
-  std::weak_ptr<IceTransportController> weak = shared_from_this();
-  const auto expires_us = clock_->CurrentTimeUs() + 1'900'000;
-  for (const int delay : {200, 520, 1050, 1650}) {
-    task_queue_cc_->PostDelayedTask([weak, channel, frame, source_us, generation, expires_us] {
-      auto self = weak.lock();
-      if (!self) return;
-      const int64_t remaining_ms = (expires_us - self->clock_->CurrentTimeUs()) / 1000;
-      if (remaining_ms <= 0) return;
-      MiniRtcVideoFrame input{};
-      input.native_frame = frame->NativeFrame();
-      input.data = reinterpret_cast<const char*>(frame->Buffer());
-      input.width = frame->Width();
-      input.height = frame->Height();
-      input.size = frame->Size();
-      const auto budget_ms = static_cast<unsigned>(std::min<int64_t>(240, remaining_ms));
-      self->SendVideo(&input, channel, {5, true, budget_ms, false, source_us, generation});
-    }, delay);
-  }
-}
-
-bool IceTransportController::CanEncodeDesktopRefresh(
-    const StreamContext& context, DesktopRefreshSubmission refresh) const {
-  if (!paced_sender_) return false;
-  const auto queue_ms = std::max(paced_sender_->ExpectedQueueTime(),
-                                 paced_sender_->OldestPacketWaitTime()).ms();
-  if (refresh.ordinary_repeat) {
-    // Leave a normal capture slot free as soon as the desktop starts moving.
-    return context.latest_desktop_capture_us > 0 && !is_congested_.load() && queue_ms < 20;
-  }
-  if (!DesktopCaptureIsQuiet(context.latest_desktop_capture_us, clock_->CurrentTimeUs())) return false;
-  const auto media_bps = DesktopRefreshMediaBitrate(context);
-  const auto loss_tier = context.desktop_loss_budget.tier();
-  const bool latest_sent =
-      context.latest_desktop_output_capture_us == context.latest_desktop_capture_us &&
-      context.latest_desktop_output_generation == context.video_settings_generation;
-  const auto qp = DesktopRefreshSourceQp(context, refresh);
-  const bool recover_under_loss = !is_congested_.load() &&
-      CanRecoverDesktopRefreshUnderLoss(refresh, loss_tier, queue_ms, media_bps, qp);
-  const bool measured_reference = DesktopSettledReferenceBudget(context, refresh) > 0;
-  if (context.codec->SupportsControlledDesktopReference() || refresh.attempt > 4) return measured_reference;
-  const bool allowed = recover_under_loss || measured_reference ||
-      (queue_ms < DesktopVideoProfile::kSettledKeyframeMaxQueueMs &&
-       (refresh.attempt == 1 || (loss_tier == 0 && media_bps >= kDesktopSecondRefreshMinMediaBps)) &&
-       (qp < 0 || qp > DesktopVideoProfile::kSettledKeyframeMinNormalizedQp) &&
-       (refresh.attempt <= 2 || (qp >= 0 && queue_ms == 0)));
-  if (!allowed) {
-    LOG_INFO("Desktop refinement skipped: attempt={} queue_ms={} media_bps={} loss_tier={} latest_sent={} normalized_qp={:.2f}",
-             refresh.attempt, queue_ms, media_bps, loss_tier, latest_sent, qp);
-  }
-  return allowed;
+bool IceTransportController::CanQueueDesktopRepeat(const StreamContext& context) const {
+  return paced_sender_ && context.latest_desktop_capture_us > 0 && !is_congested_.load() &&
+         paced_sender_->ExpectedQueueTime().ms() < kDesktopRepeatMaxQueueMs &&
+         paced_sender_->OldestPacketWaitTime().ms() < kDesktopRepeatMaxQueueMs;
 }
 
 bool IceTransportController::PrepareStartupKeyframe(
@@ -2553,11 +2172,7 @@ int IceTransportController::OnVideoEncoded(
     const std::string& channel_name,
     const std::shared_ptr<StreamContext>& context, int queue_delay_ms,
     bool measure_encode_delay, const EncodedFrame& encoded_frame,
-    uint64_t settings_generation, int64_t desktop_source_us,
-    bool desktop_refresh_keyframe, std::shared_ptr<MediaCodec> replacement,
-    DesktopRefreshSubmission refresh, int64_t deadline_us,
-    const DesktopReferenceCommit& commit_reference,
-    std::optional<int> replacement_bitrate) {
+    uint64_t settings_generation, int64_t desktop_source_us) {
   if (!is_running_.load()) {
     return -1;
   }
@@ -2565,7 +2180,7 @@ int IceTransportController::OnVideoEncoded(
   // Asynchronous encoders can finish after the transport has stopped. Avoid
   // putting their output into a paused pacer or continuing its reference chain.
   if (!media_transport_ready_.load()) {
-    if (!replacement_bitrate) FullIntraRequest(channel_name);
+    FullIntraRequest(channel_name);
     return 0;
   }
 
@@ -2596,15 +2211,6 @@ int IceTransportController::OnVideoEncoded(
       context->FinishStartupKeyframe();
       budget = context->keyframe_size_budget_bytes;
     }
-    if ((replacement || commit_reference) &&
-        (context->latest_desktop_capture_us != desktop_source_us ||
-         clock_->CurrentTimeUs() >= deadline_us ||
-         encoded_frame.Size() > DesktopSettledReferenceBudget(*context, refresh, deadline_us) ||
-         (budget && encoded_frame.Size() > budget))) return 0;
-    // Promotion keeps the candidate's reference and its motion rate together.
-    if (replacement_bitrate && context->desired_target_bitrate &&
-        ShouldApplyVideoBitrate(*context->desired_target_bitrate, replacement_bitrate)) return 0;
-    if (commit_reference && !commit_reference()) return -1;
     if (budget > 0 && keyframe && encoded_frame.Size() > budget) {
       bool startup_retry = false;
       if (context->startup_keyframe_pending) {
@@ -2732,7 +2338,6 @@ int IceTransportController::OnVideoEncoded(
       int64_t media_bps = context->fec_protection.media_bitrate_bps;
       if (media_bps <= 0) media_bps = video_transport_bitrate_bps_.load();
       if (media_bps <= 0) media_bps = target_bitrate_;
-      context->last_keyframe_bitrate_bps = media_bps;
       if (media_config_.video_content_type == VideoContentType::ScreenContent &&
           media_config_.video_degradation_preference ==
               VideoDegradationPreference::MaintainResolution) {
@@ -2766,53 +2371,17 @@ int IceTransportController::OnVideoEncoded(
   }
 
   const auto result = context->transceiver->SendVideo(encoded_frame);
-  if (result == 0 && replacement) {
-    context->codec.swap(replacement);
-    // A delayed callback from the retired encoder still references the old GOP.
-    settings_generation = ++context->video_settings_generation;
-    context->last_settled_reference_ms = clock_->CurrentTimeMs();
-    context->applied_target_bitrate = replacement_bitrate;
-    context->bitrate_update_queued = false;
-    LOG_INFO("Desktop measured reference sent: channel={} bytes={} qp={:.2f}", channel_name,
-             encoded_frame.Size(), encoded_frame.QualityStats().NormalizedQp());
-  } else if (result != 0 && !replacement_bitrate &&
-             encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey) {
+  if (result != 0 && encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey) {
     FullIntraRequest(channel_name);
-  }
-  if (result == 0 && (commit_reference || replacement_bitrate)) {
-    context->controlled_reference_source_us = desktop_source_us;
-    context->controlled_reference_generation = settings_generation;
-    LOG_INFO("Desktop controlled reference sent: channel={} attempt={} qp={} bytes={}",
-             channel_name, refresh.attempt, encoded_frame.QualityStats().qp, encoded_frame.Size());
   }
   if (result == 0 && encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey) {
     // This keyframe also answers a remote request that arrived during encode.
     // Local reset and reconfiguration requests have independent ownership.
     if (context->remote_fir_pending) LOG_INFO("Answered pending FIR with in-flight keyframe: channel={}", channel_name);
     context->remote_fir_pending = false;
-    const float qp = encoded_frame.QualityStats().NormalizedQp();
-    if (desktop_refresh_keyframe && !refresh.repair_source_us) {
-      context->protected_reference_qp = qp;
-      context->protected_reference_generation = settings_generation;
-      context->last_settled_reference_ms = clock_->CurrentTimeMs();
-    } else if (!desktop_refresh_keyframe && desktop_source_us != 0 &&
-               desktop_source_us == context->latest_desktop_capture_us &&
-               context->protected_input_us == desktop_source_us && context->protected_input &&
-               context->protected_reference_generation == settings_generation &&
-               clock_->CurrentTimeMs() - context->last_settled_reference_ms <= 1900 &&
-               DesktopKeyframeLostDetail(context->protected_reference_qp, qp)) {
-      LOG_INFO("Desktop keyframe lost detail: channel={} previous_qp={:.2f} qp={:.2f}",
-               channel_name, context->protected_reference_qp, qp);
-      ScheduleDesktopKeyframeRepair(channel_name, std::move(*context->protected_input),
-                                    desktop_source_us, settings_generation);
-      context->protected_reference_qp = -1;
-    }
   }
-  if (context->protected_input_us == desktop_source_us) context->protected_input.reset();
   if (result == 0 && desktop_source_us != 0 &&
       desktop_source_us == context->latest_desktop_capture_us) {
-    context->latest_desktop_output_capture_us = desktop_source_us;
-    context->latest_desktop_output_generation = settings_generation;
     context->latest_desktop_output_qp = encoded_frame.QualityStats().NormalizedQp();
   }
   return result;
@@ -4523,11 +4092,13 @@ void IceTransportController::UpdateFecProtection() {
     auto active = [now_ms](const std::shared_ptr<StreamContext> &c) {
       if (!c) return false;
       if (c->last_active_time && now_ms - *c->last_active_time < 100) return true;
-      // Keep the loss-limited media and FEC allocation through the short
-      // settled recovery window. The pacer still sends only queued packets.
+      // Keep the loss-limited media and FEC allocation over short quiet
+      // periods so resumed motion retains its current budget.
       const auto capture_timeout_ms =
           c->latest_desktop_capture_us != 0 && c->desktop_loss_budget.tier() <= 1
-              ? (c->latest_desktop_output_qp >= kDesktopLossRefreshQp ? 1900 : kDesktopLossRefreshWindowMs) : 100;
+              ? (c->latest_desktop_output_qp >= kDesktopAllocationHighQp
+                     ? kDesktopAllocationHighQpHoldMs : kDesktopAllocationHoldMs)
+              : 100;
       return c->type == StreamType::kVideo && c->last_capture_time &&
              now_ms - *c->last_capture_time < capture_timeout_ms;
     };
@@ -4583,8 +4154,6 @@ void IceTransportController::UpdateFecProtection() {
       network.congested =
           is_congested_.load() || !media_transport_ready_.load();
       network.delay_congested = delay_congested;
-      c->desktop_refresh_capacity_bps =
-          !network.congested && !network.delay_congested ? share : 0;
       network.keyframe_recent = c->last_keyframe_encoded_ms > 0 &&
                                 now_ms >= c->last_keyframe_encoded_ms &&
                                 now_ms - c->last_keyframe_encoded_ms <= 500;
@@ -4639,22 +4208,6 @@ void IceTransportController::UpdateFecProtection() {
         const auto sent_media_bps = delivery.sent_bps[static_cast<size_t>(FecPacketKind::kMedia)];
         config = AllocateFecBudget(config, allocation, delivery.payload_fraction,
             has_desktop_video_budget ? std::optional<int64_t>{sent_media_bps} : std::nullopt);
-        const auto wire_bps = c->desktop_loss_budget.LimitBitrate(
-            std::max<int64_t>(0, share - static_cast<int64_t>(c->rtx_bitrate_ewma)));
-        const auto payload = std::clamp(delivery.payload_fraction, 0.05, 1.0);
-        const auto still_media_bps = static_cast<int64_t>(
-            wire_bps * payload / (1.0 + config.keyframe_source_ratio));
-        if (c->desktop_refresh_capacity_bps > 0 && delivery.samples >= 20 &&
-            delivery.last_feedback_ms >= 0 && now_ms - delivery.last_feedback_ms <= 600 &&
-            delivery.loss_rate() < 0.10) {
-          c->settled_link_media_bps = still_media_bps;
-          c->settled_feedback_ms = delivery.last_feedback_ms;
-        } else if (c->desktop_refresh_capacity_bps <= 0 || now_ms - c->settled_feedback_ms > 1900 ||
-                   (delivery.samples >= 20 && delivery.loss_rate() >= 0.10)) {
-          c->settled_link_media_bps = 0;
-        } else {
-          c->settled_link_media_bps = std::min(c->settled_link_media_bps, still_media_bps);
-        }
         media_total += config.media_bitrate_bps;
         fec_total += config.fec_bitrate_bps;
       } else {

@@ -2,7 +2,6 @@
 
 #include <p2premote/input_state.h>
 
-#include "desktop_refresh_cadence.h"
 #include "managed_api.h"
 #include "stream_events.h"
 #include "video_frame.h"
@@ -36,8 +35,7 @@ public:
 
     void ReceiveSignal(const std::string& payload);
     static bool IsSessionSignal(const std::string& payload);
-    void Submit(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh = std::nullopt,
-        std::int64_t capture_qpc = 0);
+    void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
     bool SupportsDesktopRepeat() const noexcept;
     bool RepeatDesktop(const Nv12Frame& frame);
     bool SetVideoBitrate(int max_bitrate_bps);
@@ -69,8 +67,7 @@ public:
     std::uint64_t ReplacedFrames() const;
 
 private:
-    bool SendVideo(const Nv12Frame& frame, std::optional<DesktopRefreshRequest> refresh,
-        std::int64_t capture_qpc, bool repeat);
+    bool SendVideo(const Nv12Frame& frame, std::int64_t capture_qpc, bool repeat);
     static void SignalOut(const char*, size_t, void*) noexcept;
     static void Status(ConnectionStatus, const char*, size_t, void*);
     static void Video(const MiniRtcVideoFrame*, const char*, size_t, const char*, size_t, void*);

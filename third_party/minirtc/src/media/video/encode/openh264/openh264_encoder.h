@@ -31,7 +31,6 @@ class OpenH264Encoder : public MediaCodec {
                  on_encoded_image) override;
 
   int ForceIdr() override;
-  int ForceIdrForDesktopRefresh() override;
 
   int SetTargetBitrate(int bitrate) override;
 
@@ -74,7 +73,6 @@ class OpenH264Encoder : public MediaCodec {
   unsigned char* nv12_data_ = nullptr;
   unsigned int seq_ = 0;
   bool recover_from_frame_skips_ = false;
-  bool desktop_refresh_pending_ = false;
   int64_t first_skipped_frame_ms_ = -1;
 
   // openh264

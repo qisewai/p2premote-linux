@@ -31,7 +31,7 @@ class MiniRtcConnection : public ConnectionInterface {
   int ReleaseAllIceTransmission() override;
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                     const char* stream_id, DesktopRefreshSubmission desktop_refresh) override;
+                     const char* stream_id, bool desktop_repeat) override;
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;

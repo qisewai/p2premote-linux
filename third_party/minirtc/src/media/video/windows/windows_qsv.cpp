@@ -154,10 +154,7 @@ private:
         rate.TargetKbps = Kbps(bitrate_);
         rate.MaxKbps = Kbps(DesktopVideoProfile::PeakBitrateBps(bitrate_, max_bitrate));
         rate.BufferSizeInKB = static_cast<mfxU16>(std::max(1, DesktopVideoProfile::VbvBufferBits(bitrate_) / 8000));
-        rate.InitialDelayInKB = config_.desktop_reference_buffer_bits > 0
-            ? static_cast<mfxU16>(std::clamp(config_.desktop_reference_buffer_bits / 8000,
-                                           1, static_cast<int>(rate.BufferSizeInKB)))
-            : rate.BufferSizeInKB / 2;
+        rate.InitialDelayInKB = rate.BufferSizeInKB / 2;
     }
 
     bool Open(uint32_t width, uint32_t height) {
@@ -223,7 +220,6 @@ private:
         output_buffer_.resize(std::max(bytes, static_cast<size_t>(codec.BufferSizeInKB) * 1000) + 64 * 1024);
         parser_.Reset();
         force_idr_ = true;
-        config_.desktop_reference_buffer_bits = 0;
         LOG_INFO("Intel Quick Sync desktop encoder opened: {}x{} {} fps", width, height, info.FrameRateExtN);
         return true;
     }

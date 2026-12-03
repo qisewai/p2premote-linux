@@ -323,26 +323,15 @@ int OpenH264Encoder::Encode(
   // A large IDR can drive the software rate controller into a long skip run.
   // Allow one frame after sustained skips. Transport admission still controls
   // which captured frames reach the encoder and how quickly they are sent.
-  const bool refresh_requested = std::exchange(desktop_refresh_pending_, false);
   bool enable_frame_skip = false;
   const bool skip_run_expired =
       first_skipped_frame_ms_ >= 0 &&
       raw_frame_.uiTimeStamp - first_skipped_frame_ms_ >= kDesktopSkipRecoveryMs;
   const bool bypass_frame_skip =
-      (skip_run_expired || refresh_requested) &&
+      skip_run_expired &&
       openh264_encoder_->SetOption(ENCODER_OPTION_RC_FRAME_SKIP,
                                    &enable_frame_skip) == cmResultSuccess;
-  // Allocate more bits to this one IDR while the desktop is stationary.
-  // Restore the usual motion rate before encoding the next capture.
-  float refresh_fps = static_cast<float>(
-      std::min(max_fps_, DesktopVideoProfile::kRefreshOpenH264Fps));
-  const bool restore_frame_rate = refresh_requested &&
-      openh264_encoder_->SetOption(ENCODER_OPTION_FRAME_RATE, &refresh_fps) == cmResultSuccess;
   const int enc_ret = openh264_encoder_->EncodeFrame(&raw_frame_, &info);
-  if (restore_frame_rate) {
-    float motion_fps = static_cast<float>(max_fps_);
-    openh264_encoder_->SetOption(ENCODER_OPTION_FRAME_RATE, &motion_fps);
-  }
   if (bypass_frame_skip) {
     enable_frame_skip = true;
     if (openh264_encoder_->SetOption(ENCODER_OPTION_RC_FRAME_SKIP,
@@ -437,12 +426,6 @@ int OpenH264Encoder::ForceIdr() {
   }
 
   return 0;
-}
-
-int OpenH264Encoder::ForceIdrForDesktopRefresh() {
-  const int result = ForceIdr();
-  desktop_refresh_pending_ = result == cmResultSuccess;
-  return result;
 }
 
 int OpenH264Encoder::SetTargetBitrate(int bitrate) {

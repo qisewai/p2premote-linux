@@ -1781,7 +1781,7 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
 
 int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                  const std::string& stream_name,
-                                 DesktopRefreshSubmission desktop_refresh) {
+                                 bool desktop_repeat) {
   if (!component_state_tracker_.IsUsable()) {
     const NiceComponentState state = state_.load();
     LOG_ERROR("Ice is not connected, state = [{}]",
@@ -1790,7 +1790,7 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   }
 
   if (ice_transport_controller_) {
-    return ice_transport_controller_->SendVideo(video_frame, stream_name, desktop_refresh);
+    return ice_transport_controller_->SendVideo(video_frame, stream_name, desktop_repeat);
   }
 
   return -1;

@@ -29,13 +29,7 @@ struct ConnectionOptions {
     std::wstring lan_host;
     std::uint16_t lan_port{27887};
     std::wstring lan_access_code;
-    bool fixed_cadence{};
     bool video_cursor{};
-    bool test_present_immediate{};
-
-    [[nodiscard]] bool DynamicCadenceEnabled() const noexcept {
-        return !fixed_cadence;
-    }
 };
 
 ConnectionOptions ParseInternetConfig(std::wstring_view text);

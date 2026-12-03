@@ -110,7 +110,7 @@ class PeerConnection {
   SignalStatus GetSignalStatus();
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame, const char* stream_id,
-                     DesktopRefreshSubmission desktop_refresh = {});
+                     bool desktop_repeat = false);
   int RequestVideoKeyFrame(const char* stream_id);
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);

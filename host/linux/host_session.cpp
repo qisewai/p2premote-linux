@@ -450,7 +450,7 @@ void LinuxHostSession::SendDesktopAudio(DesktopAudioState state, const char* dat
 
 void LinuxHostSession::CaptureLoop(std::stop_token stop) {
     const auto frame_interval = std::chrono::microseconds(1'000'000 / std::clamp(config_.fps, 5u, 60u));
-    VideoFrameCadence cadence(desktop_static_refresh_enabled && desktop_repeat_, frame_interval);
+    VideoFrameCadence cadence(desktop_repeat_ != nullptr, frame_interval);
     auto last_cursor_poll = std::chrono::steady_clock::now();
     auto last_stats_log = std::chrono::steady_clock::now();
     std::uint64_t frames_sent = 0;

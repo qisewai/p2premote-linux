@@ -43,21 +43,9 @@
 
 namespace minirtc {
 
-class MediaCodec;
-class MediaCodecConfig;
-using DesktopReferenceEncoderFactory =
-    std::function<std::shared_ptr<MediaCodec>(const MediaCodecConfig&)>;
-
 using EncodedAudioCallback =
     std::function<int(char* encoded_audio_buffer, size_t size,
                       uint32_t samples_per_channel)>;
-
-// Synchronous callback. The sender may commit only after verifying that the
-// encoded picture can still be queued. A discarded picture must leave the
-// encoder's reference chain usable for the next real capture.
-using DesktopReferenceCommit = std::function<bool()>;
-using DesktopReferenceBudget = std::function<size_t()>;
-using DesktopReferenceOutput = std::function<void(const EncodedFrame&, const DesktopReferenceCommit&)>;
 
 enum class VideoCodecType : uint8_t {
   H264 = 0,
@@ -83,10 +71,6 @@ class MediaCodecConfig {
   ~MediaCodecConfig() {}
 
   bool audio_fec_enabled = false;
-  bool allow_controlled_desktop_reference = true;
-  // Startup rate-control hints for an isolated desktop reference candidate.
-  int desktop_reference_buffer_bits = 0;
-  int desktop_reference_initial_qp = -1;
   int init_width;
   int init_height;
   int init_bitrate;
@@ -148,17 +132,6 @@ class MediaCodec {
   }
 
   virtual int ForceIdr() { return 0; }
-  virtual int ForceIdrForDesktopRefresh() { return ForceIdr(); }
-
-  virtual bool SupportsControlledDesktopReference() const { return false; }
-  virtual bool SupportsStagedDesktopReference() const { return false; }
-  // Called on the normal encode queue. The returned factory may open the
-  // same backend on a separate worker without touching the active encoder.
-  virtual DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const {
-    return {};
-  }
-  virtual int EncodeControlledDesktopReference(const RawFrame&, const DesktopReferenceBudget&, int64_t,
-                                               const DesktopReferenceOutput&) { return -1; }
   virtual void SetStartupVideoBitrateLimit(int /*bitrate*/) {}
   virtual int SetTargetBitrate(int bitrate) { return 0; }
 

@@ -102,12 +102,12 @@ int MiniRtcConnection::Init() {
 
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                       const char* stream_id,
-                                      DesktopRefreshSubmission desktop_refresh) {
+                                      bool desktop_repeat) {
   if (!ice_transport_) {
     return -1;
   }
 
-  return ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_refresh);
+  return ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_repeat);
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
