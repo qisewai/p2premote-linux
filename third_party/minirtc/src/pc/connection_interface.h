@@ -7,6 +7,7 @@
 #ifndef _CONNECTION_INTERFACE_H_
 #define _CONNECTION_INTERFACE_H_
 
+#include "desktop_refresh.h"
 #include <functional>
 #include <map>
 #include <optional>
@@ -93,7 +94,7 @@ class ConnectionInterface {
 
   virtual int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                              const char* stream_id,
-                             bool desktop_repeat = false) = 0;
+                             DesktopRefreshSubmission desktop_refresh = {}) = 0;
   virtual int RequestVideoKeyFrame(const char* stream_id) = 0;
   virtual int RequestAllVideoKeyFrames() = 0;
   // Legacy/web transports do not negotiate desktop live video settings.

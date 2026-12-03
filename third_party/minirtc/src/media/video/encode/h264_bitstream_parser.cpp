@@ -265,6 +265,20 @@ void H264BitstreamParser::Reset() {
   last_slice_qp_delta_.reset();
 }
 
+bool H264HasIndependentIdr(const uint8_t* data, size_t size) {
+  if (!data) return false;
+  bool sps = false;
+  bool pps = false;
+  for (const auto& nalu : FindNaluIndices(data, size)) {
+    const auto type = data[nalu.payload_offset] & 31;
+    if (type == 5) return sps && pps;
+    if (type >= 1 && type <= 4) return false;
+    sps |= type == 7;
+    pps |= type == 8;
+  }
+  return false;
+}
+
 void H264BitstreamParser::ParseBitstream(const uint8_t* bitstream,
                                          size_t length) {
   last_slice_qp_delta_.reset();

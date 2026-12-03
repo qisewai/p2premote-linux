@@ -134,6 +134,11 @@ private:
             !Set(AMF_VIDEO_ENCODER_TARGET_BITRATE, static_cast<amf_int64>(bitrate_))) return false;
         const auto vbv_bits = static_cast<amf_int64>(DesktopVideoProfile::VbvBufferBits(bitrate_));
         Set(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, vbv_bits);
+        if (config_.desktop_reference_buffer_bits > 0) {
+            const auto fullness = std::clamp<amf_int64>(
+                64LL * config_.desktop_reference_buffer_bits / vbv_bits, 1, 64);
+            Set(AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS, fullness);
+        }
         Set(AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
         Set(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
         Set(AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, amf_int64{1});
@@ -143,6 +148,7 @@ private:
         width_ = width;
         height_ = height;
         force_idr_ = true;
+        config_.desktop_reference_buffer_bits = 0;
         parser_.Reset();
         LOG_INFO("AMD AMF desktop encoder opened: {}x{} {} fps", width, height, fps);
         return true;

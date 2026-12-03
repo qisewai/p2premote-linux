@@ -811,17 +811,17 @@ void PeerConnection::ReportSessions() {
 }
 
 int PeerConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                                   const char* stream_id, bool desktop_repeat) {
+                                   const char* stream_id, DesktopRefreshSubmission desktop_refresh) {
   std::shared_lock lock(peer_connection_map_mutex_);
   bool queued = false;
   for (auto& peer_connection : peer_connection_map_) {
     if (peer_connection.second) {
-      const int result = peer_connection.second->SendVideoFrame(video_frame, stream_id, desktop_repeat);
+      const int result = peer_connection.second->SendVideoFrame(video_frame, stream_id, desktop_refresh);
       queued |= result == 0;
     }
   }
 
-  return desktop_repeat && !queued ? 1 : 0;
+  return desktop_refresh.ordinary_repeat && !queued ? 1 : 0;
 }
 
 int PeerConnection::RequestVideoKeyFrame(const char* stream_id) {

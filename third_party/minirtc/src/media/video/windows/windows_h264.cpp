@@ -226,19 +226,19 @@ public:
                     native_encoder_ = CreateWindowsQsvEncoder(clock_, device_.get(), config);
                 }
             }
-            if (!native_encoder_) {
-                native_encoder_ = CreateWindowsNvencEncoder(clock_, device_.get(), config);
-                using_nvenc_ = native_encoder_ != nullptr;
-            }
+            if (!native_encoder_) native_encoder_ = CreateWindowsNvencEncoder(clock_, device_.get(), config);
         }
         if (native_encoder_) {
             resolution_.store(static_cast<uint64_t>(config.init_width) << 32 | config.init_height,
                 std::memory_order_relaxed);
-            if (!using_nvenc_ && !(device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
+            controlled_reference_.store(native_encoder_->SupportsControlledDesktopReference());
+            if (config.allow_controlled_desktop_reference && !controlled_reference_.load() &&
+                !(device_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
                 com_ptr<ID3D11DeviceContext> context;
                 device_->GetImmediateContext(context.put());
                 if (const auto protection = context.try_as<ID3D11Multithread>()) {
                     if (!protection->GetMultithreadProtected()) protection->SetMultithreadProtected(TRUE);
+                    staged_reference_.store(protection->GetMultithreadProtected() != FALSE);
                 }
             }
             return 0;
@@ -273,6 +273,17 @@ public:
         if (native_encoder_) return native_encoder_->ForceIdr();
         if (software_) return software_->ForceIdr();
         force_idr_ = true;
+        return 0;
+    }
+    int ForceIdrForDesktopRefresh() override {
+        if (native_encoder_) {
+            return controlled_reference_.load() ? -1 : native_encoder_->ForceIdrForDesktopRefresh();
+        }
+        if (software_) return software_->ForceIdrForDesktopRefresh();
+        if (config_.init_bitrate < DesktopVideoProfile::kHighBitrateThresholdBps) return -1;
+        // Some MFTs spend the depleted motion buffer on a forced IDR, then
+        // quantize the settled picture heavily. Start a fresh rate controller.
+        refresh_idr_pending_ = true;
         return 0;
     }
     int SetTargetBitrate(int bitrate) override {
@@ -317,7 +328,7 @@ public:
                 ? std::min(config_.init_bitrate, startup_bitrate_limit_) : config_.init_bitrate;
             // Pick the backend before the first picture. A brief bandwidth
             // change after that should never interrupt the active reference chain.
-            if (using_nvenc_ && !has_encoded_frame_ &&
+            if (controlled_reference_.load() && !has_encoded_frame_ &&
                 starting_budget < DesktopVideoProfile::kHighBitrateThresholdBps) {
                 LOG_INFO("Using Media Foundation H.264 for a low starting media budget ({} bps)", starting_budget);
             } else if (!native_encoder_failed_ && native_encoder_->Encode(raw, output) == 0) {
@@ -327,7 +338,8 @@ public:
             } else {
                 LOG_WARN("Switching from {} to Media Foundation H.264", native_encoder_->GetEncoderName());
             }
-            using_nvenc_ = false;
+            controlled_reference_.store(false);
+            staged_reference_.store(false);
             native_encoder_.reset();
         }
         Apartment apartment;
@@ -350,8 +362,29 @@ public:
         return readable.MaterializeNativeFrame() ? software_->Encode(readable, std::move(output)) : -1;
     }
 
+    bool SupportsControlledDesktopReference() const override { return controlled_reference_.load(); }
+
+    bool SupportsStagedDesktopReference() const override { return staged_reference_.load(); }
+
+    DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const override {
+        if (!SupportsStagedDesktopReference()) return {};
+        return [clock = clock_, device = device_](const MediaCodecConfig& config) -> std::shared_ptr<MediaCodec> {
+            auto candidate = std::make_shared<WindowsEncoder>(clock, device.get());
+            if (candidate->Init(config) != 0 || !candidate->SupportsStagedDesktopReference()) return {};
+            return candidate;
+        };
+    }
+
     void SetStartupVideoBitrateLimit(int bitrate) override {
-        if (using_nvenc_ && !has_encoded_frame_) startup_bitrate_limit_ = bitrate;
+        if (!has_encoded_frame_) startup_bitrate_limit_ = bitrate;
+    }
+
+    int EncodeControlledDesktopReference(const RawFrame& raw, const DesktopReferenceBudget& budget, int64_t deadline_us,
+        const DesktopReferenceOutput& output) override {
+        if (!native_encoder_ || !controlled_reference_.load() || native_encoder_failed_) return -1;
+        const int result = native_encoder_->EncodeControlledDesktopReference(raw, budget, deadline_us, output);
+        native_encoder_failed_ = result != 0;
+        return result;
     }
 
 private:
@@ -471,8 +504,13 @@ private:
     }
 
     void EncodeHardware(const RawFrame& raw, const std::function<int(const EncodedFrame&)>& output) {
-        if (raw.Width() != width_ || raw.Height() != height_) {
+        const bool refresh = std::exchange(refresh_idr_pending_, false);
+        if (refresh || raw.Width() != width_ || raw.Height() != height_) {
             Open(raw.Width(), raw.Height());
+        }
+        if (refresh) {
+            last_capture_us_ = 0;
+            previous_sparse_ = false;
         }
         const auto captured = raw.CapturedTimestamp();
         const int64_t fps = std::clamp(config_.max_frame_rate, 1, 60);
@@ -485,7 +523,7 @@ private:
         if (refresh_static_ && sparse && previous_sparse_) force_idr_ = true;
         last_capture_us_ = captured;
         previous_sparse_ = sparse;
-        if (std::exchange(force_idr_, false) &&
+        if (std::exchange(force_idr_, false) && !refresh &&
             !SetNumber(api_.get(), CODECAPI_AVEncVideoForceKeyFrame, 1)) Open(width_, height_);
         const auto* native = raw.NativeFrame();
         com_ptr<ID3D11Texture2D> uploaded;
@@ -563,7 +601,8 @@ private:
     com_ptr<ID3D11Device> device_;
     MediaCodecConfig config_;
     std::unique_ptr<MediaCodec> native_encoder_;
-    bool using_nvenc_{};
+    std::atomic_bool controlled_reference_{};
+    std::atomic_bool staged_reference_{};
     bool native_encoder_failed_{};
     int startup_bitrate_limit_{};
     std::unique_ptr<Transform> transform_;
@@ -575,7 +614,7 @@ private:
     std::atomic<uint64_t> resolution_{};
     UINT width_{}, height_{}, input_requests_{};
     int64_t last_capture_us_{};
-    bool force_idr_{}, refresh_static_{}, previous_sparse_{}, reported_{}, using_vbr_{}, has_encoded_frame_{};
+    bool force_idr_{}, refresh_idr_pending_{}, refresh_static_{}, previous_sparse_{}, reported_{}, using_vbr_{}, has_encoded_frame_{};
 };
 
 class WindowsDecoder final : public MediaCodec {

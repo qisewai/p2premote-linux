@@ -34,7 +34,7 @@ class DataChannelConnection : public ConnectionInterface {
   int ReleaseAllIceTransmission() override;
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                     const char* stream_id, bool desktop_repeat) override;
+                     const char* stream_id, DesktopRefreshSubmission desktop_refresh) override;
   int RequestVideoKeyFrame(const char* stream_id) override;
   int RequestAllVideoKeyFrames() override;
   int SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
