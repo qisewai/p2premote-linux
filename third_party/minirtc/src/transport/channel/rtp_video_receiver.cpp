@@ -327,6 +327,11 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   const rtp::PAYLOAD_TYPE payload_type = media_packet->PayloadType();
   const bool is_media_payload = payload_type == media_payload_type_;
+  const uint32_t media_ssrc = remote_ssrc_.load();
+  if (io_statistics_ && !is_recovered && media_packet->Ssrc() == media_ssrc) {
+    io_statistics_->UpdateVideoPacketLossCount(
+        media_ssrc, media_packet->SequenceNumber());
+  }
   if (is_media_payload &&
       IsFrameTimestampObsolete(media_packet->Timestamp())) {
     recovery_obsolete_packets_.fetch_add(1, std::memory_order_relaxed);
@@ -360,7 +365,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   const uint8_t padding_payload_type =
       static_cast<uint8_t>(media_payload_type_) - 1;
-  const uint32_t media_ssrc = remote_ssrc_.load();
   const bool is_auxiliary_padding =
       !is_recovered && media_packet->Ssrc() != media_ssrc &&
       static_cast<uint8_t>(media_packet->PayloadType()) == padding_payload_type;
@@ -427,10 +431,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
 
   if (io_statistics_) {
     io_statistics_->IncrementVideoInboundRtpPacketCount();
-    if (!is_recovered) {
-      io_statistics_->UpdateVideoPacketLossCount(
-          media_packet->SequenceNumber());
-    }
   }
 
   const bool is_media_padding =

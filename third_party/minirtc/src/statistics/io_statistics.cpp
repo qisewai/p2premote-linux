@@ -1,11 +1,10 @@
 #include "io_statistics.h"
 
+#include <algorithm>
 #include <cmath>
-
-#include "log.h"
+#include <limits>
 
 #define STATISTICAL_PERIOD 1000
-#define RTP_SEQ_NUM_MAX 65535
 
 namespace minirtc {
 
@@ -56,24 +55,14 @@ void IOStatistics::Process() {
     total_outbound_bitrate_ = video_outbound_bitrate_ +
                               audio_outbound_bitrate_ + data_outbound_bitrate_;
 
-    // packet loss rate
-    current_period_last_received_video_rtp_pkt_seq_ =
-        last_received_video_rtp_pkt_seq_.load();
-    expected_video_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_video_rtp_pkt_seq_ -
-        previous_period_last_received_video_rtp_pkt_seq_ - 1;
-    previous_period_last_received_video_rtp_pkt_seq_ =
-        current_period_last_received_video_rtp_pkt_seq_;
-    if (current_period_last_received_video_rtp_pkt_seq_ > 0 &&
-        expected_video_inbound_rtp_pkt_cnt_ > 0) {
-      video_rtp_pkt_loss_rate_ = video_rtp_pkt_loss_cnt_.load() /
-                                 (float)expected_video_inbound_rtp_pkt_cnt_;
-      if (video_rtp_pkt_loss_rate_ > 1.0f) {
-        video_rtp_pkt_loss_rate_ = 1.0f;
-      }
-    } else {
-      video_rtp_pkt_loss_rate_ = 0;
+    VideoPacketLoss::Sample video_sample;
+    {
+      std::lock_guard lock(video_loss_mutex_);
+      video_sample = video_loss_.TakeSample(VideoPacketLoss::Clock::now());
     }
+    const float video_loss_rate = video_sample.expected
+        ? static_cast<float>(video_sample.lost) / static_cast<float>(video_sample.expected)
+        : -1.0f;
 
     current_period_last_received_audio_rtp_pkt_seq_ =
         last_received_audio_rtp_pkt_seq_.load();
@@ -111,7 +100,6 @@ void IOStatistics::Process() {
       data_rtp_pkt_loss_rate_ = 0;
     }
 
-    video_rtp_pkt_loss_cnt_.store(0);
     audio_rtp_pkt_loss_cnt_.store(0);
     data_rtp_pkt_loss_cnt_.store(0);
 
@@ -120,8 +108,7 @@ void IOStatistics::Process() {
       net_traffic_stats.video_inbound_stats.bitrate = video_inbound_bitrate_;
       net_traffic_stats.video_inbound_stats.rtp_packet_count =
           video_inbound_rtp_pkt_cnt_.load();
-      net_traffic_stats.video_inbound_stats.loss_rate =
-          video_rtp_pkt_loss_rate_;
+      net_traffic_stats.video_inbound_stats.loss_rate = video_loss_rate;
 
       net_traffic_stats.video_outbound_stats.bitrate = video_outbound_bitrate_;
       net_traffic_stats.video_outbound_stats.rtp_packet_count =
@@ -148,7 +135,7 @@ void IOStatistics::Process() {
 
       net_traffic_stats.total_inbound_stats.bitrate = total_inbound_bitrate_;
       net_traffic_stats.total_inbound_stats.loss_rate =
-          video_rtp_pkt_loss_rate_ + audio_rtp_pkt_loss_rate_ +
+          std::max(0.0f, video_loss_rate) + audio_rtp_pkt_loss_rate_ +
           data_rtp_pkt_loss_rate_;
       net_traffic_stats.total_inbound_stats.rtp_packet_count =
           net_traffic_stats.video_inbound_stats.rtp_packet_count +
@@ -189,29 +176,9 @@ void IOStatistics::UpdateVideoOutboundBytes(uint32_t bytes) {
   video_outbound_bytes_ += bytes;
 }
 
-void IOStatistics::UpdateVideoPacketLossCount(uint16_t seq_num) {
-  const uint16_t HALF_SEQ_RANGE =
-      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
-  uint16_t last_v_seq = last_received_video_rtp_pkt_seq_.load();
-
-  if (last_v_seq == 0) {
-    last_received_video_rtp_pkt_seq_.store(seq_num);
-    return;
-  }
-
-  uint16_t diff = seq_num - last_v_seq;
-  if (diff == 0) {
-    return;
-  } else if (diff < HALF_SEQ_RANGE) {
-    if (diff > 1) {
-      video_rtp_pkt_loss_cnt_ += diff - 1;
-    }
-    last_received_video_rtp_pkt_seq_.store(seq_num);
-  } else {
-    if (video_rtp_pkt_loss_cnt_ > 0) {
-      video_rtp_pkt_loss_cnt_--;
-    }
-  }
+void IOStatistics::UpdateVideoPacketLossCount(uint32_t ssrc, uint16_t seq_num) {
+  std::lock_guard lock(video_loss_mutex_);
+  video_loss_.OnPacket(ssrc, seq_num, VideoPacketLoss::Clock::now());
 }
 
 void IOStatistics::UpdateAudioInboundBytes(uint32_t bytes) {

@@ -963,7 +963,7 @@ void ViewerSession::reportTraffic(const char*, size_t, TraversalMode route, cons
         metrics.route = static_cast<p2premote::IcePath>(ice);
         metrics.protocol = proto.toStdString();
         metrics.rtt_ms = rtt >= 0 ? std::optional<double>{rtt} : std::nullopt;
-        metrics.loss = received ? std::optional<double>{loss} : std::nullopt;
+        metrics.loss = received && loss >= 0 ? std::optional<double>{loss} : std::nullopt;
         metrics.download_bps = download;
         metrics.upload_bps = upload;
     }, Qt::QueuedConnection);

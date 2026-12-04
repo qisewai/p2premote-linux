@@ -399,9 +399,9 @@ void MiniRtcCall::Network(const char*, size_t, TraversalMode route, const MiniRt
         }
     }
     self.counters_.video_packets_received = stats->video_inbound_stats.rtp_packet_count;
-    if (self.counters_.video_packets_received) {
-        self.counters_.video_loss_fraction = stats->video_inbound_stats.loss_rate;
-    }
+    const auto loss = stats->video_inbound_stats.loss_rate;
+    self.counters_.video_loss_fraction = self.counters_.video_packets_received && loss >= 0
+        ? std::optional<double>{loss} : std::nullopt;
 }
 
 void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const char* source, size_t source_size,

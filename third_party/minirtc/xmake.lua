@@ -410,6 +410,15 @@ includes("build-support/runtime.lua")
 
 local probe_dir = os.getenv("P2PREMOTE_MINIRTC_PROBE_DIR")
 if probe_dir and #probe_dir > 0 then
+    target("video_packet_loss_test")
+        set_kind("binary")
+        set_default(false)
+        add_files(path.join(probe_dir, "video_packet_loss_test.cpp"),
+                  "src/statistics/video_packet_loss.cpp")
+        add_includedirs("src/statistics")
+        add_tests("default")
+    target_end()
+
     if is_os("windows") then
         includes(path.join(probe_dir, "target.lua"))
     elseif is_os("linux") then

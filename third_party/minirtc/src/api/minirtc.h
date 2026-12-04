@@ -215,7 +215,7 @@ typedef struct {
 typedef struct {
   uint32_t bitrate; ///< Bits per second over the latest reporting interval.
   uint32_t rtp_packet_count; ///< RTP packets counted since statistics creation.
-  float loss_rate; ///< Per-media loss fraction [0, 1], not a percentage.
+  float loss_rate; ///< Fraction [0, 1]; for video, -1 without a valid sample.
 } MiniRtcInboundStats;
 
 /// Send statistics from the reporting transport; not delivery acknowledgments.
@@ -228,9 +228,9 @@ typedef struct {
  * @brief Per-media and aggregate transport statistics.
  *
  * Native transport reports approximately once per second. Totals sum video,
- * audio, and data counters/rates. In the current implementation,
- * total_inbound_stats.loss_rate also sums the three loss fractions: it is not
- * a weighted aggregate and may exceed 1. Availability depends on the backend;
+ * audio, and data counters/rates. Video loss measures original RTP packets.
+ * total_inbound_stats.loss_rate sums available loss fractions and may exceed 1.
+ * Availability depends on the backend;
  * an initial login report contains zero counters, unavailable RTT and UnknownMode.
  */
 struct MiniRtcVideoSendQueueStats {

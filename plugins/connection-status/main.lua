@@ -35,9 +35,13 @@ p2p.timer.every(250, function()
     local elapsed = math.floor(stats.seconds)
     local route = routes[stats.route] or "连接中"
     if stats.protocol ~= "" then route = string.upper(stats.protocol) .. " " .. route end
-    local loss = stats.loss and string.format("%.1f%%", stats.loss * 100) or "—"
+    local loss = "—"
+    if stats.loss then
+        local percent = stats.loss * 100
+        loss = percent > 0 and percent < 0.01 and "<0.01%" or string.format("%.2f%%", percent)
+    end
     local text = string.format(
-        "%02d:%02d:%02d  ·  %s\r\n%d×%d  ·  %s fps\r\nRTT %s  ·  丢包 %s\r\n↓ %s  ↑ %s\r\n帧等待 %s",
+        "%02d:%02d:%02d  ·  %s\r\n%d×%d  ·  %s fps\r\nRTT %s  ·  原包丢包 %s\r\n↓ %s  ↑ %s\r\n帧等待 %s",
         elapsed // 3600, elapsed // 60 % 60, elapsed % 60, route, stats.width, stats.height, fps,
         milliseconds(stats.rtt_ms), loss, bandwidth(stats.download_bps), bandwidth(stats.upload_bps),
         milliseconds(stats.frame_wait_ms))
