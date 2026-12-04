@@ -63,7 +63,6 @@ private:
     void populateAudioMenu(QMenu& menu, RemoteSessionTab* session);
     void populateActionsMenu(QMenu& menu, RemoteSessionTab* session);
 
-    QFrame* shell_{};
     QVBoxLayout* layout_{};
     QFrame* topbar_{};
     QFrame* tab_strip_{};

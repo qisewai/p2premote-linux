@@ -62,6 +62,13 @@ constexpr int kTabTop = 6;
 constexpr qreal kTopRadius = 9.0;
 constexpr qreal kFootRadius = 9.0;
 
+#if defined(Q_OS_WIN)
+// Qt accounts for the native resize frame while we draw the title bar ourselves.
+constexpr auto kRemoteWindowFlags = Qt::Window;
+#else
+constexpr auto kRemoteWindowFlags = Qt::Window | Qt::FramelessWindowHint;
+#endif
+
 QColor tabActiveColor(const ThemePalette& theme) {
     return theme.is_dark ? QColor(theme.surface_alt) : QColor(theme.surface);
 }
@@ -716,24 +723,18 @@ private:
 };
 
 RemoteWindow::RemoteWindow()
-    : QWidget(nullptr, Qt::Window | Qt::FramelessWindowHint) {
+    : QWidget(nullptr, kRemoteWindowFlags) {
     setAttribute(Qt::WA_DeleteOnClose);
     setObjectName(QStringLiteral("remoteWindow"));
     setWindowTitle(QStringLiteral("P2P Remote"));
     setMinimumSize(820, 480);
     resize(1160, 720);
 
-    auto* outer = new QVBoxLayout(this);
-    outer->setContentsMargins(0, 0, 0, 0);
-    outer->setSpacing(0);
-
-    shell_ = new QFrame(this);
-    shell_->setObjectName(QStringLiteral("framelessShell"));
-    layout_ = new QVBoxLayout(shell_);
-    layout_->setContentsMargins(1, 1, 1, 1);
+    layout_ = new QVBoxLayout(this);
+    layout_->setContentsMargins(0, 0, 0, 0);
     layout_->setSpacing(0);
 
-    topbar_ = new QFrame(shell_);
+    topbar_ = new QFrame(this);
     topbar_->setObjectName(QStringLiteral("remoteTopbar"));
     auto* chrome = new QVBoxLayout(topbar_);
     chrome->setContentsMargins(0, 0, 0, 0);
@@ -806,10 +807,10 @@ RemoteWindow::RemoteWindow()
 
     layout_->addWidget(topbar_);
 
-    stack_ = new QStackedWidget(shell_);
+    stack_ = new QStackedWidget(this);
     layout_->addWidget(stack_, 1);
 
-    statusbar_ = new QFrame(shell_);
+    statusbar_ = new QFrame(this);
     statusbar_->setObjectName(QStringLiteral("remoteStatusbar"));
     auto* bottom = new QHBoxLayout(statusbar_);
     bottom->setContentsMargins(12, 4, 12, 4);
@@ -820,8 +821,6 @@ RemoteWindow::RemoteWindow()
     status_text_->setWordWrap(true);
     bottom->addWidget(status_text_, 1);
     layout_->addWidget(statusbar_);
-
-    outer->addWidget(shell_);
 
     connect(&AppSettings::instance(), &AppSettings::changed, this, [this](const AppSettingsData&) {
         if (control_center_) control_center_->setIcon(makeControlCenterIcon(QColor(AppTheme::current().text)));
@@ -889,7 +888,7 @@ void RemoteWindow::closeEvent(QCloseEvent* event) {
 
 void RemoteWindow::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
-    applyWin32FramelessChrome(this);
+    applyWin32FramelessChrome(this, true, FramelessBorder::Hidden);
     syncWindowControls();
 }
 
@@ -920,7 +919,7 @@ bool RemoteWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 bool RemoteWindow::nativeEvent(const QByteArray& type, void* message, qintptr* result) {
-    if (handleWin32FramelessChrome(this, message, result)) return true;
+    if (handleWin32FramelessChrome(this, message, result, FramelessBorder::Hidden)) return true;
     return QWidget::nativeEvent(type, message, result);
 }
 
@@ -1067,7 +1066,7 @@ void RemoteWindow::toggleFullscreen() {
     } else {
         hover_.stop();
         topbar_->hide();
-        topbar_->setParent(shell_, Qt::Widget);
+        topbar_->setParent(this, Qt::Widget);
         layout_->insertWidget(0, topbar_);
         syncWindowControls();
         topbar_->show();

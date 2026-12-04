@@ -9,8 +9,12 @@ class QLabel;
 class QPushButton;
 class QVBoxLayout;
 
-void applyWin32FramelessChrome(QWidget* window, bool allow_maximize = true);
-bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result);
+enum class FramelessBorder { Default, Hidden };
+
+void applyWin32FramelessChrome(QWidget* window, bool allow_maximize = true,
+    FramelessBorder border = FramelessBorder::Default);
+bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result,
+    FramelessBorder border = FramelessBorder::Default);
 void minimizeFramelessWindow(QWidget* window);
 void toggleFramelessMaximize(QWidget* window);
 

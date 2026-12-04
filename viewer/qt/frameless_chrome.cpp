@@ -23,41 +23,57 @@ namespace {
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
 constexpr DWORD kDwmwcpRound = 2;
 
+QSize resizeFrameSize(HWND hwnd) {
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    return {GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding};
+}
+
 } // namespace
 
-void applyWin32FramelessChrome(QWidget* window, bool allow_maximize) {
+void applyWin32FramelessChrome(QWidget* window, bool allow_maximize, FramelessBorder border) {
     if (window->isFullScreen()) return;
     const auto hwnd = reinterpret_cast<HWND>(window->winId());
 
-    // Qt keeps its frameless geometry while Windows handles window transitions.
+    // Keep native window transitions for custom title bars.
     const auto previous_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const auto style = (previous_style & ~static_cast<LONG_PTR>(WS_MAXIMIZEBOX)) |
         WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX |
         (allow_maximize ? WS_MAXIMIZEBOX : 0);
-    if (style == previous_style) return;
-    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    if (style != previous_style) SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    else if (border == FramelessBorder::Default) return;
 
     const MARGINS frame{0, 0, 1, 0};
     DwmExtendFrameIntoClientArea(hwnd, &frame);
+    if (border == FramelessBorder::Hidden) {
+        constexpr COLORREF color = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &color, sizeof(color));
+    }
     const DWORD pref = kDwmwcpRound;
     DwmSetWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &pref, sizeof(pref));
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result) {
+bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result, FramelessBorder border) {
     const auto* msg = static_cast<const MSG*>(native_msg);
     if (msg->message == WM_NCCALCSIZE && msg->wParam) {
-        // Use the whole window as client area. Maximized windows have an
-        // invisible resize border that extends beyond the monitor work area.
-        if (IsZoomed(msg->hwnd) && (GetWindowLongPtrW(msg->hwnd, GWL_STYLE) & WS_THICKFRAME)) {
-            auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam)->rgrc[0];
-            const auto monitor = MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST);
-            MONITORINFO info{};
-            info.cbSize = sizeof(info);
-            RECT visible{};
-            if (GetMonitorInfoW(monitor, &info) && IntersectRect(&visible, &client, &info.rcWork)) {
-                client = visible;
+        auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam)->rgrc[0];
+        if (GetWindowLongPtrW(msg->hwnd, GWL_STYLE) & WS_THICKFRAME) {
+            if (IsZoomed(msg->hwnd)) {
+                // The maximized resize frame extends beyond the monitor work area.
+                const auto monitor = MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST);
+                MONITORINFO info{};
+                info.cbSize = sizeof(info);
+                RECT visible{};
+                if (GetMonitorInfoW(monitor, &info) && IntersectRect(&visible, &client, &info.rcWork)) {
+                    client = visible;
+                }
+            } else if (border == FramelessBorder::Hidden && !window->isFullScreen()) {
+                // Keep the invisible resize frame outside the native video child.
+                const auto frame = resizeFrameSize(msg->hwnd);
+                InflateRect(&client, -frame.width(), -frame.height());
             }
         }
         *result = 0;
@@ -67,15 +83,16 @@ bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* resu
 
     const auto dpr = window->devicePixelRatioF();
     const int margin = std::max(4, static_cast<int>(6 * dpr));
+    const auto frame = border == FramelessBorder::Hidden ? resizeFrameSize(msg->hwnd) : QSize(margin, margin);
     RECT rect{};
     if (!GetWindowRect(msg->hwnd, &rect)) return false;
 
     const int x = GET_X_LPARAM(msg->lParam);
     const int y = GET_Y_LPARAM(msg->lParam);
-    const bool left = x >= rect.left && x < rect.left + margin;
-    const bool right = x <= rect.right && x > rect.right - margin;
-    const bool top = y >= rect.top && y < rect.top + margin;
-    const bool bottom = y <= rect.bottom && y > rect.bottom - margin;
+    const bool left = x >= rect.left && x < rect.left + frame.width();
+    const bool right = x >= rect.right - frame.width() && x < rect.right;
+    const bool top = y >= rect.top && y < rect.top + frame.height();
+    const bool bottom = y >= rect.bottom - frame.height() && y < rect.bottom;
 
     if (top && left) { *result = HTTOPLEFT; return true; }
     if (top && right) { *result = HTTOPRIGHT; return true; }
@@ -130,13 +147,13 @@ private:
 
 } // namespace
 
-void applyWin32FramelessChrome(QWidget* window, bool) {
+void applyWin32FramelessChrome(QWidget* window, bool, FramelessBorder) {
     if (!window->findChild<QObject*>(QStringLiteral("framelessResizeEdges"), Qt::FindDirectChildrenOnly)) {
         new ResizeEdges(window);
     }
 }
 
-bool handleWin32FramelessChrome(QWidget*, void*, qintptr*) { return false; }
+bool handleWin32FramelessChrome(QWidget*, void*, qintptr*, FramelessBorder) { return false; }
 
 void minimizeFramelessWindow(QWidget* window) { window->showMinimized(); }
 
