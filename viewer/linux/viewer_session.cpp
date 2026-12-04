@@ -1046,8 +1046,11 @@ void ViewerSession::processPluginActions() {
     for (auto& action : plugins_->TakeActions()) {
         using Kind = p2premote::PluginAction::Kind;
         if (action.kind == Kind::notice) {
-            notice_ = QString::fromStdWString(action.notice);
-            notice_age_.start();
+            if (action.notice.toast) {
+                notice_ = QString::fromStdWString(action.notice.text);
+                notice_age_.start();
+            }
+            pending_notices_.push(std::move(action.notice));
         } else if (action.kind == Kind::bitrate && isViewable() && requested_bitrate_ == P2P_AUTOMATIC) {
             const auto requested = static_cast<int>(action.bitrate);
             if (active_bitrate_ == requested) continue;

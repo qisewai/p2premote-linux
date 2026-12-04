@@ -162,6 +162,8 @@ struct p2p_stream {
     void (*fullscreen)(void*){};
     void* fullscreen_context{};
     std::string status_utf8, codec_utf8, notice_utf8;
+    PluginNotice current_notice;
+    std::string current_notice_utf8;
     StreamSession session;
     ViewerInput input;
     HWND surface{};
@@ -664,6 +666,24 @@ int32_t p2p_stream_take_agent_summary(p2p_stream* stream, uint32_t id, p2p_agent
 
 int32_t p2p_stream_cancel_agent_summary(p2p_stream* stream, uint32_t id) {
     return Guard([&] { Required(stream).session.CancelAgentSummary(id); });
+}
+
+int32_t p2p_stream_poll_notice(p2p_stream* stream, p2p_stream_notice_v1* notice) {
+    int32_t status = P2P_PENDING;
+    const auto result = Guard([&] {
+        auto& state = Required(stream);
+        auto& out = Required(notice);
+        out = {};
+        if (auto next = state.session.TakePluginNotice()) {
+            auto& item = state.current_notice;
+            item = std::move(*next);
+            state.current_notice_utf8 = winrt::to_string(item.text);
+            out = {state.current_notice_utf8.c_str(), item.source.c_str(), item.detail.c_str(),
+                static_cast<int32_t>(item.level), item.toast};
+            status = P2P_OK;
+        }
+    });
+    return result == P2P_OK ? status : result;
 }
 
 int32_t p2p_stream_poll_ui_command(p2p_stream* stream, p2p_ui_command* command) {

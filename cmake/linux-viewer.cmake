@@ -52,6 +52,8 @@ qt6_add_executable(p2premote_linux_viewer
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
     viewer/qt/device_session.cpp
+    viewer/qt/event_log.cpp
+    viewer/qt/event_log.h
     viewer/qt/app_settings.cpp
     viewer/qt/app_theme.cpp
     viewer/qt/spin_icons.qrc

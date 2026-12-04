@@ -270,6 +270,7 @@ public:
     }
 
     void setOverlays(std::vector<p2premote::PluginOverlayItem> overlays) {
+        if (overlays == overlays_) return;
         overlays_ = std::move(overlays);
         overlay_cache_dirty_ = true;
         update();
@@ -586,22 +587,39 @@ private:
         cached_overlays_.clear();
         std::array<int, 6> stacks{};
         const QRect local_area(QPoint(0, 0), area_size);
+        QRect toast_bounds;
         for (const auto& item : overlays_) {
-            if (!item.visible || item.text.empty()) continue;
+            if (!item.visible || item.text.empty() || !item.opacity) continue;
             auto font = item.monospace ? QFontDatabase::systemFont(QFontDatabase::FixedFont) : this->font();
             font.setPixelSize(item.font_size);
-            const auto text = QString::fromStdWString(item.text);
+            auto text = QString::fromStdWString(item.text);
             const QFontMetrics metrics(font);
-            const auto bounds = metrics.boundingRect(QRect(0, 0, std::max(1, local_area.width() - 32), local_area.height()),
-                Qt::AlignLeft | Qt::TextWordWrap, text);
-            const QSize size(bounds.width() + 18, bounds.height() + 12);
+            const bool toast = item.toast_accent != p2premote::overlay_default_color;
+            QSize size;
+            if (toast) {
+                const int text_width = std::min(480, local_area.width() * 3 / 5) - 38;
+                if (text_width <= 0) continue;
+                text = metrics.elidedText(text, Qt::ElideRight, text_width);
+                size = {metrics.horizontalAdvance(text) + 38, metrics.height() + 20};
+            } else {
+                const auto bounds = metrics.boundingRect(QRect(0, 0, std::max(1, local_area.width() - 32), local_area.height()),
+                    Qt::AlignLeft | Qt::TextWordWrap, text);
+                size = {bounds.width() + 18, bounds.height() + 12};
+            }
             const bool right = item.anchor == OverlayAnchor::top_right || item.anchor == OverlayAnchor::bottom_right;
-            const bool bottom = item.anchor == OverlayAnchor::bottom_left || item.anchor == OverlayAnchor::bottom_right;
+            const bool bottom = item.anchor == OverlayAnchor::bottom_left || item.anchor == OverlayAnchor::bottom_right
+                || item.anchor == OverlayAnchor::bottom_center;
             const bool center = item.anchor == OverlayAnchor::top_center || item.anchor == OverlayAnchor::bottom_center;
             auto& offset = stacks[static_cast<unsigned>(item.anchor)];
             const int x = center ? local_area.center().x() - size.width() / 2 :
                 (right ? local_area.right() - size.width() - 8 : local_area.left() + 8);
-            const int y = bottom ? local_area.bottom() - size.height() - 8 - offset : local_area.top() + 8 + offset;
+            int y = bottom ? local_area.bottom() - size.height() - (toast ? 22 : 8) - offset : local_area.top() + 8 + offset;
+            if (!toast && toast_bounds.adjusted(-6, -6, 6, 6).intersects(QRect(QPoint(x, y), size)) && !toast_bounds.isEmpty()) {
+                const int adjusted = bottom ? toast_bounds.top() - size.height() - 6 : toast_bounds.bottom() + 6;
+                offset += std::abs(adjusted - y);
+                y = adjusted;
+            }
+            if (toast) toast_bounds = QRect(QPoint(x, y), size);
             offset += size.height() + 6;
 
             QImage badge(std::max(1, qRound(size.width() * dpr)), std::max(1, qRound(size.height() * dpr)),
@@ -614,9 +632,20 @@ private:
             background.setAlpha(item.opacity);
             cache_painter.setPen(Qt::NoPen);
             cache_painter.setBrush(background);
-            cache_painter.drawRoundedRect(QRect(QPoint(0, 0), size), 5, 5);
-            cache_painter.setPen(item.text_rgb == p2premote::overlay_default_color ? QColor("#eef4ff") : QColor::fromRgb(item.text_rgb));
-            cache_painter.drawText(QRect(QPoint(0, 0), size).adjusted(9, 6, -9, -6), Qt::AlignLeft | Qt::TextWordWrap, text);
+            cache_painter.setRenderHint(QPainter::Antialiasing, toast);
+            const QRect frame(QPoint(0, 0), size);
+            cache_painter.drawRoundedRect(frame, toast ? 8 : 5, toast ? 8 : 5);
+            auto foreground = item.text_rgb == p2premote::overlay_default_color ? QColor("#eef4ff") : QColor::fromRgb(item.text_rgb);
+            if (toast) {
+                auto dot = QColor::fromRgb(item.toast_accent);
+                dot.setAlpha(item.opacity);
+                cache_painter.setBrush(dot);
+                cache_painter.drawEllipse(QPoint(16, size.height() / 2), 4, 4);
+                foreground.setAlpha(item.opacity);
+            }
+            cache_painter.setPen(foreground);
+            cache_painter.drawText(frame.adjusted(toast ? 28 : 9, 6, -9, -6),
+                toast ? Qt::AlignVCenter | Qt::TextSingleLine : Qt::AlignLeft | Qt::TextWordWrap, text);
             cached_overlays_.push_back({QPoint(x, y), std::move(badge)});
         }
         overlay_cache_area_ = area_size;

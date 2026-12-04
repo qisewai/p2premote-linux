@@ -29,6 +29,7 @@ public:
     const bool lan;
     StreamDriver* driver() const { return driver_.get(); }
     bool active() const;
+    bool stopping() const { return stopping_; }
     void start();
     void stop();
     QWidget* attachDesktop(QWidget* parent);
@@ -57,6 +58,7 @@ private:
     std::unique_ptr<PluginDialogManager> dialogs_;
     QPointer<PortForwardDialog> port_forward_;
     int state_{P2P_IDLE};
+    bool stopping_{}, driver_failed_{};
     QString error_;
     struct ToolRequest { QElapsedTimer wait; bool invoked{}; };
     std::optional<ToolRequest> file_request_;

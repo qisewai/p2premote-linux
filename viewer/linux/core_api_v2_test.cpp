@@ -109,6 +109,10 @@ int main(int argc, char** argv) {
         p2p_stream_create_lan_v2(0, nullptr, &lan), p2p_stream_destroy);
     p2p_stream_snapshot_v2 snapshot{};
     p2p_stream_events_v2 events{};
+    p2p_stream_notice_v1 notice{};
+    passed &= check(p2p_stream_poll_notice(nullptr, &notice) == P2P_ERROR &&
+        p2p_stream_poll_notice(stream.get(), &notice) == P2P_PENDING && !notice.text,
+        "Notice polling accepted a null stream or returned an idle notice");
     passed &= check(stream && p2p_stream_poll_events(stream.get(), &events) == P2P_OK && events.ready == 0,
         "Idle stream polled an unexpected event");
     passed &= check(stream && p2p_stream_stop_v2(stream.get(), "关闭连接 😀") == P2P_OK &&

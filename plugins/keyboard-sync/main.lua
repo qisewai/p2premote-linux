@@ -51,7 +51,7 @@ menu = p2p.ui.add_menu({menu = "input", section = "sync", order = 10,
         if not enabled then input.use_lock_sync(false) end
         local saved = p2p.config.set("enabled", enabled)
         p2p.ui.set_checked(menu, enabled)
-        if not saved then p2p.ui.notify("键盘同步设置仅在本次连接生效")
+        if not saved then p2p.ui.notify("键盘同步设置仅在本次连接生效", "warning")
         else p2p.ui.notify(enabled and "正在等待远端键盘插件" or "已关闭键盘状态同步") end
         sync()
     end
@@ -72,7 +72,7 @@ channel.on_message(function(kind, value)
             agent_offline = "远端用户态服务暂不可用",
             user_logged_out = "远端用户已注销，键盘同步已暂停"
         }
-        if reasons[value] and value ~= last_reason then p2p.ui.notify(reasons[value]) end
+        if reasons[value] and value ~= last_reason then p2p.ui.notify(reasons[value], "warning", value) end
         last_reason = value
     end
 end)

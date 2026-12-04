@@ -235,6 +235,12 @@ void ConnectionStageOverlay::refreshTheme() {
     if (isVisible()) update();
 }
 
+void ConnectionStageOverlay::setDisconnectToastOpacity(int opacity) {
+    if (disconnect_toast_opacity_ == opacity) return;
+    disconnect_toast_opacity_ = opacity;
+    if (phase_ == OverlayPhase::stopped) update();
+}
+
 void ConnectionStageOverlay::onAnimationTick() {
     const qint64 elapsed_ns = frame_clock_.isValid() ? frame_clock_.restart() : (kAnimationIntervalMs * 1'000'000LL);
     if (!frame_clock_.isValid()) frame_clock_.start();
@@ -335,6 +341,24 @@ void ConnectionStageOverlay::paintEvent(QPaintEvent*) {
         p.setPen(stage_info_.error_tone ? danger_color : QColor(theme.text_secondary));
         p.drawText(QRectF(cx - text_w * 0.5, top_y, text_w, static_cast<qreal>(text_h)),
             Qt::AlignCenter | Qt::TextWordWrap, status_text_);
+        if (disconnect_toast_opacity_ > 0) {
+            const int max_text = std::min(480, width() * 3 / 5) - 38;
+            const QFontMetrics metrics(text_font);
+            const auto notice = metrics.elidedText(QStringLiteral("远程连接已中断"), Qt::ElideRight, std::max(0, max_text));
+            const int toast_width = metrics.horizontalAdvance(notice) + 38;
+            const int toast_height = metrics.height() + 20;
+            const QRectF toast(cx - toast_width * 0.5, h - toast_height - 22, toast_width, toast_height);
+            if (!notice.isEmpty() && toast.top() >= top_y + text_h + btn_total + 8) {
+                const int opacity = disconnect_toast_opacity_;
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(0x20, 0x24, 0x2c, opacity));
+                p.drawRoundedRect(toast, 8, 8);
+                p.setBrush(QColor(0xe5, 0x53, 0x4b, opacity));
+                p.drawEllipse(QPointF(toast.left() + 16, toast.center().y()), 4, 4);
+                p.setPen(QColor(0xf7, 0xf9, 0xfc, opacity));
+                p.drawText(toast.adjusted(28, 0, -9, 0), Qt::AlignVCenter | Qt::TextSingleLine, notice);
+            }
+        }
         return;
     }
 

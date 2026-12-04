@@ -30,7 +30,7 @@ menu = p2p.ui.add_menu({menu = "display", section = "bitrate", order = 10,
         local saved = p2p.config.set("enabled", enabled)
         p2p.ui.set_checked(menu, enabled)
         if not enabled then choose("automatic") end
-        if not saved then p2p.ui.notify("智能画质设置仅在本次连接生效")
+        if not saved then p2p.ui.notify("智能画质设置仅在本次连接生效", "warning")
         else p2p.ui.notify(enabled and "已启用智能画质，仅在自动档生效" or "已关闭智能画质") end
     end
 })

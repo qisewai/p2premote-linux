@@ -4,8 +4,10 @@
 #include <p2premote/input_protocol.h>
 #include <p2premote/overlay.h>
 
+#include <deque>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace p2premote {
 
@@ -45,9 +47,36 @@ struct PluginMetrics {
     std::uint64_t presented{};
 };
 
+enum class NoticeLevel { info, warning, error };
+
+struct PluginNotice {
+    std::wstring text{};
+    std::string source{}, detail{};
+    NoticeLevel level{NoticeLevel::info};
+    bool toast{true};
+};
+
+class PluginNotices {
+public:
+    void push(PluginNotice notice) {
+        if (pending_.size() == 500) pending_.pop_front();
+        pending_.push_back(std::move(notice));
+    }
+
+    std::optional<PluginNotice> take() {
+        if (pending_.empty()) return std::nullopt;
+        auto notice = std::move(pending_.front());
+        pending_.pop_front();
+        return notice;
+    }
+
+private:
+    std::deque<PluginNotice> pending_;
+};
+
 struct PluginAction {
     enum class Kind { notice, input, bitrate } kind{};
-    std::wstring notice;
+    PluginNotice notice;
     InputCommand input;
     VideoBitratePreset bitrate{VideoBitratePreset::automatic};
 };

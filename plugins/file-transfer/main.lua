@@ -871,6 +871,7 @@ local function finish_active(ok, message, abort_batch)
         end
     end
     local final_pct = last_batch_fail > 0 and last_batch_ok == 0 and 0 or 100
+    local level = last_batch_fail > 0 and "error" or "info"
     local bar_label = last_batch_fail > 0 and last_batch_ok == 0 and "传输失败" or "传输完成"
     last_batch_ok = 0
     last_batch_fail = 0
@@ -879,7 +880,7 @@ local function finish_active(ok, message, abort_batch)
         status_label = { text = summary },
         transfer_state = build_transfer_state()
     })
-    if dialog_id then p2p.ui.notify(summary) end
+    if dialog_id then p2p.ui.notify(summary, level) end
 end
 
 local function pump_upload()
@@ -1079,6 +1080,7 @@ start_next_transfer = function()
                 local summary = last_batch_fail > 0
                     and string.format("批量传输结束：成功 %d 个，失败 %d 个", last_batch_ok, last_batch_fail)
                     or string.format("全部传输完成：共 %d 个", last_batch_ok)
+                local level = last_batch_fail > 0 and "error" or "info"
                 last_batch_ok = 0
                 last_batch_fail = 0
                 update_ui({
@@ -1086,7 +1088,7 @@ start_next_transfer = function()
                     status_label = { text = summary },
                     transfer_state = build_transfer_state()
                 })
-                if dialog_id then p2p.ui.notify(summary) end
+                if dialog_id then p2p.ui.notify(summary, level) end
             else
                 emit_transfer_state(true)
             end

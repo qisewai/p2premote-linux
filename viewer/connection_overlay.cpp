@@ -41,10 +41,13 @@ SIZE Measure(HDC dc, const PluginOverlayItem& item, UINT dpi) {
     const auto font = CreateOverlayFont(item, dpi);
     const auto previous = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
     RECT bounds{};
-    DrawTextW(dc, item.text.data(), static_cast<int>(item.text.size()), &bounds, DT_CALCRECT | DT_NOPREFIX);
+    const bool toast = item.toast_accent != overlay_default_color;
+    DrawTextW(dc, item.text.data(), static_cast<int>(item.text.size()), &bounds,
+        DT_CALCRECT | DT_NOPREFIX | (toast ? DT_SINGLELINE : 0));
     SelectObject(dc, previous);
     if (font) DeleteObject(font);
-    return {bounds.right + 2 * MulDiv(7, dpi, 96) + 1, bounds.bottom + 2 * MulDiv(5, dpi, 96)};
+    return {bounds.right + MulDiv(toast ? 38 : 14, dpi, 96) + 1,
+        bounds.bottom + MulDiv(toast ? 20 : 10, dpi, 96)};
 }
 
 bool PresentOverlay(HWND window, HDC dc, const RECT& bounds, const PluginOverlayItem& item, UINT dpi) {
@@ -61,7 +64,8 @@ bool PresentOverlay(HWND window, HDC dc, const RECT& bounds, const PluginOverlay
     const auto previous = SelectObject(dc, bitmap);
 
     const RECT frame{0, 0, size.cx, size.cy};
-    const int diameter = MulDiv(8, dpi, 96);
+    const bool toast = item.toast_accent != overlay_default_color;
+    const int diameter = MulDiv(toast ? 16 : 8, dpi, 96);
     const auto clip = CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, diameter, diameter);
     if (clip) SelectClipRgn(dc, clip);
     const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
@@ -73,7 +77,20 @@ bool PresentOverlay(HWND window, HDC dc, const RECT& bounds, const PluginOverlay
     SetTextColor(dc, GdiColor(item.text_rgb, RGB(255, 255, 255)));
     auto text = frame;
     InflateRect(&text, -MulDiv(7, dpi, 96), -MulDiv(5, dpi, 96));
-    DrawTextW(dc, item.text.data(), static_cast<int>(item.text.size()), &text, DT_TOP | DT_LEFT | DT_NOPREFIX);
+    UINT flags = DT_TOP | DT_LEFT | DT_NOPREFIX;
+    if (toast) {
+        const auto previous_brush = SelectObject(dc, brush);
+        const auto previous_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc, GdiColor(item.toast_accent, RGB(255, 255, 255)));
+        const int x = MulDiv(12, dpi, 96);
+        const int radius = MulDiv(4, dpi, 96);
+        Ellipse(dc, x, size.cy / 2 - radius, x + 2 * radius, size.cy / 2 + radius);
+        SelectObject(dc, previous_pen);
+        SelectObject(dc, previous_brush);
+        text.left = MulDiv(28, dpi, 96);
+        flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    }
+    DrawTextW(dc, item.text.data(), static_cast<int>(item.text.size()), &text, flags);
     GdiFlush();
     auto* pixels = static_cast<std::uint32_t*>(data);
     for (LONG y = 0; y < size.cy; ++y) {
@@ -176,8 +193,15 @@ void OverlayManager::Render(HWND parent, unsigned width, unsigned height, std::s
         if (font_changed || tip.item.text != item->text) tip.text_size = Measure(dc, *item, dpi);
         tip.stable_width = std::max(tip.stable_width, tip.text_size.cx);
         auto size = tip.text_size;
-        if (tip.stable_width <= area.right - area.left) size.cx = tip.stable_width;
-        const auto position = FitOverlay(area, size, item->anchor, gap, occupied);
+        auto placement = area;
+        if (item->toast_accent != overlay_default_color) {
+            size.cx = std::min<LONG>({size.cx, MulDiv(480, dpi, 96), (area.right - area.left) * 3 / 5});
+            placement.bottom -= MulDiv(14, dpi, 96);
+            if (size.cx <= MulDiv(38, dpi, 96)) size.cx = 0;
+        } else if (tip.stable_width <= area.right - area.left) {
+            size.cx = tip.stable_width;
+        }
+        const auto position = FitOverlay(placement, size, item->anchor, gap, occupied);
         if (!position) {
             if (tip.shown) ShowWindow(tip.window, SW_HIDE);
             tip.shown = false;
@@ -188,6 +212,7 @@ void OverlayManager::Render(HWND parent, unsigned width, unsigned height, std::s
         const bool moved = !tip.presented || !EqualRect(&*tip.presented, &*position);
         const bool raster_changed = !tip.presented || font_changed || tip.item.text != item->text
             || tip.item.bg_rgb != item->bg_rgb || tip.item.text_rgb != item->text_rgb || tip.item.opacity != item->opacity
+            || tip.item.toast_accent != item->toast_accent
             || tip.presented->right - tip.presented->left != size.cx || tip.presented->bottom - tip.presented->top != size.cy;
         if (raster_changed) {
             if (!PresentOverlay(tip.window, dc, *position, *item, dpi)) continue;

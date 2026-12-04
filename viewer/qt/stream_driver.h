@@ -43,6 +43,7 @@ public:
 signals:
     void changed(const p2p_stream_snapshot_v2& snapshot);
     void uiCommandsReady();
+    void noticeReceived(int level, bool toast, const QString& source, const QString& message, const QString& detail);
     void failed(const QString& message);
 
 private:
@@ -52,6 +53,7 @@ private:
     void publish();
     void publishIfChanged();
     void publishSnapshot(bool force);
+    void publishPluginEvents();
     bool hasVideo() const noexcept { return state_ == P2P_STREAMING && width_ > 0 && height_ > 0; }
 
     std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream_{nullptr, p2p_stream_destroy};
@@ -64,5 +66,4 @@ private:
     uint32_t width_{};
     uint32_t height_{};
     QString status_;
-    QString notice_;
 };

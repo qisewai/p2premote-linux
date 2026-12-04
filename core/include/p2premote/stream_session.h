@@ -106,6 +106,7 @@ public:
     void UpdatePluginLockState(bool caps, bool num);
     bool PluginCapturesLockKeys() const noexcept;
     std::wstring_view PluginNotice() const noexcept;
+    std::optional<p2premote::PluginNotice> TakePluginNotice();
     void ReadOverlays(PluginOverlaySnapshot& snapshot) const;
 
     StreamState State() const noexcept;

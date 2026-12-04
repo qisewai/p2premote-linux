@@ -263,6 +263,16 @@ P2P_CORE_API int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_
  * also runs its event loop for socket and renderer callbacks. */
 P2P_CORE_API int32_t p2p_stream_poll_events(p2p_stream* stream, p2p_stream_events_v2* events);
 
+enum p2p_notice_level { P2P_NOTICE_INFO, P2P_NOTICE_WARNING, P2P_NOTICE_ERROR };
+typedef struct p2p_stream_notice_v1 {
+    const char *text, *source, *detail;
+    int32_t level, toast;
+} p2p_stream_notice_v1;
+
+/* Removes one notice on the owner thread. P2P_PENDING means the queue is empty.
+ * Strings are UTF-8 and valid until the next call on the same stream. */
+P2P_CORE_API int32_t p2p_stream_poll_notice(p2p_stream* stream, p2p_stream_notice_v1* notice);
+
 typedef struct p2p_tunnel_rule_v2 {
     uint32_t id;
     uint16_t local_port;

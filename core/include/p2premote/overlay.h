@@ -32,6 +32,7 @@ struct PluginOverlayItem {
     bool monospace{};
     bool visible{true};
     bool default_visible{true};
+    std::uint32_t toast_accent{overlay_default_color};
     bool operator==(const PluginOverlayItem&) const = default;
 };
 

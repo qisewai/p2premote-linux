@@ -63,8 +63,10 @@ int main(void) {
     }
     {
         p2p_ui_command ui_cmd = {0};
+        p2p_stream_notice_v1 notice = {0};
         p2p_audio_options_v1 audio = {1, 0, 1.0f, 1};
         passed &= check(p2p_stream_poll_ui_command(NULL, &ui_cmd) == P2P_ERROR, "Null stream poll accepted")
+            && check(p2p_stream_poll_notice(NULL, &notice) == P2P_ERROR, "Null stream notice poll accepted")
             && check(p2p_stream_send_ui_event(NULL, 1, "btn", "click", "{}") == P2P_ERROR, "Null stream UI event accepted")
             && check(p2p_stream_set_audio(NULL, &audio) == P2P_ERROR, "Null stream audio options accepted")
             && check(p2p_stream_tunnel_supported(NULL) == 0, "Null stream tunnel supported")
@@ -96,9 +98,11 @@ int main(void) {
             p2p_stream_snapshot_v2 snapshot = {0};
             HWND child = FindWindowExW(parent, NULL, L"STATIC", NULL);
             if (child) SendMessageW(child, WM_KEYDOWN, VK_F11, 0);
+            p2p_stream_notice_v1 notice = {0};
             passed &= check(requests == 1, "Typed renderer did not receive its fullscreen callback")
                 && check(p2p_stream_poll_events(stream, &events) == P2P_OK && events.state == P2P_IDLE,
                     "Idle stream poll failed")
+                && check(p2p_stream_poll_notice(stream, &notice) == P2P_PENDING && !notice.text, "Idle stream had a notice")
                 && check(p2p_stream_stop_v2(stream, "关闭连接 😀") == P2P_OK, "UTF-8 stop failed")
                 && check(p2p_stream_snapshot_v2_read(stream, &snapshot) == P2P_OK &&
                     strcmp(snapshot.status, "关闭连接 😀") == 0, "UTF-8 status did not round-trip")

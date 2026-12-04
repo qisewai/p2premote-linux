@@ -164,6 +164,15 @@ bool testTransitionsAndImmediateHide() {
     if (!check(overlay.reconnectButton()->isVisible(),
             "Reconnect button must be visible when can_reconnect is true")) return false;
 
+    const auto stopped = overlay.grab().toImage();
+    const auto reconnect_geometry = overlay.reconnectButton()->geometry();
+    overlay.setDisconnectToastOpacity(238);
+    if (!check(overlay.grab().toImage() != stopped && overlay.reconnectButton()->geometry() == reconnect_geometry,
+            "Disconnect toast should paint without moving the reconnect control")) return false;
+    overlay.setDisconnectToastOpacity(0);
+    if (!check(overlay.grab().toImage() == stopped,
+            "Expired disconnect toast should restore the connection screen")) return false;
+
     overlay.reconnectButton()->click();
     if (!check(reconnect_clicks == 1, "Clicking reconnect button must emit reconnectRequested")) return false;
 

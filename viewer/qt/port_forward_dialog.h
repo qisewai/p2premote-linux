@@ -70,6 +70,7 @@ private:
     void showFeedback(const QString& text, bool error);
 
     QPointer<StreamDriver> driver_;
+    QString device_name_;
     QLabel* status_pill_{};
     QPushButton* new_rule_btn_{};
     FramelessDialog* editor_{};

@@ -357,8 +357,9 @@ public:
     bool Request(PluginAction action) {
         {
             const std::lock_guard lock(mutex);
-            if (actions.size() >= 32) return false;
-            actions.push_back(std::move(action));
+            auto& pending = action.kind == PluginAction::Kind::notice && !action.notice.toast ? diagnostics : actions;
+            if (pending.size() >= 32) return false;
+            pending.push_back(std::move(action));
         }
         Signal();
         return true;
@@ -397,6 +398,7 @@ public:
     std::vector<PluginMenuItem> menu;
     std::deque<unsigned> clicks;
     std::vector<PluginAction> actions;
+    std::vector<PluginAction> diagnostics;
     std::deque<PluginUiCommand> ui_commands;
     std::deque<PluginUiEvent> ui_events;
     PluginMetrics metrics;
@@ -1728,20 +1730,37 @@ private:
     }
 
     static int Notice(lua_State* state) {
-        auto& runtime = Self(state).runtime_;
+        auto& self = Self(state);
         const auto text = CheckString(state, 1);
-        bool queued{};
+        const auto severity = lua_gettop(state) >= 2 && !lua_isnil(state, 2) ? CheckString(state, 2) : "info";
+        const auto detail = lua_gettop(state) >= 3 && !lua_isnil(state, 3) ? CheckString(state, 3) : "";
+        const auto level = severity == "error" ? NoticeLevel::error
+            : severity == "warning" ? NoticeLevel::warning : NoticeLevel::info;
+        lua_pushboolean(state, self.QueueNotice(text, level, detail, true));
+        return 1;
+    }
+
+    bool QueueNotice(std::string_view text, NoticeLevel level, std::string_view detail, bool toast) {
         try {
-            if (runtime.Connected() && !runtime.host) {
-                if (auto message = UiText(text, 96)) {
+            if (runtime_.Connected() && !runtime_.host) {
+                if (auto message = UiText(text, toast ? 96 : 256)) {
                     std::ranges::replace(*message, L'\n', L' ');
                     std::ranges::replace(*message, L'\r', L' ');
-                    queued = runtime.workspace.Request({PluginAction::Kind::notice, std::move(*message), {}});
+                    auto code = UiText(detail, 64) ? std::string(detail) : std::string{};
+                    return runtime_.workspace.Request({PluginAction::Kind::notice,
+                        {std::move(*message), manifest_.id, std::move(code), level, toast}, {}});
                 }
             }
         } catch (...) {}
-        lua_pushboolean(state, queued);
-        return 1;
+        return false;
+    }
+
+    static int LogDiagnostic(lua_State* state, NoticeLevel level, std::string_view name) {
+        auto& self = Self(state);
+        const auto text = CheckString(state, 1);
+        Log(self.manifest_.id, name, text);
+        self.QueueNotice(text, level, {}, false);
+        return 0;
     }
 
     static int OpenDialog(lua_State* state) {
@@ -2965,8 +2984,8 @@ private:
         };
         static const luaL_Reg log[] = {
             {"info", [](lua_State* l) { Log(Self(l).manifest_.id, "info", CheckString(l, 1)); return 0; }},
-            {"warn", [](lua_State* l) { Log(Self(l).manifest_.id, "warn", CheckString(l, 1)); return 0; }},
-            {"error", [](lua_State* l) { Log(Self(l).manifest_.id, "error", CheckString(l, 1)); return 0; }},
+            {"warn", [](lua_State* l) { return LogDiagnostic(l, NoticeLevel::warning, "warn"); }},
+            {"error", [](lua_State* l) { return LogDiagnostic(l, NoticeLevel::error, "error"); }},
             {nullptr, nullptr}
         };
         static const luaL_Reg ui[] = {
@@ -3675,7 +3694,9 @@ void PluginHost::CancelAgentSummary(std::uint32_t id) {
 std::vector<PluginAction> PluginHost::TakeActions() {
     const std::lock_guard lock(impl_->workspace.mutex);
     auto actions = std::exchange(impl_->workspace.actions, {});
-    if (!impl_->connected.load()) actions.clear();
+    auto diagnostics = std::exchange(impl_->workspace.diagnostics, {});
+    if (!impl_->connected.load()) return {};
+    for (auto& diagnostic : diagnostics) actions.push_back(std::move(diagnostic));
     return actions;
 }
 

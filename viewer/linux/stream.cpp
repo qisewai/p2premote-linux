@@ -66,6 +66,8 @@ struct p2p_stream {
     int quality{P2P_1080P}, bitrate{P2P_AUTOMATIC};
     QString status;
     QByteArray status_utf8, notice_utf8, ice_protocol_utf8;
+    PluginNotice current_notice;
+    QByteArray current_notice_utf8;
     int reported_state{P2P_IDLE};
     bool reported_input{};
     uint32_t events{};
@@ -329,6 +331,19 @@ int32_t p2p_stream_menu_item(const p2p_stream* stream, size_t index, p2p_menu_it
 
 int32_t p2p_stream_invoke_menu(p2p_stream* stream, uint32_t id) {
     if (stream && stream->session.plugins()) stream->session.plugins()->Invoke(id);
+    return P2P_OK;
+}
+
+int32_t p2p_stream_poll_notice(p2p_stream* stream, p2p_stream_notice_v1* notice) {
+    if (!stream || !notice) return P2P_ERROR;
+    *notice = {};
+    auto next = stream->session.takeNotice();
+    if (!next) return P2P_PENDING;
+    auto& item = stream->current_notice;
+    item = std::move(*next);
+    stream->current_notice_utf8 = QString::fromStdWString(item.text).toUtf8();
+    *notice = {stream->current_notice_utf8.constData(), item.source.c_str(), item.detail.c_str(),
+        static_cast<int32_t>(item.level), item.toast};
     return P2P_OK;
 }
 

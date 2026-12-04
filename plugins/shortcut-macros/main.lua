@@ -2,7 +2,7 @@ local function shortcut(label, keys, order)
     p2p.ui.add_menu({
         menu = "input", path = {"快捷键"}, section = "macros", order = order, label = label,
         on_click = function()
-            if not p2p.input.send_keys(keys) then p2p.ui.notify("快捷键暂不可用") end
+            if not p2p.input.send_keys(keys) then p2p.ui.notify("快捷键暂不可用", "error") end
         end
     })
 end
@@ -17,7 +17,7 @@ p2p.ui.add_menu({
     on_click = function()
         local text = p2p.config.get("template", "您好，已收到。")
         if type(text) ~= "string" or not p2p.input.send_text(text) then
-            p2p.ui.notify("文本模板为空或超出长度限制")
+            p2p.ui.notify("文本模板为空或超出长度限制", "warning")
         end
     end
 })

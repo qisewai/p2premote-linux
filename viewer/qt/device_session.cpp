@@ -1,14 +1,31 @@
 #include "device_session.h"
 #include "app_settings.h"
+#include "event_log.h"
 #include "plugin_dialog.h"
 #include "port_forward_dialog.h"
 #include "tool_connection_progress.h"
 #include <QPushButton>
+#include <QHash>
 
 #include <QVBoxLayout>
 #include <QWidget>
 #include <utility>
 #include <algorithm>
+
+namespace {
+
+QString pluginSource(const QString& id) {
+    static const QHash<QString, QString> names{
+        {QStringLiteral("file-clipboard"), QStringLiteral("文件剪贴板")},
+        {QStringLiteral("file-transfer"), QStringLiteral("文件传输")},
+        {QStringLiteral("keyboard-sync"), QStringLiteral("键盘同步")},
+        {QStringLiteral("adaptive-quality"), QStringLiteral("智能画质")},
+        {QStringLiteral("shortcut-macros"), QStringLiteral("快捷输入")},
+    };
+    return names.value(id, id);
+}
+
+} // namespace
 
 DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* account, const LanConnectOptions* address,
     const LaunchOptions& options, QWidget* owner)
@@ -24,7 +41,10 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
     const auto target = surface_->target();
     driver_ = address ? std::make_unique<StreamDriver>(*address, target, options, this)
         : std::make_unique<StreamDriver>(account, false, device, target, options, this);
-    if (!driver_->handle()) error_ = QString::fromUtf8(p2p_last_error_utf8());
+    if (!driver_->handle()) {
+        error_ = QString::fromUtf8(p2p_last_error_utf8());
+        EventLog::instance().append(EventLevel::error, name, QStringLiteral("连接会话"), error_);
+    }
     dialogs_ = std::make_unique<PluginDialogManager>(owner, this);
     dialogs_->setRemoteDeviceName(this->name);
     connect(dialogs_.get(), &PluginDialogManager::portForwardRequested, this, &DeviceSession::openPortForward);
@@ -36,7 +56,16 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
         emit toolError(message);
     });
     connect(dialogs_.get(), &PluginDialogManager::dialogsChanged, this, &DeviceSession::usageChanged);
+    connect(this, &DeviceSession::toolError, this, [this](const QString& message) {
+        EventLog::instance().append(EventLevel::error, name, QStringLiteral("文件传输"), message);
+    });
+    connect(driver_.get(), &StreamDriver::noticeReceived, this,
+        [this](int level, bool, const QString& source, const QString& message, const QString& detail) {
+            EventLog::instance().append(static_cast<EventLevel>(level), name, pluginSource(source), message, detail);
+        });
     connect(driver_.get(), &StreamDriver::failed, this, [this](const QString& message) {
+        driver_failed_ = true;
+        EventLog::instance().append(EventLevel::error, name, QStringLiteral("连接会话"), message);
         if (!file_request_) return;
         finishFileRequest();
         emit toolError(message);
@@ -46,7 +75,20 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
         dialogs_->poll(driver_->handle());
     });
     connect(driver_.get(), &StreamDriver::changed, this, [this](const p2p_stream_snapshot_v2& snapshot) {
+        if (state_ != snapshot.state) {
+            const auto source = QStringLiteral("连接会话");
+            const auto status = QString::fromUtf8(snapshot.status);
+            if (snapshot.state == P2P_STREAMING) {
+                EventLog::instance().append(EventLevel::info, name, source, QStringLiteral("会话已连接"), status);
+            } else if (snapshot.state == P2P_RECONNECTING) {
+                EventLog::instance().append(EventLevel::warning, name, source, QStringLiteral("正在重新连接"), status);
+            } else if (snapshot.state == P2P_STOPPED && !driver_failed_) {
+                EventLog::instance().append(stopping_ ? EventLevel::info : EventLevel::error,
+                    name, source, status.isEmpty() ? QStringLiteral("会话已断开") : status);
+            }
+        }
         state_ = snapshot.state;
+        driver_failed_ = false;
         if (!active()) {
             if (file_request_) {
                 finishFileRequest();
@@ -77,7 +119,11 @@ void DeviceSession::start() {
 }
 
 void DeviceSession::stop() {
-    if (driver_->handle()) driver_->update(p2p_stream_stop_v2(driver_->handle(), nullptr));
+    if (driver_->handle()) {
+        stopping_ = true;
+        driver_->update(p2p_stream_stop_v2(driver_->handle(), nullptr));
+        stopping_ = false;
+    }
 }
 
 QWidget* DeviceSession::attachDesktop(QWidget* parent) {

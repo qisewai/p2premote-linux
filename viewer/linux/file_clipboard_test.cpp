@@ -237,7 +237,7 @@ void checkIncomingVirtualFuse(PluginHost& host, Peer& peer, QClipboard& clipboar
     // Old offer path must no longer exist after replacement.
     check(!QFileInfo::exists(folder), "Stale offer path remained visible after replacement");
     for (const auto& action : host.TakeActions()) {
-        check(action.notice.find(L"已变更") == std::wstring::npos, "Back-to-back offers caused false clipboard_changed");
+        check(action.notice.text.find(L"已变更") == std::wstring::npos, "Back-to-back offers caused false clipboard_changed");
     }
 
     // Invalid path traversal offer must be rejected.
@@ -245,7 +245,8 @@ void checkIncomingVirtualFuse(PluginHost& host, Peer& peer, QClipboard& clipboar
     check(await([&] {
         const auto actions = host.TakeActions();
         return std::ranges::any_of(actions, [](const auto& action) {
-            return action.notice.find(L"无法识别") != std::wstring::npos;
+            return action.notice.text.find(L"无法识别") != std::wstring::npos && action.notice.toast
+                && action.notice.level == NoticeLevel::error && action.notice.detail == "manifest_invalid";
         });
     }), "An invalid nested path was not rejected");
 

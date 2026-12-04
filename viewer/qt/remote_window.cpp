@@ -2,6 +2,7 @@
 #include "app_settings.h"
 #include "app_theme.h"
 #include "connection_stage_overlay.h"
+#include "event_log.h"
 #include "frameless_chrome.h"
 #include "settings_dialog.h"
 #include "video_surface_adapter.h"
@@ -11,6 +12,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCursor>
+#include <QElapsedTimer>
 #include <QEvent>
 #include <QFileDialog>
 #include <QFontMetrics>
@@ -88,7 +90,7 @@ QColor tabOutlineColor(const ThemePalette& theme) {
     return color;
 }
 
-QIcon makeControlCenterIcon(const QColor& color) {
+QIcon makeControlCenterIcon(const QColor& color, const QColor& unread) {
     QPixmap pix(16, 16);
     pix.fill(Qt::transparent);
     QPainter p(&pix);
@@ -103,6 +105,11 @@ QIcon makeControlCenterIcon(const QColor& color) {
     p.drawEllipse(QPointF(10.5, 8.0), 1.8, 1.8);
     p.drawLine(QPointF(2.5, 12.0), QPointF(13.5, 12.0));
     p.drawEllipse(QPointF(5.5, 12.0), 1.8, 1.8);
+    if (unread.isValid()) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(unread);
+        p.drawEllipse(QPointF(13.0, 2.5), 2.5, 2.5);
+    }
     return QIcon(pix);
 }
 
@@ -493,6 +500,14 @@ public:
         connect(&overlay_timer_, &QTimer::timeout, this, [this] {
             updateConnectionOverlays(false);
         });
+        toast_timer_.setSingleShot(true);
+        connect(&toast_timer_, &QTimer::timeout, this, &RemoteSessionTab::advanceToast);
+        connect(driver_, &StreamDriver::noticeReceived, this,
+            [this](int level, bool toast, const QString&, const QString& text, const QString&) {
+                if (toast && playing() && isVisible() && !window()->isMinimized()) {
+                    showToast(static_cast<EventLevel>(level), text);
+                }
+            });
         connect(&AppSettings::instance(), &AppSettings::changed, this, [this](const AppSettingsData&) {
             updateConnectionOverlays();
             if (stage_overlay_) stage_overlay_->refreshTheme();
@@ -534,7 +549,6 @@ public:
     float speakerVolume() const { return speaker_volume_; }
     bool micFallback() const { return mic_fallback_; }
     const QString& statusText() const { return status_text_; }
-    const QString& noticeText() const { return notice_text_; }
 
     bool refreshOverlayItems() {
         using namespace p2premote;
@@ -576,6 +590,7 @@ public:
     void start() {
         if (driver_ && driver_->handle()) {
             if (!playing()) {
+                clearToast();
                 width_ = 0;
                 height_ = 0;
                 first_frame_received_ = false;
@@ -681,16 +696,20 @@ private:
     }
 
     void updateConnectionOverlays(bool force = true) {
-        if (!video_ || !AppSettings::instance().data().show_diagnostics || !playing() || !video_->isVisible() ||
-            window()->isMinimized()) {
+        if (!video_ || !playing() || !video_->isVisible() || window()->isMinimized()) {
             overlay_timer_.stop();
             if (surface_) surface_->hideOverlays();
             return;
         }
-        if (!overlay_timer_.isActive()) overlay_timer_.start(100);
-        refreshOverlayItems();
-        if (!overlay_dirty_ && !force) return;
-        auto items = overlay_items_;
+        const bool diagnostics = AppSettings::instance().data().show_diagnostics;
+        if (diagnostics) {
+            if (!overlay_timer_.isActive()) overlay_timer_.start(100);
+            refreshOverlayItems();
+        } else {
+            overlay_timer_.stop();
+        }
+        if (!force && !overlay_dirty_) return;
+        auto items = diagnostics ? overlay_items_ : std::vector<p2premote::PluginOverlayItem>{};
         for (auto& item : items) {
             const auto visibility_id = overlayVisibilityId(item);
             const auto [it, added] = overlay_configs_.try_emplace(visibility_id);
@@ -707,11 +726,65 @@ private:
             item.font_size = std::clamp(settings.value(prefix + QStringLiteral("font_size")).toInt(item.font_size), 9, 20);
             item.opacity = static_cast<std::uint8_t>(std::clamp(settings.value(prefix + QStringLiteral("opacity")).toInt(item.opacity), 0, 255));
         }
+        if (toast_age_.isValid()) items.insert(items.begin(), toast_item_);
         surface_->renderOverlays(width_, height_, std::move(items));
         overlay_dirty_ = false;
     }
 
+    void showToast(EventLevel level, const QString& text) {
+        if (text.trimmed().isEmpty()) return;
+        const bool repeated = toast_age_.isValid() && toast_age_.elapsed() <= 1500 && toast_level_ == level && toast_text_ == text;
+        toast_count_ = repeated ? toast_count_ + 1 : 1;
+        toast_text_ = text;
+        toast_level_ = level;
+        toast_item_.id = L"p2premote:session-toast";
+        toast_item_.text = (toast_count_ > 1 ? QStringLiteral("%1  ×%2").arg(text).arg(toast_count_) : text).toStdWString();
+        toast_item_.anchor = p2premote::OverlayAnchor::bottom_center;
+        toast_item_.priority = 0;
+        toast_item_.font_size = 14;
+        toast_item_.bg_rgb = 0x20242c;
+        toast_item_.text_rgb = 0xf7f9fc;
+        toast_item_.toast_accent = level == EventLevel::error ? 0xe5534b : level == EventLevel::warning ? 0xe5ad55 : 0x8ab4ff;
+        toast_fade_in_ = !repeated;
+        toast_age_.start();
+        advanceToast();
+    }
+
+    void advanceToast() {
+        constexpr int fade_in = 150;
+        constexpr int fade_out = 200;
+        constexpr int opacity = 238;
+        const auto age = toast_age_.elapsed();
+        const int duration = toast_level_ == EventLevel::info ? 2500 : toast_level_ == EventLevel::warning ? 3000 : 3500;
+        if (age >= duration) {
+            toast_age_.invalidate();
+        } else if (toast_fade_in_ && age < fade_in) {
+            toast_item_.opacity = static_cast<std::uint8_t>(std::max<qint64>(1, opacity * age / fade_in));
+            toast_timer_.start(16);
+        } else if (age < duration - fade_out) {
+            toast_item_.opacity = opacity;
+            toast_timer_.start(static_cast<int>(duration - fade_out - age));
+        } else {
+            toast_item_.opacity = static_cast<std::uint8_t>(opacity * (duration - age) / fade_out);
+            toast_timer_.start(16);
+        }
+        if (stage_overlay_ && state_ == P2P_STOPPED) {
+            stage_overlay_->setDisconnectToastOpacity(toast_age_.isValid() ? toast_item_.opacity : 0);
+        } else {
+            updateConnectionOverlays();
+        }
+    }
+
+    void clearToast() {
+        toast_timer_.stop();
+        toast_age_.invalidate();
+        if (stage_overlay_) stage_overlay_->setDisconnectToastOpacity(0);
+    }
+
     void onSnapshot(const p2p_stream_snapshot_v2& snapshot) {
+        const bool interrupted = (playing() || state_ == P2P_RECONNECTING) && snapshot.state == P2P_STOPPED
+            && !connection_->stopping();
+        if (state_ != snapshot.state && (snapshot.state == P2P_STOPPED || snapshot.state == P2P_RECONNECTING)) clearToast();
         state_ = snapshot.state;
         if (!active() || state_ == P2P_RECONNECTING) first_frame_received_ = false;
         seconds_ = snapshot.seconds;
@@ -723,10 +796,11 @@ private:
         raw_status_text_ = snapshot.status ? QString::fromUtf8(snapshot.status) : QString{};
         status_text_ = raw_status_text_;
         if (snapshot.input_ready && !waitingForVideo()) status_text_ += QStringLiteral("  ·  移入画面接管键鼠，F12 释放");
-        notice_text_ = *snapshot.plugin_notice ? QString::fromUtf8(snapshot.plugin_notice) : QString{};
-
         updateStageOverlay();
         updateConnectionOverlays();
+        if (interrupted && isVisible() && !window()->isMinimized()) {
+            showToast(EventLevel::error, QStringLiteral("远程连接已中断"));
+        }
         if (on_changed_) on_changed_();
     }
 
@@ -751,8 +825,13 @@ private:
     bool tab_focused_{true};
     QString raw_status_text_{QStringLiteral("正在连接设备…")};
     QString status_text_{QStringLiteral("正在连接设备…")};
-    QString notice_text_;
-    QTimer overlay_timer_;
+    QTimer overlay_timer_, toast_timer_;
+    QElapsedTimer toast_age_;
+    p2premote::PluginOverlayItem toast_item_;
+    EventLevel toast_level_{EventLevel::info};
+    QString toast_text_;
+    int toast_count_{};
+    bool toast_fade_in_{};
     std::uint64_t overlay_revision_{};
     bool overlay_dirty_{};
     std::vector<p2premote::PluginOverlayItem> overlay_items_;
@@ -811,7 +890,6 @@ RemoteWindow::RemoteWindow()
     control_center_ = new QPushButton(QStringLiteral("控制中心 ▾"), tab_strip_);
     control_center_->setObjectName(QStringLiteral("controlCenterBtn"));
     control_center_->setFocusPolicy(Qt::NoFocus);
-    control_center_->setIcon(makeControlCenterIcon(QColor(AppTheme::current().text)));
     control_center_->setIconSize(QSize(14, 14));
     control_center_->setToolTip(QStringLiteral("画面、声音、输入、工具与会话控制"));
     right_controls->addWidget(control_center_, 0, Qt::AlignVCenter);
@@ -859,8 +937,15 @@ RemoteWindow::RemoteWindow()
     bottom->addWidget(status_text_, 1);
     layout_->addWidget(statusbar_);
 
-    connect(&AppSettings::instance(), &AppSettings::changed, this, [this](const AppSettingsData&) {
-        if (control_center_) control_center_->setIcon(makeControlCenterIcon(QColor(AppTheme::current().text)));
+    const auto update_center_icon = [this] {
+        const auto& theme = AppTheme::current();
+        const auto unread = EventLog::instance().unreadErrors();
+        control_center_->setIcon(makeControlCenterIcon(QColor(theme.text), unread ? QColor(theme.danger) : QColor{}));
+    };
+    update_center_icon();
+    connect(&EventLog::instance(), &EventLog::unreadErrorsChanged, this, update_center_icon);
+    connect(&AppSettings::instance(), &AppSettings::changed, this, [this, update_center_icon](const AppSettingsData&) {
+        update_center_icon();
         if (tab_strip_) tab_strip_->update();
         if (tabs_) tabs_->update();
     });
@@ -1069,14 +1154,8 @@ void RemoteWindow::refreshChrome() {
         control_center_->style()->polish(control_center_);
     }
 
-    QString left = current->statusText();
-    if (!current->noticeText().isEmpty()) {
-        left += QStringLiteral("  ·  ") + current->noticeText();
-    }
-    if (status_text_->text() != left) status_text_->setText(left);
-
-    const bool need_statusbar = !current->noticeText().isEmpty() || current->waitingForVideo()
-        || (!fullscreen_mode_ && !current->playing());
+    const bool need_statusbar = current->waitingForVideo() || (!fullscreen_mode_ && !current->playing());
+    if (need_statusbar && status_text_->text() != current->statusText()) status_text_->setText(current->statusText());
     statusbar_->setVisible(need_statusbar);
 }
 
@@ -1366,6 +1445,9 @@ void RemoteWindow::populateActionsMenu(QMenu& menu, RemoteSessionTab* session) {
     });
 
     addMenuSection(menu, QStringLiteral("诊断"));
+    const int unread = EventLog::instance().unreadErrors();
+    auto* log = menu.addAction(unread ? QStringLiteral("查看运行日志 (%1)…").arg(unread) : QStringLiteral("查看运行日志…"));
+    connect(log, &QAction::triggered, this, &showEventLog);
     auto* csv = menu.addAction(QStringLiteral("导出连接诊断 CSV…"));
     csv->setEnabled(session->canExport());
     connect(csv, &QAction::triggered, this, [this, session] {

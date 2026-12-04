@@ -42,7 +42,8 @@ local function report(code, peer)
     local delivered
     if viewer then
         local prefix = peer and "被控端文件剪贴板：" or "本机文件剪贴板："
-        delivered = p2p.ui.notify(prefix .. message)
+        local level = code == "peer_unavailable" and "warning" or "error"
+        delivered = p2p.ui.notify(prefix .. message, level, code)
     elseif ready then
         delivered = channel.send("problem", code)
     end
@@ -308,7 +309,7 @@ channel.on_message(function(kind, payload)
                 user_logged_out = "远端用户已注销，传输已中止"
             }
             if reasons[payload] and payload ~= last_problem.bridge then
-                p2p.ui.notify("被控端文件剪贴板：" .. reasons[payload])
+                p2p.ui.notify("被控端文件剪贴板：" .. reasons[payload], "warning", payload)
                 last_problem.bridge = payload
             end
         end

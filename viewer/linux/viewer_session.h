@@ -68,6 +68,7 @@ public:
     p2premote::PluginHost* plugins() const { return plugins_.get(); }
     const std::shared_ptr<p2premote::PluginOverlays>& overlays() const { return overlay_; }
     const QString& notice() const { return notice_; }
+    std::optional<p2premote::PluginNotice> takeNotice() { return pending_notices_.take(); }
     int icePath() const { return ice_path_; }
     const QByteArray& iceProtocol() const { return ice_protocol_; }
     bool srtpActive() const { return srtp_active_; }
@@ -172,6 +173,7 @@ private:
     std::unique_ptr<p2premote::PluginHost> overlay_plugins_;
     p2premote::PluginMetrics metrics_{};
     QString notice_;
+    p2premote::PluginNotices pending_notices_;
     QElapsedTimer connected_since_;
     QElapsedTimer notice_age_;
     QElapsedTimer workspace_retry_;

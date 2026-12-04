@@ -89,6 +89,30 @@ int main() {
         manager.Render(parent, 1920, 1080, std::span(&status, 1));
         Check(GetWindowLongW(native, GWL_STYLE) & WS_VISIBLE, "Previously rendered bitmap was not shown again");
         Check(GetTopWindow(parent) == native, "Reshown overlay remained underneath the video window");
+
+        PluginOverlayItem toast;
+        toast.id = L"p2premote:session-toast";
+        toast.text = std::wstring(120, L'M');
+        toast.anchor = OverlayAnchor::bottom_center;
+        toast.font_size = 14;
+        toast.toast_accent = 0xe5534b;
+        const auto video_before_toast = RelativeBounds(video, parent);
+        manager.Render(parent, 1920, 1080, std::span(&toast, 1));
+        const auto toast_window = FindWindowExW(parent, nullptr, L"P2PRemote.ConnectionOverlay", nullptr);
+        Check(toast_window && (GetWindowLongW(toast_window, GWL_STYLE) & WS_VISIBLE), "Long toast was not displayed");
+        const auto toast_bounds = RelativeBounds(toast_window, parent);
+        Check(toast_bounds.right - toast_bounds.left <= (400 - 2 * margin) * 3 / 5,
+            "Toast was wider than its video width limit");
+        Check(toast_bounds.left + toast_bounds.right >= 399 && toast_bounds.left + toast_bounds.right <= 401,
+            "Toast was not centered over the video");
+        Check(toast_bounds.bottom == static_cast<int>(viewport.top + viewport.height) - margin - MulDiv(14, GetDpiForWindow(parent), 96),
+            "Toast was not placed at the bottom of the video");
+        Check((GetWindowLongPtrW(toast_window, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE))
+            == (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE), "Toast overlay can capture input");
+        manager.Render(parent, 1920, 1080, {});
+        Check(!IsWindow(toast_window), "Expired toast was still present");
+        const auto video_after_toast = RelativeBounds(video, parent);
+        Check(EqualRect(&video_before_toast, &video_after_toast), "Toast changed the size of the video");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

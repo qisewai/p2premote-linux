@@ -116,7 +116,7 @@ plugins/
 
 | 命名空间 | 权限 | 接口 |
 | --- | --- | --- |
-| `p2p.ui` | `"ui"` | `add_menu(spec)` 注册主控菜单操作或开关，返回菜单 ID。`set_checked(id, value)` 更新本插件的开关。`notify(text)` 在连接状态区短暂显示提示。 |
+| `p2p.ui` | `"ui"` | `add_menu(spec)` 注册主控菜单操作或开关，返回菜单 ID。`set_checked(id, value)` 更新本插件的开关。`notify(text[, level[, detail]])` 在主控视频画面上短暂显示提示并写入运行日志。`level` 可取 `info`（默认）、`warning` 或 `error`，`detail` 可传错误码。避免在提示或诊断日志中包含凭据和剪贴板内容。 |
 | `p2p.input` | `"input"` | 主控用 `send_keys({"Ctrl", "Shift", "Esc"})` 或 `send_text(text)` 向被控端提交输入（`Win+L` 由被控端调用 `LockWorkStation()` 执行）。`get_state()` 返回本机 `caps_lock`、`num_lock` 和可用时的 `ime_open`；`on_state_change(fn)` 在主控锁定键切换时立即触发。被控端用 `set_lock(key, value)` 和 `set_ime(open)` 调整本机状态。`use_lock_sync(enabled)` 让插件接管主控窗口中的锁定键同步。 |
 | `p2p.config` | `"config"` | `get(key [, default])` 读取设置，`set(key, value)` 保存布尔值、有限数值或字符串，传 `nil` 删除。键名沿用插件 ID 的字符和长度规则。 |
 | `p2p.session` | 默认开放 | `stats()` 返回 `route`（`lan` / `direct` / `relay` / `unknown`）、可用时的 `rtt_ms`、`loss`（0–1）和 `download_bps`。 |

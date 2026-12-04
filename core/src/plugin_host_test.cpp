@@ -394,7 +394,7 @@ void TestWorkspace() {
     const auto actions = viewer.TakeActions();
     Check(actions.size() == 4 && actions[0].input.kind == InputCommandKind::shortcut && actions[0].input.units.size() == 3 &&
         actions[1].input.kind == InputCommandKind::text && actions[1].input.units == std::vector<std::uint16_t>{0x529e, 0x516c, 32, 0xd83d, 0xde00} &&
-        actions[2].bitrate == VideoBitratePreset::economy && actions[3].notice == L"更新完成", "Lua actions were not copied to the UI queue");
+        actions[2].bitrate == VideoBitratePreset::economy && actions[3].notice.text == L"更新完成", "Lua actions were not copied to the UI queue");
     viewer.Stop();
     Check(viewer.Menu().empty() && viewer.TakeActions().empty(), "Office UI persisted after disconnect");
 
@@ -583,8 +583,10 @@ int TestFileClipboard(const std::filesystem::path& root) {
     Check(IsClipboardFormatAvailable(format), "The OLE file clipboard was not published");
     const auto notices = receiver.TakeActions();
     Check(notices.size() == 2 && notices[0].kind == PluginAction::Kind::notice && notices[1].kind == PluginAction::Kind::notice &&
-        notices[0].notice.starts_with(L"被控端文件剪贴板：剪贴板只有虚拟文件") &&
-        notices[1].notice.starts_with(L"本机文件剪贴板：无法识别收到的文件清单"),
+        notices[0].notice.text.starts_with(L"被控端文件剪贴板：剪贴板只有虚拟文件") &&
+        notices[0].notice.detail == "external_files" && notices[0].notice.level == NoticeLevel::error &&
+        notices[1].notice.text.starts_with(L"本机文件剪贴板：无法识别收到的文件清单") &&
+        notices[1].notice.detail == "manifest_invalid" && notices[1].notice.source == plugin,
         "File clipboard notices did not identify the side and reason or were repeated");
     winrt::com_ptr<IDataObject> object;
     Check(SUCCEEDED(OleGetClipboard(object.put())) && object, "Could not obtain the OLE clipboard");
@@ -634,7 +636,7 @@ int TestFileClipboard(const std::filesystem::path& root) {
     Check(FAILED(changed.value.pstm->Read(&byte, 1, &count)), "An altered source file was accepted");
     const auto paste_notices = receiver.TakeActions();
     Check(paste_notices.size() == 1 &&
-        paste_notices.front().notice.starts_with(L"本机文件剪贴板：源文件已变更或无法读取"),
+        paste_notices.front().notice.text.starts_with(L"本机文件剪贴板：源文件已变更或无法读取"),
         "An altered source file did not explain the paste failure");
     Medium pending;
     Check(SUCCEEDED(object->GetData(&content_request, &pending.value)), "Could not open a stream for the disconnect test");

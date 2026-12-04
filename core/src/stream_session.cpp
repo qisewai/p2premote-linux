@@ -407,6 +407,7 @@ struct StreamSession::Impl {
     std::int64_t decoded_frame_wait_ticks{};
     std::deque<StreamStatistics> samples;
     std::deque<PluginUiCommand> pending_ui_commands;
+    PluginNotices pending_notices;
 
     ~Impl() {
         if (tunnel_bridge) {
@@ -1159,6 +1160,10 @@ std::wstring_view StreamSession::PluginNotice() const noexcept {
     return {};
 }
 
+std::optional<p2premote::PluginNotice> StreamSession::TakePluginNotice() {
+    return impl_->pending_notices.take();
+}
+
 void StreamSession::ReadOverlays(PluginOverlaySnapshot& snapshot) const {
     const auto* active = impl_->active.get();
     if (active && active->overlays && impl_->state == StreamState::streaming) {
@@ -1176,14 +1181,18 @@ void StreamSession::ProcessPluginActions() {
     for (auto& action : plugins->TakeActions()) {
         switch (action.kind) {
         case PluginAction::Kind::notice:
-            active.plugin_notice = std::move(action.notice);
-            active.plugin_notice_until = GetTickCount64() + 4'000;
+            if (action.notice.toast) {
+                active.plugin_notice = action.notice.text;
+                active.plugin_notice_until = GetTickCount64() + 4'000;
+            }
+            impl_->pending_notices.push(std::move(action.notice));
             break;
         case PluginAction::Kind::input:
             action.input.sent_ms = GetTickCount64();
             if (!active.rtc->SendInputCommand(action.input)) {
                 active.plugin_notice = L"未能发送快捷输入，请确认对端支持办公插件";
                 active.plugin_notice_until = GetTickCount64() + 4'000;
+                impl_->pending_notices.push({active.plugin_notice, "shortcut-macros", {}, NoticeLevel::error});
             }
             break;
         case PluginAction::Kind::bitrate:

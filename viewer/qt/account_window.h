@@ -70,6 +70,7 @@ private:
     void openSettings();
     bool port_forward_update_pending_{};
     void setStatus(const QString& text, bool persistent = false);
+    void setHostServiceError(const QString& text, bool persistent = true);
     void updateControls();
     void updateLocalPage();
     void updateLocalAddresses();

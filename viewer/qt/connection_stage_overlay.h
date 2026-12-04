@@ -38,6 +38,7 @@ public:
     explicit ConnectionStageOverlay(QWidget* parent = nullptr);
 
     void setSessionState(int p2p_state, bool has_video, const QString& status_text, bool can_reconnect);
+    void setDisconnectToastOpacity(int opacity);
     void refreshTheme();
     void advanceAnimation(qreal dt_sec);
 
@@ -76,6 +77,7 @@ private:
     bool last_has_video_{false};
     QString last_status_;
     bool last_can_reconnect_{false};
+    int disconnect_toast_opacity_{};
 
     QTimer anim_timer_;
     QElapsedTimer frame_clock_;

@@ -70,7 +70,7 @@ void StreamDriver::initTimersAndWaits() {
         } else if (events.state != state_ || (events.input_ready != 0) != input_ready_) {
             publish();
         }
-        emit uiCommandsReady();
+        publishPluginEvents();
     });
 #endif
     tick_.setInterval(1000);
@@ -103,7 +103,7 @@ void StreamDriver::update(int result) {
     }
     syncWaits();
     publish();
-    emit uiCommandsReady();
+    publishPluginEvents();
 }
 
 void StreamDriver::resize(bool drawable) {
@@ -132,7 +132,7 @@ void StreamDriver::dispatch(uint32_t kind) {
         } else if (!hasVideo() && (kind == P2P_WAIT_PRESENT || kind == P2P_WAIT_SESSION)) {
             publishIfChanged();
         }
-        if (kind == P2P_WAIT_SESSION) emit uiCommandsReady();
+        if (kind == P2P_WAIT_SESSION) publishPluginEvents();
     }
     syncWaits();
 }
@@ -154,6 +154,16 @@ void StreamDriver::publishIfChanged() {
     publishSnapshot(false);
 }
 
+void StreamDriver::publishPluginEvents() {
+    if (!handle()) return;
+    p2p_stream_notice_v1 notice{};
+    while (p2p_stream_poll_notice(handle(), &notice) == P2P_OK) {
+        emit noticeReceived(notice.level, notice.toast != 0, QString::fromUtf8(notice.source),
+            QString::fromUtf8(notice.text), QString::fromUtf8(notice.detail));
+    }
+    emit uiCommandsReady();
+}
+
 void StreamDriver::publishSnapshot(bool force) {
     if (!handle()) return;
     p2p_stream_snapshot_v2 snapshot{};
@@ -163,10 +173,9 @@ void StreamDriver::publishSnapshot(bool force) {
     }
     const bool input_ready = snapshot.input_ready != 0;
     const auto status = snapshot.status ? QString::fromUtf8(snapshot.status) : QString{};
-    const auto notice = snapshot.plugin_notice ? QString::fromUtf8(snapshot.plugin_notice) : QString{};
     if (!force && snapshot.state == state_ && input_ready == input_ready_
         && snapshot.width == width_ && snapshot.height == height_
-        && status == status_ && notice == notice_) {
+        && status == status_) {
         return;
     }
     state_ = snapshot.state;
@@ -174,7 +183,6 @@ void StreamDriver::publishSnapshot(bool force) {
     width_ = snapshot.width;
     height_ = snapshot.height;
     status_ = status;
-    notice_ = notice;
 #if defined(Q_OS_WIN)
     runWhile(cursor_, input_ready_);
     runWhile(heartbeat_, input_ready_);

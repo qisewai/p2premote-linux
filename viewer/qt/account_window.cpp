@@ -1,6 +1,7 @@
 #include "account_window.h"
 #include "app_settings.h"
 #include "app_theme.h"
+#include "event_log.h"
 #include "frameless_chrome.h"
 #include "settings_dialog.h"
 #include "single_instance.h"
@@ -522,6 +523,11 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     settings_btn->setFocusPolicy(Qt::NoFocus);
     connect(settings_btn, &QPushButton::clicked, this, &AccountWindow::openSettings);
     footer_layout->addWidget(settings_btn);
+    auto* log_btn = new QPushButton(QStringLiteral("运行日志"), footer);
+    log_btn->setObjectName(QStringLiteral("sidebarFooterBtn"));
+    log_btn->setFocusPolicy(Qt::NoFocus);
+    connect(log_btn, &QPushButton::clicked, this, &showEventLog);
+    footer_layout->addWidget(log_btn);
     root->addWidget(footer);
 
     connect(cloud_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
@@ -620,7 +626,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
             ++service_status_generation_;
             setStatus(QStringLiteral("被控服务已更新。"));
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         refreshServiceStatus();
     });
@@ -745,7 +751,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
         if (service_info_.installed) {
             QString error;
             if (!installOrUpdateHostService(HostConfigUpdate::monitor, false, false, &error)) {
-                setStatus(error);
+                setHostServiceError(error, false);
             } else {
                 setStatus(QStringLiteral("系统服务已切换共享显示器。"));
             }
@@ -1385,6 +1391,11 @@ void AccountWindow::setStatus(const QString& text, bool persistent) {
     else status_clear_timer_.stop();
 }
 
+void AccountWindow::setHostServiceError(const QString& text, bool persistent) {
+    EventLog::instance().append(EventLevel::error, {}, QStringLiteral("被控服务"), text);
+    setStatus(text, persistent);
+}
+
 void AccountWindow::showLoginPopup() {
     if (!login_popup_ || !account_btn_) return;
     if (login_popup_status_ && request_ == Request::none) login_popup_status_->hide();
@@ -1786,7 +1797,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
     if (!enabled) {
         setStatus(QStringLiteral("正在停止并移除被控系统服务（请在弹出的 UAC 窗口确认）…"));
         if (!HostServiceAdapter::configureSync(HostConfigUpdate::install, false, {}, &error)) {
-            setStatus(error, true);
+            setHostServiceError(error);
             updateControls();
             return;
         }
@@ -1798,7 +1809,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
 
     const bool has_cloud = active_credentials_ && p2p_account_device_id_v2(account_.get()) != nullptr;
     if (!installOrUpdateHostService(HostConfigUpdate::install, false, has_cloud, &error)) {
-        setStatus(error, true);
+        setHostServiceError(error);
         updateControls();
         return;
     }
@@ -1850,7 +1861,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
                     : QStringLiteral("已安装并启动被控系统服务。"));
             }
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         updateControls();
         refreshServiceStatus();
@@ -1878,7 +1889,7 @@ void AccountWindow::setUnattendedEnabled(bool enabled) {
                 ? QStringLiteral("已开启无人值守模式（退出软件或开机登录界面仍允许被控）。")
                 : QStringLiteral("已关闭无人值守模式（退出软件后被控服务将自动休眠断网）。"));
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         updateControls();
         refreshServiceStatus();
@@ -1900,7 +1911,7 @@ void AccountWindow::setHardwareEncodingEnabled(bool enabled) {
             service_info_.hardware_encoding = enabled;
             setStatus(QStringLiteral("编码设置已保存，将在下一次被控连接时生效。"));
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         updateControls();
         refreshServiceStatus();
@@ -1965,7 +1976,7 @@ void AccountWindow::setLanAllowEnabled(bool enabled) {
     }
     QString error;
     if (!installOrUpdateHostService(HostConfigUpdate::lan, enabled, false, &error)) {
-        setStatus(error, true);
+        setHostServiceError(error);
         updateControls();
         return;
     }
@@ -1982,7 +1993,7 @@ void AccountWindow::startLanHostFromCli(const QString& code, std::uint16_t port)
     QString error;
     if (!installOrUpdateHostService(service_info_.installed ? HostConfigUpdate::lan : HostConfigUpdate::install,
             true, has_cloud, &error)) {
-        setStatus(error, true);
+        setHostServiceError(error);
     }
 }
 #endif
@@ -2295,7 +2306,7 @@ void AccountWindow::changeLinuxHostService(bool enabled, QString code) {
             }
             setStatus(enabled ? QStringLiteral("已开启局域网直连。") : QStringLiteral("已关闭局域网直连。"));
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         updateLocalPage();
         refreshServiceStatus();
@@ -3056,7 +3067,7 @@ void AccountWindow::syncCloudHostIfEnabled(bool enable_cloud, std::function<void
         refreshServiceStatus();
         updateControls();
     }
-    if (!ok && !error.isEmpty()) setStatus(error, true);
+    if (!ok && !error.isEmpty()) setHostServiceError(error);
     if (completed) completed(ok);
 }
 #else
@@ -3103,7 +3114,7 @@ void AccountWindow::changeLinuxCloudReceiving(bool enabled, std::function<void(b
             service_info_.status = enabled ? QStringLiteral("正在连接云端服务器…") : QString{};
             setStatus(enabled ? QStringLiteral("已启用开机云端接收") : QStringLiteral("已停止云端接收"));
         } else {
-            setStatus(error, true);
+            setHostServiceError(error);
         }
         updateControls();
         refreshServiceStatus();

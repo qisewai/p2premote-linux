@@ -1,5 +1,6 @@
 #include "port_forward_dialog.h"
 #include "app_theme.h"
+#include "event_log.h"
 #include "stream_driver.h"
 #include "tool_connection_progress.h"
 
@@ -53,7 +54,7 @@ PortForwardDialog::PortForwardDialog(StreamDriver* driver, const QString& device
     : FramelessDialog(
           QStringLiteral("端口转发 · %1").arg(device_name.isEmpty() ? QStringLiteral("远程主机") : device_name),
           false, parent),
-      driver_(driver) {
+      driver_(driver), device_name_(device_name) {
     setAttribute(Qt::WA_DeleteOnClose);
     setObjectName(QStringLiteral("settingsDialog"));
     setMinimumSize(600, 320);
@@ -240,6 +241,7 @@ void PortForwardDialog::showFeedback(const QString& text, bool error) {
         feedback_label_->setVisible(false);
         return;
     }
+    if (error) EventLog::instance().append(EventLevel::error, device_name_, QStringLiteral("端口转发"), text);
     const auto& palette = AppTheme::current();
     feedback_label_->setStyleSheet(QStringLiteral("color: %1;").arg(error ? palette.danger : palette.text_secondary));
     feedback_label_->setText(text);
@@ -247,6 +249,7 @@ void PortForwardDialog::showFeedback(const QString& text, bool error) {
 }
 
 void PortForwardDialog::showEditorError(const QString& error) {
+    EventLog::instance().append(EventLevel::error, device_name_, QStringLiteral("端口转发"), error);
     editor_error_->setStyleSheet(QStringLiteral("color: %1;").arg(AppTheme::current().danger));
     editor_error_->setText(error);
     editor_error_->show();
@@ -426,6 +429,13 @@ void PortForwardDialog::refresh() {
     if (rows == cached_rules_) {
         updateActionButtons();
         return;
+    }
+    for (const auto& row : rows) {
+        if (row.last_error.isEmpty()) continue;
+        const auto previous = std::ranges::find(cached_rules_, row.id, &RuleRow::id);
+        if (previous == cached_rules_.end() || previous->last_error != row.last_error) {
+            EventLog::instance().append(EventLevel::error, device_name_, QStringLiteral("端口转发"), row.last_error);
+        }
     }
 
     std::uint32_t target_select_id = pending_select_id_;
