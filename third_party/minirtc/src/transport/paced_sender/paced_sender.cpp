@@ -427,12 +427,13 @@ void PacedSender::MaybeProcessPackets(
   // schedule a new one. Previous in flight task will be retired.
   if (next_process_time_.IsMinusInfinity() ||
       next_process_time_ > next_send_time) {
+    const auto delay = task_queue_pacer_->UsesHighResolutionTimer()
+                           ? time_to_next_process
+                           : time_to_next_process.RoundUpTo(
+                                 webrtc::TimeDelta::Millis(1));
     if (task_queue_pacer_->PostDelayedHighPrecisionTask(
             [this, next_send_time]() { MaybeProcessPackets(next_send_time); },
-            std::chrono::microseconds(time_to_next_process
-                                          .RoundUpTo(
-                                              webrtc::TimeDelta::Millis(1))
-                                          .us()))) {
+            std::chrono::microseconds(delay.us()))) {
       next_process_time_ = next_send_time;
     } else {
       LOG_WARN("Pacer process task rejected: task queue is stopped");

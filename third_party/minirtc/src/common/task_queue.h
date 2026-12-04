@@ -1,6 +1,10 @@
 #ifndef _TASK_QUEUE_H_
 #define _TASK_QUEUE_H_
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -10,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <ratio>
 #include <string>
 #include <thread>
 #include <vector>
@@ -21,11 +26,27 @@ namespace minirtc {
 
 class TaskQueue {
  public:
+  enum class TimerMode { kDefault, kHighResolution };
+
   TaskQueue(std::string task_name, bool log_enabled = false,
-            size_t numThreads = 1)
+            size_t numThreads = 1,
+            [[maybe_unused]] TimerMode timer_mode = TimerMode::kDefault)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
         stop_(false) {
+#if defined(_WIN32)
+    // A single worker owns the timer. Older Windows versions use the
+    // condition-variable wait if the high-resolution timer is unavailable.
+    if (numThreads == 1 && timer_mode == TimerMode::kHighResolution) {
+      timer_.reset(CreateWaitableTimerExW(
+          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+          TIMER_MODIFY_STATE | SYNCHRONIZE));
+      if (timer_) {
+        queue_changed_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!queue_changed_) timer_.reset();
+      }
+    }
+#endif
     for (size_t i = 0; i < numThreads; ++i) {
       workers_.emplace_back([this]() { this->WorkerThread(); });
     }
@@ -38,6 +59,14 @@ class TaskQueue {
   }
 
   bool IsCurrent() const { return current_queue_ == this; }
+
+  bool UsesHighResolutionTimer() const {
+#if defined(_WIN32)
+    return static_cast<bool>(timer_);
+#else
+    return false;
+#endif
+  }
 
   bool PostDelayedTask(AnyInvocable<void()> task, int delay_ms) {
     auto delay = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -60,6 +89,7 @@ class TaskQueue {
       std::unique_lock<std::mutex> lock(mutex_);
       taskQueue_.swap(cleared_tasks);
     }
+    SignalTimerWaiter();
     cond_var_.notify_all();
   }
 
@@ -68,6 +98,7 @@ class TaskQueue {
       std::unique_lock<std::mutex> lock(mutex_);
       stop_ = true;
     }
+    SignalTimerWaiter();
     cond_var_.notify_all();
     for (std::thread& worker : workers_) {
       if (worker.joinable()) {
@@ -78,6 +109,41 @@ class TaskQueue {
   }
 
  private:
+  void SignalTimerWaiter() {
+#if defined(_WIN32)
+    if (queue_changed_) SetEvent(queue_changed_.get());
+#endif
+  }
+
+  void WaitForTaskTime(std::unique_lock<std::mutex>& lock,
+                       std::chrono::steady_clock::time_point due) {
+#if defined(_WIN32)
+    if (timer_) {
+      using TimerTicks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+      const auto delay = std::chrono::ceil<TimerTicks>(
+          due - std::chrono::steady_clock::now());
+      if (delay <= TimerTicks::zero()) return;
+
+      LARGE_INTEGER relative_time{};
+      relative_time.QuadPart = -delay.count();
+      if (SetWaitableTimer(timer_.get(), &relative_time, 0, nullptr, nullptr,
+                           FALSE)) {
+        // The event interrupts the wait when an earlier task arrives or the
+        // queue is cleared or stopped.
+        const HANDLE handles[] = {queue_changed_.get(), timer_.get()};
+        lock.unlock();
+        const auto result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        lock.lock();
+        if (result != WAIT_FAILED || stop_ || taskQueue_.empty() ||
+            taskQueue_.top().execute_time != due) {
+          return;
+        }
+      }
+    }
+#endif
+    cond_var_.wait_until(lock, due);
+  }
+
   bool PostDelayedTaskAt(
       AnyInvocable<void()> task,
       std::chrono::steady_clock::time_point execute_time) {
@@ -93,6 +159,7 @@ class TaskQueue {
       taskQueue_.emplace(execute_time, next_sequence_id_++, std::move(task));
     }
     if (notify) {
+      SignalTimerWaiter();
       cond_var_.notify_one();
     }
     return true;
@@ -149,7 +216,8 @@ class TaskQueue {
           auto execute_time = top.execute_time;
 
           if (execute_time > now) {
-            cond_var_.wait_until(lock, execute_time);
+            if (stop_) return;
+            WaitForTaskTime(lock, execute_time);
             if (stop_) return;
             continue;
           }
@@ -197,6 +265,12 @@ class TaskQueue {
   std::condition_variable cond_var_;
   bool stop_;
   uint64_t next_sequence_id_ = 0;
+
+#if defined(_WIN32)
+  std::unique_ptr<void, decltype(&CloseHandle)> timer_{nullptr, &CloseHandle};
+  std::unique_ptr<void, decltype(&CloseHandle)> queue_changed_{nullptr,
+                                                               &CloseHandle};
+#endif
 
   inline static thread_local const TaskQueue* current_queue_ = nullptr;
 };

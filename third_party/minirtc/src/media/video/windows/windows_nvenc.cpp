@@ -64,7 +64,7 @@ public:
         }
         if (bitrate == bitrate_) return 0;
         auto candidate = encoder_config_;
-        SetMotionRate(candidate.rcParams, bitrate);
+        SetRate(candidate.rcParams, bitrate);
         if (!Reconfigure(candidate)) return -1;
         bitrate_ = bitrate;
         encoder_config_ = candidate;
@@ -112,31 +112,12 @@ private:
         return config_.max_bitrate > 0 ? config_.max_bitrate : kDefaultMaxEncoderBitrateBps;
     }
 
-    void SetMotionRate(NV_ENC_RC_PARAMS& rc, int bitrate) const {
-        rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-        rc.averageBitRate = bitrate;
-        rc.maxBitRate = DesktopVideoProfile::PeakBitrateBps(bitrate, MaxBitrate());
-        const auto initial_buffer_bits = DesktopVideoProfile::VbvBufferBits(bitrate);
-        // NVENC's rate control advances at the configured frame rate. A sparse
-        // desktop can carry keyframe pressure into the next scrolling burst.
-        // Allow one second of VBV capacity at higher rates while keeping the
-        // startup fullness appropriate for a low-latency first picture.
-        rc.vbvBufferSize = bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
-            ? bitrate : initial_buffer_bits;
-        rc.vbvInitialDelay = initial_buffer_bits;
-        rc.enableMinQP = 1;
-        rc.minQP = {12, 14, 12};
-        if (bitrate >= 16'000'000) {
-            rc.enableMaxQP = 1;
-            rc.maxQP = {30, 32, 30};
-        } else if (bitrate >= 8'000'000) {
-            rc.enableMaxQP = 1;
-            rc.maxQP = {34, 36, 34};
-        } else if (bitrate >= 4'000'000) {
-            rc.enableMaxQP = 1;
-            rc.maxQP = {38, 40, 38};
-        } else {
-            rc.enableMaxQP = 0;
+    void SetRate(NV_ENC_RC_PARAMS& rc, int bitrate) const {
+        rc.averageBitRate = static_cast<uint32_t>(bitrate);
+        // Use one frame's bit budget to limit bursts when desktop content changes.
+        if (custom_vbv_) {
+            rc.vbvBufferSize = std::max(1u, rc.averageBitRate / init_.frameRateNum);
+            rc.vbvInitialDelay = std::min(rc.vbvInitialDelay, rc.vbvBufferSize);
         }
     }
 
@@ -151,13 +132,23 @@ private:
         NV_ENC_PRESET_CONFIG preset{};
         preset.version = NV_ENC_PRESET_CONFIG_VER;
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
-        const auto tuning = NV_ENC_TUNING_INFO_LOW_LATENCY;
+        const auto tuning = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        const auto preset_guid = NV_ENC_PRESET_P1_GUID;
         if (!Check(api_.nvEncGetEncodePresetConfigEx(session_, NV_ENC_CODEC_H264_GUID,
-            NV_ENC_PRESET_P5_GUID, tuning, &preset), "get H.264 preset")) return false;
+            preset_guid, tuning, &preset), "get H.264 preset")) return false;
+
+        NV_ENC_CAPS_PARAM caps{};
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE;
+        int supported{};
+        const auto caps_result = api_.nvEncGetEncodeCaps(session_, NV_ENC_CODEC_H264_GUID, &caps, &supported);
+        custom_vbv_ = caps_result == NV_ENC_SUCCESS && supported != 0;
 
         encoder_config_ = preset.presetCfg;
         encoder_config_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
-        encoder_config_.gopLength = config_.key_frame_interval > 0
+        const bool periodic_keyframes = config_.video_content_type != VideoContentType::ScreenContent &&
+            config_.key_frame_interval > 0;
+        encoder_config_.gopLength = periodic_keyframes
             ? static_cast<uint32_t>(config_.key_frame_interval) : NVENC_INFINITE_GOPLENGTH;
         encoder_config_.frameIntervalP = 1;
         auto& h264 = encoder_config_.encodeCodecConfig.h264Config;
@@ -180,20 +171,22 @@ private:
         vui.bitstreamRestrictionFlag = 1;
 
         auto& rc = encoder_config_.rcParams;
-        SetMotionRate(rc, bitrate_);
+        rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        rc.lowDelayKeyFrameScale = custom_vbv_ ? 1 : 0;
+        rc.enableMinQP = rc.enableMaxQP = 0;
+        if (!custom_vbv_) rc.vbvBufferSize = rc.vbvInitialDelay = 0;
         rc.targetQuality = 0;
         rc.enableLookahead = rc.enableTemporalAQ = rc.enableNonRefP = 0;
         rc.enableInitialRCQP = 0;
         rc.zeroReorderDelay = 1;
-        rc.enableAQ = 1;
-        rc.aqStrength = 8;
+        rc.enableAQ = 0;
         rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         rc.qpMapMode = NV_ENC_QP_MAP_DISABLED;
 
         init_ = {};
         init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init_.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        init_.presetGUID = NV_ENC_PRESET_P5_GUID;
+        init_.presetGUID = preset_guid;
         init_.tuningInfo = tuning;
         init_.encodeWidth = init_.darWidth = width;
         init_.encodeHeight = init_.darHeight = height;
@@ -201,6 +194,7 @@ private:
         init_.frameRateDen = 1;
         init_.enablePTD = 1;
         init_.encodeConfig = &encoder_config_;
+        SetRate(rc, bitrate_);
         if (!Check(api_.nvEncInitializeEncoder(session_, &init_), "initialize H.264")) return false;
 
         const D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT_NV12,
@@ -226,7 +220,8 @@ private:
         previous_capture_us_ = 0;
         force_idr_ = true;
         resolution_.store(static_cast<uint64_t>(width) << 32 | height, std::memory_order_relaxed);
-        LOG_INFO("NVENC desktop encoder opened: {}x{} {} fps", width, height, init_.frameRateNum);
+        LOG_INFO("NVENC desktop encoder opened: {}x{} {} fps, CBR with {} VBV",
+            width, height, init_.frameRateNum, custom_vbv_ ? "single-frame" : "driver-default");
         return true;
     }
 
@@ -334,6 +329,7 @@ private:
     int64_t previous_capture_us_{};
     int bitrate_{};
     bool force_idr_{};
+    bool custom_vbv_{};
 };
 
 } // namespace

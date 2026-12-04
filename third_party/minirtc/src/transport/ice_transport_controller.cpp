@@ -147,7 +147,8 @@ bool IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   }
 
   task_queue_cc_ = std::make_shared<TaskQueue>("congest control");
-  task_queue_pacer_ = std::make_shared<TaskQueue>("pacer");
+  task_queue_pacer_ = std::make_shared<TaskQueue>(
+      "pacer", false, 1, TaskQueue::TimerMode::kHighResolution);
   task_queue_encode_ = std::make_shared<TaskQueueLockFree>("encode");
   task_queue_decode_ = std::make_shared<TaskQueueLockFree>("decode");
   task_queue_trans_fb_ =
