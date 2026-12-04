@@ -421,7 +421,5 @@ if probe_dir and #probe_dir > 0 then
 
     if is_os("windows") then
         includes(path.join(probe_dir, "target.lua"))
-    elseif is_os("linux") then
-        includes(path.join(probe_dir, "openh264-desktop-test.lua"))
     end
 end

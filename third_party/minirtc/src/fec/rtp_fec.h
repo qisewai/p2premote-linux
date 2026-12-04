@@ -20,13 +20,9 @@ namespace minirtc {
 constexpr uint8_t kRsFecPayloadType = 122;
 constexpr size_t kFecMaxMediaPacket = 1148;
 constexpr size_t kFecMaxWirePacket = 1184;  // +16-byte SRTP tag <=1200
-constexpr int64_t kFecWindowMs = 450;
+constexpr int64_t kFecWindowMs = 150;
 constexpr size_t kFecMaxSources = 16;
-constexpr size_t kKeyframeFecMaxSources = 8;
 constexpr size_t kFecMaxRepairs = 4;
-constexpr size_t kMaxKeyframeRepairsPerFrame = 24;
-constexpr int64_t kDeltaFecFlushMs = 50;
-constexpr int64_t kKeyframeFecFlushMs = 120;
 constexpr size_t kFecHeaderSize = 16;
 constexpr char kFecSdpAttribute[] = "a=x-minirtc-fec:rs-v1 122";
 
@@ -52,11 +48,7 @@ class RtpFecSender {
   void SetProtection(const FecProtectionConfig& config, int64_t now_ms);
   FecSymbols FlushExpired(uint32_t repair_ssrc, int64_t now_ms);
   int64_t PendingSinceMs() const { return pending_.empty() ? -1 : first_ms_; }
-  int64_t FlushDelayMs(int64_t now_ms) const;
   int64_t RepairDeadlineMs() const { return repair_deadline_ms_; }
-  const std::vector<bool>& LastRepairKeyframeFlags() const {
-    return last_repair_keyframe_flags_;
-  }
   void Reset();
   const FecTransportStats& Stats() const { return stats_; }
 
@@ -64,15 +56,12 @@ class RtpFecSender {
   FecSymbols Flush(uint32_t repair_ssrc, int64_t now_ms);
   FecSymbols pending_;
   FecSymbols source_scratch_, repair_scratch_;
-  std::vector<bool> last_repair_keyframe_flags_;
   int64_t first_ms_ = 0;
   double credit_bytes_ = 0;
   FecProtectionConfig config_;
   FecProtectionConfig block_config_;
   FecRateBudget rate_budget_;
   bool keyframe_ = false;
-  uint32_t keyframe_repair_ts_ = 0;
-  size_t keyframe_repairs_for_ts_ = 0;
   int64_t last_packet_ms_ = -1, repair_deadline_ms_ = -1;
   FecTransportStats stats_;
 };

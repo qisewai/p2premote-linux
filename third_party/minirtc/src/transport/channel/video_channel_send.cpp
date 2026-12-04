@@ -26,9 +26,7 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
                                      FecSymbols repairs) {
   auto pacer = state->pacer.lock();
   if (!pacer || !state->active.load()) return;
-  const auto& keyframe_flags = state->sender.LastRepairKeyframeFlags();
-  for (size_t i = 0; i < repairs.size(); ++i) {
-    auto& bytes = repairs[i];
+  for (auto& bytes : repairs) {
     auto repair = std::make_unique<webrtc::RtpPacketToSend>();
     if (!repair->Build(bytes.data(), static_cast<uint32_t>(bytes.size()))) continue;
     repair->set_packet_type(webrtc::RtpPacketMediaType::kForwardErrorCorrection);
@@ -37,18 +35,17 @@ void VideoChannelSend::EnqueueRepairs(const std::shared_ptr<FecSendState>& state
     repair->set_stream_name(state->channel);
     repair->set_allow_retransmission(false);
     repair->set_fec_protect_packet(false);
-    repair->set_fec_keyframe_priority(i < keyframe_flags.size() && keyframe_flags[i]);
     pacer->EnqueueRtpPacket(std::move(repair));
   }
 }
 
 void VideoChannelSend::ScheduleFecFlush(const std::shared_ptr<FecSendState>& state) {
   if (state->timer_pending || !state->active.load()) return;
-  const int64_t delay_ms = state->sender.FlushDelayMs(state->clock->CurrentTimeMs());
+  const int64_t since = state->sender.PendingSinceMs();
   auto pacer = state->pacer.lock();
-  if (delay_ms < 0 || !pacer) return;
+  if (since < 0 || !pacer) return;
   state->timer_pending = true;
-  const int delay = static_cast<int>(delay_ms);
+  const int delay = int(std::max<int64_t>(1, since + 20 - state->clock->CurrentTimeMs()));
   // The task owns only FEC state, never the channel. Destroy cancels via active.
   if (!pacer->PostFecTask([state] {
         state->timer_pending = false;
@@ -152,13 +149,6 @@ void VideoChannelSend::OnSentRtpPacket(
     return;
   }
 
-  const bool new_reference = packet->packet_type() == webrtc::RtpPacketMediaType::kVideo &&
-      packet->is_key_frame() && packet->is_first_packet_of_frame();
-  if (new_reference && rtx_enabled_ && paced_sender_) {
-    // Older repairs compete with the reference that supersedes them.
-    paced_sender_->RemovePacketsForSsrc(rtx_ssrc_);
-  }
-
   // The pacer callback has assigned the final sequence number and send-time
   // extension, and the media datagram has been sent successfully. Protect these
   // exact plaintext bytes, then enqueue repairs through the same pacer/SRTP
@@ -172,12 +162,11 @@ void VideoChannelSend::OnSentRtpPacket(
     const int64_t now_ms = clock_->CurrentTimeMs();
     if (now_ms - last_fec_stats_ms_ >= 5000) {
       const auto& stats = fec_state_->sender.Stats();
-      LOG_INFO(
+      LOG_DEBUG(
           "FEC send: channel={} source={} repair={} budget_skips={} "
-          "expired_blocks={} rejected={} codec_errors={}",
+          "rejected={} codec_errors={}",
           channel_name_, stats.source_packets, stats.repair_packets,
-          stats.budget_skips, stats.expired_blocks, stats.rejected_packets,
-          stats.codec_errors);
+          stats.budget_skips, stats.rejected_packets, stats.codec_errors);
       last_fec_stats_ms_ = now_ms;
     }
     EnqueueRepairs(fec_state_, std::move(repairs));
@@ -188,8 +177,7 @@ void VideoChannelSend::OnSentRtpPacket(
   if (!task_queue_history_ || history_shutdown_.load()) {
     return;
   }
-  task_queue_history_->PostTask([this, new_reference, packet = std::move(packet)]() mutable {
-    if (new_reference) rtp_packet_history_.Clear();
+  task_queue_history_->PostTask([this, packet = std::move(packet)]() mutable {
     if (packet->retransmitted_sequence_number()) {
       rtp_packet_history_.MarkPacketAsSent(
           packet->retransmitted_sequence_number().value());
@@ -419,12 +407,11 @@ int VideoChannelSend::SendVideo(const EncodedFrame& encoded_frame) {
     fwrite((unsigned char*)encoded_frame.Buffer(), 1, encoded_frame.Size(),
            file_rtp_sent_);
 #endif
-    if (rtp_packets.empty()) return -1;
-    return paced_sender_->EnqueueRtpPackets(
+    paced_sender_->EnqueueRtpPackets(
         rtp_packets, encoded_frame.CapturedTimestamp(), channel_name_);
   }
 
-  return -1;
+  return 0;
 }
 
 int32_t VideoChannelSend::ReSendPacket(uint16_t packet_id) {

@@ -123,17 +123,9 @@ PacedSender::GeneratePadding(webrtc::DataSize size) {
   return to_send_rtp_packets;
 }
 
-void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill) {
-  RunOrPost([this, burst_interval, incremental_refill] {
-    pacing_controller_.SetSendBurstInterval(burst_interval, incremental_refill);
-    MaybeScheduleProcessPackets();
-  });
-}
-
-void PacedSender::SetBurstSizeLimit(webrtc::DataSize limit) {
-  RunOrPost([this, limit] {
-    pacing_controller_.SetBurstSizeLimit(limit);
-    MaybeScheduleProcessPackets();
+void PacedSender::SetSendBurstInterval(webrtc::TimeDelta burst_interval) {
+  RunOrPost([this, burst_interval] {
+    pacing_controller_.SetSendBurstInterval(burst_interval);
   });
 }
 
@@ -288,7 +280,7 @@ void PacedSender::EnqueuePacketOnQueue(
 void PacedSender::RemovePacketsForSsrc(uint32_t ssrc) {
   RunOrPost([this, ssrc] {
     pacing_controller_.RemovePacketsForSsrc(ssrc);
-    MaybeScheduleProcessPackets();
+    MaybeProcessPackets(webrtc::Timestamp::MinusInfinity());
   });
 }
 
@@ -328,11 +320,6 @@ void PacedSender::SetQueueTimeLimit(webrtc::TimeDelta limit) {
 
 webrtc::TimeDelta PacedSender::ExpectedQueueTime() const {
   return GetStats().expected_queue_time;
-}
-
-webrtc::DataSize PacedSender::MediaSendBudget(webrtc::TimeDelta window) const {
-  const auto stats = GetStats();
-  return stats.media_pacing.BytesAvailable(clock_->CurrentTime(), window, stats.queue_size);
 }
 
 webrtc::DataSize PacedSender::QueueSizeData() const {
@@ -442,7 +429,10 @@ void PacedSender::MaybeProcessPackets(
       next_process_time_ > next_send_time) {
     if (task_queue_pacer_->PostDelayedHighPrecisionTask(
             [this, next_send_time]() { MaybeProcessPackets(next_send_time); },
-            std::chrono::microseconds(time_to_next_process.us()))) {
+            std::chrono::microseconds(time_to_next_process
+                                          .RoundUpTo(
+                                              webrtc::TimeDelta::Millis(1))
+                                          .us()))) {
       next_process_time_ = next_send_time;
     } else {
       LOG_WARN("Pacer process task rejected: task queue is stopped");
@@ -457,7 +447,6 @@ void PacedSender::UpdateStats() {
   new_stats.oldest_packet_enqueue_time =
       pacing_controller_.OldestPacketEnqueueTime();
   new_stats.queue_size = pacing_controller_.QueueSizeData();
-  new_stats.media_pacing = pacing_controller_.GetMediaPacingState();
   OnStatsUpdated(new_stats);
 }
 

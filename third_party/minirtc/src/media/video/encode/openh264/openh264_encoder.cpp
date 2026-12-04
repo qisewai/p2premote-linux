@@ -1,9 +1,7 @@
 #include "openh264_encoder.h"
 
 #include <chrono>
-#include <utility>
 
-#include "bitrate_limits.h"
 #include "libyuv.h"
 #include "log.h"
 
@@ -11,9 +9,6 @@
 // #define SAVE_ENCODED_H264_STREAM
 
 namespace minirtc {
-namespace {
-constexpr int64_t kDesktopSkipRecoveryMs = 150;
-}  // namespace
 
 static void Nv12ToI420(unsigned char* Src_data, int src_width, int src_height,
                        unsigned char* Dst_data) {
@@ -114,26 +109,8 @@ int OpenH264Encoder::InitEncoderParams(int width, int height) {
   encoder_params_.uiIntraPeriod = key_frame_interval_;
   encoder_params_.eSpsPpsIdStrategy = SPS_LISTING;
   encoder_params_.uiMaxNalSize = max_payload_size_;
-  recover_from_frame_skips_ =
-      video_content_type_ == VideoContentType::ScreenContent &&
-      video_degradation_preference_ ==
-          VideoDegradationPreference::MaintainResolution;
-  encoder_params_.iMinQp =
-      recover_from_frame_skips_ ? DesktopVideoProfile::kMinQp : 18;
-  // Give fixed-resolution desktop frames room to fit tighter bit budgets.
-  encoder_params_.iMaxQp =
-      recover_from_frame_skips_ ? DesktopVideoProfile::kMaxQp : 34;
-  if (recover_from_frame_skips_) {
-    encoder_params_.iEntropyCodingModeFlag = 1;
-    encoder_params_.bEnableDenoise = false;
-    encoder_params_.bEnableAdaptiveQuant = true;
-    encoder_params_.sSpatialLayers[0].bVideoSignalTypePresent = true;
-    encoder_params_.sSpatialLayers[0].bFullRange = false;
-    encoder_params_.sSpatialLayers[0].bColorDescriptionPresent = true;
-    encoder_params_.sSpatialLayers[0].uiColorPrimaries = CP_BT709;
-    encoder_params_.sSpatialLayers[0].uiTransferCharacteristics = TRC_BT709;
-    encoder_params_.sSpatialLayers[0].uiColorMatrix = CM_BT709;
-  }
+  encoder_params_.iMinQp = 18;
+  encoder_params_.iMaxQp = 34;
   // Threading model: use auto.
   //  0: auto (dynamic imp. internal encoder)
   //  1: single thread (default value)
@@ -185,7 +162,6 @@ int OpenH264Encoder::ResetEncodeResolution(unsigned int width,
   // Restart the GOP so Encode() requests an IDR from the newly initialized
   // encoder, rather than relying on a request made against the old instance.
   seq_ = 0;
-  first_skipped_frame_ms_ = -1;
 
   return 0;
 }
@@ -320,26 +296,7 @@ int OpenH264Encoder::Encode(
   SFrameBSInfo info;
   memset(&info, 0, sizeof(SFrameBSInfo));
 
-  // A large IDR can drive the software rate controller into a long skip run.
-  // Allow one frame after sustained skips. Transport admission still controls
-  // which captured frames reach the encoder and how quickly they are sent.
-  bool enable_frame_skip = false;
-  const bool skip_run_expired =
-      first_skipped_frame_ms_ >= 0 &&
-      raw_frame_.uiTimeStamp - first_skipped_frame_ms_ >= kDesktopSkipRecoveryMs;
-  const bool bypass_frame_skip =
-      skip_run_expired &&
-      openh264_encoder_->SetOption(ENCODER_OPTION_RC_FRAME_SKIP,
-                                   &enable_frame_skip) == cmResultSuccess;
-  const int enc_ret = openh264_encoder_->EncodeFrame(&raw_frame_, &info);
-  if (bypass_frame_skip) {
-    enable_frame_skip = true;
-    if (openh264_encoder_->SetOption(ENCODER_OPTION_RC_FRAME_SKIP,
-                                     &enable_frame_skip) != cmResultSuccess) {
-      LOG_ERROR("Failed to restore OpenH264 rate-control frame skipping");
-      return -1;
-    }
-  }
+  int enc_ret = openh264_encoder_->EncodeFrame(&raw_frame_, &info);
   if (enc_ret != 0) {
     LOG_ERROR("OpenH264 frame encoding failed, EncodeFrame returned {}",
               enc_ret);
@@ -353,13 +310,9 @@ int OpenH264Encoder::Encode(
           : VideoFrameType::kVideoFrameDelta;
 
   if (info.eFrameType == videoFrameTypeSkip) {
-    if (recover_from_frame_skips_ && first_skipped_frame_ms_ < 0) {
-      first_skipped_frame_ms_ = raw_frame_.uiTimeStamp;
-    }
     return 0;
   }
 
-  first_skipped_frame_ms_ = -1;
   size_t required_capacity = 0;
   for (int layer = 0; layer < info.iLayerNum; ++layer) {
     const SLayerBSInfo& layerInfo = info.sLayerInfo[layer];

@@ -234,9 +234,7 @@ TransportFeedbackAdapter::ProcessCongestionControlFeedback(
     LOG_WARN("Unexpected feedback ntp time delta {}", ToString(feedback_delta));
     current_offset_ = feedback_receive_time;
   } else {
-    // The receiver's clock can run faster. Its report was sent before we
-    // received it, so bound the mapped time before computing arrival deltas.
-    current_offset_ = std::min(current_offset_ + feedback_delta, feedback_receive_time);
+    current_offset_ += feedback_delta;
   }
 
   int ignored_packets = 0;

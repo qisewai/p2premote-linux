@@ -4,7 +4,6 @@
 
 #include <windows.h>
 
-#include <atomic>
 #include <p2premote/input_state.h>
 #include <chrono>
 #include <condition_variable>
@@ -33,7 +32,6 @@ public:
 
     void Submit(const InputPacket& input) override;
     void Submit(InputCommand command) override;
-    bool DragRecentlyActive() const noexcept;
 
 private:
     struct ScreenMetrics {
@@ -61,7 +59,6 @@ private:
     std::chrono::steady_clock::time_point last_desktop_check_{};
     PressedInput<> pressed_;
     std::optional<InputPacket> latest_move_;
-    std::atomic<ULONGLONG> last_drag_tick_{};
     std::mutex mutex_;
     std::condition_variable_any changed_;
     using PendingInput = std::variant<InputPacket, InputCommand>;

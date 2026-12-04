@@ -114,11 +114,6 @@ DesktopInput::~DesktopInput() {
     worker_.join();
 }
 
-bool DesktopInput::DragRecentlyActive() const noexcept {
-    const auto last = last_drag_tick_.load(std::memory_order_relaxed);
-    return last && GetTickCount64() - last < 64;
-}
-
 void DesktopInput::Submit(const InputPacket& input) {
     {
         const std::lock_guard lock(mutex_);
@@ -284,7 +279,6 @@ void DesktopInput::Apply(const InputPacket& input) {
         const bool injected = position && inject_one(*position);
         if (injected) {
             latest_move_ = input;
-            if (pressed_.Dragging()) last_drag_tick_.store(GetTickCount64(), std::memory_order_relaxed);
         }
         if (trace_) trace_->Pointer(injected ? "input_injected" : "input_injection_failed", input);
         return;
@@ -307,7 +301,6 @@ void DesktopInput::Apply(const InputPacket& input) {
             if (trace_) trace_->Pointer(injected ? "input_injected" : "input_injection_failed", input);
             if (injected && !wheel) {
                 pressed_.buttons.set(input.code, down);
-                if (down) last_drag_tick_.store(GetTickCount64(), std::memory_order_relaxed);
             }
             // Motion can overtake an ordered control on the other channel. Apply
             // the edge at its original position, then catch up in the new button state.
@@ -331,7 +324,6 @@ void DesktopInput::Apply(const InputPacket& input) {
 
 void DesktopInput::Release() {
     latest_move_.reset();
-    last_drag_tick_.store(0, std::memory_order_relaxed);
     pressed_.ReleaseKeys([this](std::uint16_t scan) { return Inject(Key(scan, true)); });
     pressed_.ReleaseButtons([this](std::uint16_t button) { return Inject(Mouse(button_up[button])); });
 }

@@ -570,8 +570,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     // and outstanding exchanges from the previous path, even for P2P -> P2P.
     receiver_rtt_.Reset();
     ice_transport_controller_->ResetTransportClockOffset();
-    ice_transport_controller_->SetRelayPath(traversal_type_ == TraversalType::TRelay,
-                                            host && udp && remote->transport == NICE_CANDIDATE_TRANSPORT_UDP);
+    ice_transport_controller_->SetRelayPath(traversal_type_ == TraversalType::TRelay);
   }
   using Path = MiniRtcNetTrafficStats::Path;
   const auto path = traversal_type_ == TraversalType::TRelay ? Path::Relay :
@@ -857,7 +856,7 @@ bool IceTransport::HandleFir(const RtcpCommonHeader& rtcp_block,
 
   if (ice_transport_controller_) {
     for (const auto& request : fir.requests()) {
-      ice_transport_controller_->OnRemoteFir(request.ssrc, fir.sender_ssrc(), request.seq_nr);
+      ice_transport_controller_->FullIntraRequest(request.ssrc);
     }
     return true;
   }
@@ -1787,8 +1786,7 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
 }
 
 int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                                 const std::string& stream_name,
-                                 bool desktop_repeat) {
+                                 const std::string& stream_name) {
   if (!component_state_tracker_.IsUsable()) {
     const NiceComponentState state = state_.load();
     LOG_ERROR("Ice is not connected, state = [{}]",
@@ -1797,7 +1795,7 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   }
 
   if (ice_transport_controller_) {
-    return ice_transport_controller_->SendVideo(video_frame, stream_name, desktop_repeat);
+    return ice_transport_controller_->SendVideo(video_frame, stream_name);
   }
 
   return -1;

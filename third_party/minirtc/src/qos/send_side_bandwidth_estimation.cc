@@ -43,7 +43,7 @@ constexpr TimeDelta kRtcEventLogPeriod = TimeDelta::Millis(5000);
 constexpr TimeDelta kMaxRtcpFeedbackInterval = TimeDelta::Millis(5000);
 
 constexpr float kDefaultLowLossThreshold = 0.02f;
-constexpr float kDefaultHighLossThreshold = 0.05f;
+constexpr float kDefaultHighLossThreshold = 0.1f;
 constexpr DataRate kDefaultBitrateThreshold = DataRate::Zero();
 
 struct UmaRampUpMetric {
@@ -165,9 +165,7 @@ SendSideBandwidthEstimation::SendSideBandwidthEstimation()
       high_loss_threshold_(kDefaultHighLossThreshold),
       bitrate_threshold_(kDefaultBitrateThreshold),
       loss_based_state_(LossBasedState::kDelayBasedEstimate),
-      disable_receiver_limit_caps_only_(false),
-      last_delay_detector_state_(BandwidthUsage::kBwNormal),
-      last_overuse_time_(Timestamp::MinusInfinity()) {
+      disable_receiver_limit_caps_only_(false) {
   // rtt_backoff_ =
 }
 
@@ -194,9 +192,6 @@ void SendSideBandwidthEstimation::OnRouteChange() {
   bitrate_at_2_seconds_ = DataRate::Zero();
   uma_update_state_ = kNoUpdate;
   uma_rtt_state_ = kNoUpdate;
-  last_delay_detector_state_ = BandwidthUsage::kBwNormal;
-  last_overuse_time_ = Timestamp::MinusInfinity();
-  rtt_window_.clear();
 }
 
 void SendSideBandwidthEstimation::SetBitrates(
@@ -280,39 +275,8 @@ void SendSideBandwidthEstimation::SetAcknowledgedRate(
 
 void SendSideBandwidthEstimation::UpdateLossBasedEstimator(
     const TransportPacketsFeedback& report,
-    BandwidthUsage delay_detector_state,
-    std::optional<DataRate> /* probe_bitrate */, bool in_alr) {
-  last_delay_detector_state_ = delay_detector_state;
-  if (delay_detector_state == BandwidthUsage::kBwOverusing) {
-    last_overuse_time_ = report.feedback_time;
-  }
-}
-
-bool SendSideBandwidthEstimation::IsDelayCongested(Timestamp at_time) const {
-  if (last_delay_detector_state_ == BandwidthUsage::kBwOverusing) {
-    return true;
-  }
-  if (last_overuse_time_.IsFinite() && at_time.IsFinite() &&
-      at_time >= last_overuse_time_ &&
-      at_time - last_overuse_time_ <= TimeDelta::Millis(1500)) {
-    return true;
-  }
-  if (last_round_trip_time_ > TimeDelta::Zero() && rtt_window_.size() >= 3) {
-    TimeDelta min_rtt = TimeDelta::PlusInfinity();
-    for (const auto& entry : rtt_window_) {
-      if (!at_time.IsFinite() ||
-          (at_time >= entry.first &&
-           at_time - entry.first <= TimeDelta::Seconds(10))) {
-        min_rtt = std::min(min_rtt, entry.second);
-      }
-    }
-    if (min_rtt.IsFinite() &&
-        last_round_trip_time_ - min_rtt >= TimeDelta::Millis(40)) {
-      return true;
-    }
-  }
-  return false;
-}
+    BandwidthUsage /* delay_detector_state */,
+    std::optional<DataRate> /* probe_bitrate */, bool in_alr) {}
 
 void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
                                                     int64_t number_of_packets,
@@ -376,19 +340,7 @@ void SendSideBandwidthEstimation::UpdateUmaStatsPacketsLost(Timestamp at_time,
 void SendSideBandwidthEstimation::UpdateRtt(TimeDelta rtt, Timestamp at_time) {
   // Update RTT if we were able to compute an RTT based on this RTCP.
   // FlexFEC doesn't send RTCP SR, which means we won't be able to compute RTT.
-  if (rtt > TimeDelta::Zero()) {
-    last_round_trip_time_ = rtt;
-    if (at_time.IsFinite()) {
-      if (!rtt_window_.empty() && at_time < rtt_window_.back().first) {
-        rtt_window_.clear();
-      }
-      rtt_window_.emplace_back(at_time, rtt);
-      while (!rtt_window_.empty() &&
-             at_time - rtt_window_.front().first > TimeDelta::Seconds(10)) {
-        rtt_window_.pop_front();
-      }
-    }
-  }
+  if (rtt > TimeDelta::Zero()) last_round_trip_time_ = rtt;
 
   if (!IsInStartPhase(at_time) && uma_rtt_state_ == kNoUpdate) {
     uma_rtt_state_ = kDone;
@@ -445,9 +397,6 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
     // threshold. This is a crude way of handling loss which is uncorrelated
     // to congestion.
     // LOG_WARN("loss: [{}]", loss);
-    const bool delay_congested = IsDelayCongested(at_time);
-    const float effective_high_loss =
-        delay_congested ? high_loss_threshold_ : 0.15f;
     if (current_target_ < bitrate_threshold_ || loss <= low_loss_threshold_) {
       // Loss < 2%: Increase rate by 8% of the min bitrate in the last
       // kBweIncreaseInterval.
@@ -469,19 +418,11 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
       // LOG_WARN("new_bitrate: [{}]", ToString(new_bitrate).c_str());
       UpdateTargetBitrate(new_bitrate, at_time);
       return;
-    } else if (!delay_congested && loss <= 0.12f) {
-      // Random link loss without delay growth or overuse: ramp gently instead
-      // of collapsing to the minimum floor, still bounded by GetUpperLimit().
-      DataRate new_bitrate = DataRate::BitsPerSec(
-          min_bitrate_history_.front().second.bps() * 1.04 + 0.5);
-      new_bitrate += DataRate::BitsPerSec(1000);
-      UpdateTargetBitrate(new_bitrate, at_time);
-      return;
     } else if (current_target_ > bitrate_threshold_) {
-      if (loss <= effective_high_loss) {
-        // Hold the estimate between the low and high loss thresholds.
+      if (loss <= high_loss_threshold_) {
+        // Loss between 2% - 10%: Do nothing.
       } else {
-        // Limit the rate decreases to once a kBweDecreaseInterval
+        // Loss > 10%: Limit the rate decreases to once a kBweDecreaseInterval
         // + rtt.
         if (!has_decreased_since_last_fraction_loss_ &&
             (at_time - time_last_decrease_) >=
@@ -495,16 +436,6 @@ void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {
               (current_target_.bps() *
                static_cast<double>(512 - last_fraction_loss_)) /
               512.0);
-          if (delay_congested) {
-            // When delivery also falls behind, use the acknowledged throughput
-            // to drain the bottleneck. Bound each reduction on sparse feedback.
-            if (acknowledged_rate_ && *acknowledged_rate_ > DataRate::Zero()) {
-              new_bitrate = std::min(new_bitrate, std::max(current_target_ * 0.8,
-                                                          *acknowledged_rate_ * 0.95));
-            }
-          } else {
-            new_bitrate = std::max(new_bitrate, current_target_ * 0.85);
-          }
           has_decreased_since_last_fraction_loss_ = true;
           // LOG_WARN("new_bitrate: [{}]", ToString(new_bitrate).c_str());
           UpdateTargetBitrate(new_bitrate, at_time);

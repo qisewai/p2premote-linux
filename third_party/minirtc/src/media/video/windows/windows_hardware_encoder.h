@@ -19,17 +19,12 @@ inline bool GetEncoderAdapter(ID3D11Device* device, DXGI_ADAPTER_DESC& desc) {
         SUCCEEDED(dxgi->GetAdapter(adapter.put())) && SUCCEEDED(adapter->GetDesc(&desc));
 }
 
-inline bool EnableDesktopReferenceStaging(ID3D11Device* device, const MediaCodecConfig& config) {
-    if (config.video_content_type != VideoContentType::ScreenContent ||
-        config.video_degradation_preference != VideoDegradationPreference::MaintainResolution ||
-        (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) return false;
-
+inline void ProtectEncoderDevice(ID3D11Device* device) {
+    if (device->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) return;
     winrt::com_ptr<ID3D11DeviceContext> context;
     device->GetImmediateContext(context.put());
     const auto protection = context.try_as<ID3D11Multithread>();
-    if (!protection) return false;
-    if (!protection->GetMultithreadProtected()) protection->SetMultithreadProtected(TRUE);
-    return protection->GetMultithreadProtected() != FALSE;
+    if (protection && !protection->GetMultithreadProtected()) protection->SetMultithreadProtected(TRUE);
 }
 
 std::unique_ptr<MediaCodec> CreateWindowsAmfEncoder(std::shared_ptr<SystemClock> clock,

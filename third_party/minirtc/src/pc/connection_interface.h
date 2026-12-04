@@ -92,8 +92,7 @@ class ConnectionInterface {
   virtual int ReleaseAllIceTransmission() = 0;
 
   virtual int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                             const char* stream_id,
-                             bool desktop_repeat = false) = 0;
+                             const char* stream_id) = 0;
   virtual int RequestVideoKeyFrame(const char* stream_id) = 0;
   virtual int RequestAllVideoKeyFrames() = 0;
   // Legacy/web transports do not negotiate desktop live video settings.

@@ -128,9 +128,6 @@ class ProbeController {
       DataRate bitrate, BandwidthLimitedCause bandwidth_limited_cause,
       Timestamp at_time, bool recovery_network_healthy = true);
 
-  std::vector<ProbeClusterConfig> MaybeProbeVideoBudget(
-      DataRate budget, DataRate acknowledged, bool healthy, Timestamp now);
-
   void EnablePeriodicAlrProbing(bool enable);
 
   // Probes are sent periodically every 1s during the first 5s after the network
@@ -210,8 +207,6 @@ class ProbeController {
   };
   std::optional<DropRecovery> pending_drop_recovery_;
   Timestamp drop_recovery_cooldown_ = Timestamp::MinusInfinity();
-  Timestamp last_video_feedback_ = Timestamp::MinusInfinity();
-  Timestamp video_demand_since_ = Timestamp::PlusInfinity();
   bool recovery_network_healthy_ = true;
   Timestamp last_allowed_repeated_initial_probe_ = Timestamp::MinusInfinity();
   BandwidthLimitedCause bandwidth_limited_cause_ =

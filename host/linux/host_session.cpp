@@ -1,7 +1,6 @@
 #include "port_forward_policy.h"
 #include "host_session.h"
 #include "service_support.h"
-#include "video_frame_cadence.h"
 
 #include "minirtc_desktop_video.h"
 #include <p2premote/plugin_protocol.h>
@@ -63,8 +62,6 @@ LinuxHostSession::LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSes
     : config_(std::move(config)),
       cloud_(std::move(cloud)),
       api_(P2PRemoteMiniRtcApi(p2premote::native_minirtc::abi_version)),
-      desktop_repeat_(static_cast<const p2premote::native_minirtc::DesktopRepeatApi*>(
-          P2PRemoteMiniRtcApi(p2premote::native_minirtc::desktop_repeat_api_version))),
       desktop_(std::move(desktop)),
       max_height_(config_.max_height) {
     if (!api_) {
@@ -450,7 +447,6 @@ void LinuxHostSession::SendDesktopAudio(DesktopAudioState state, const char* dat
 
 void LinuxHostSession::CaptureLoop(std::stop_token stop) {
     const auto frame_interval = std::chrono::microseconds(1'000'000 / std::clamp(config_.fps, 5u, 60u));
-    VideoFrameCadence cadence(desktop_repeat_ != nullptr, frame_interval);
     auto last_cursor_poll = std::chrono::steady_clock::now();
     auto last_stats_log = std::chrono::steady_clock::now();
     std::uint64_t frames_sent = 0;
@@ -467,10 +463,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             logged_first_frame = false;
             published_status = "display";
             frames_sent = 0;
-            cadence.Reset();
         }
         if (!connected_.load(std::memory_order_acquire)) {
-            cadence.Reset();
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
@@ -484,7 +478,6 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load()) return false;
             const bool display_lost = desktop_access_.Recheck(state, desktop_->Target(), MonotonicMs());
             if (display_lost) {
-                cadence.Reset();
                 submitted_frame = false;
                 force_cursor_.store(true, std::memory_order_release);
             }
@@ -517,11 +510,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             dst_w &= ~1;
             dst_h &= ~1;
 
-            const auto submission = dst_w >= 64 && dst_h >= 64
-                ? cadence.Next(*frame, dst_w, dst_h, tick_start) : FrameSubmission::skip;
-            const bool converted = submission != FrameSubmission::convert || nv12_.Convert(*frame, dst_w, dst_h);
-            if (!converted) cadence.Reset();
-            if (converted && submission != FrameSubmission::skip) {
+            if (dst_w >= 64 && dst_h >= 64 && nv12_.Convert(*frame, dst_w, dst_h)) {
                 MiniRtcVideoFrame vf{};
                 vf.data = reinterpret_cast<const char*>(nv12_.Pixels().data());
                 vf.size = nv12_.Pixels().size();
@@ -529,33 +518,27 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                 vf.height = static_cast<std::uint32_t>(dst_h);
                 const std::lock_guard lock(peer_mutex_);
                 if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load() &&
-                    desktop_->IsFrameCurrent(*frame)) {
-                    if (cadence.RepeatDue(VideoFrameCadence::Clock::now())) {
-                        const bool queued = desktop_repeat_->send_repeat(peer_, &vf, kVideoStream) == 0;
-                        cadence.Repeated(VideoFrameCadence::Clock::now(), queued);
-                    } else if (cadence.HasPendingCapture() && api_->send_video(peer_, &vf, kVideoStream) == 0) {
-                        cadence.Submitted(VideoFrameCadence::Clock::now());
-                        desktop_->MarkFrameSent(*frame);
-                        submitted_frame = true;
-                        {
-                            const std::lock_guard ilock(input_mutex_);
-                            if (connected_.load(std::memory_order_acquire) &&
-                                desktop_access_.Activate(desktop_->Target())) {
-                                published_status = desktop_access_.ControlEnabled() ? "streaming" : "viewing";
-                                PublishState(published_status);
-                            }
+                    desktop_->IsFrameCurrent(*frame) && api_->send_video(peer_, &vf, kVideoStream) == 0) {
+                    desktop_->MarkFrameSent(*frame);
+                    submitted_frame = true;
+                    {
+                        const std::lock_guard ilock(input_mutex_);
+                        if (connected_.load(std::memory_order_acquire) &&
+                            desktop_access_.Activate(desktop_->Target())) {
+                            published_status = desktop_access_.ControlEnabled() ? "streaming" : "viewing";
+                            PublishState(published_status);
                         }
-                        ++frames_sent;
-                        if (!logged_first_frame) {
-                            logged_first_frame = true;
-                            last_stats_log = tick_start;
-                            std::cout << "[host] first frame submitted: " << dst_w << "x" << dst_h
-                                      << " (" << desktop_->Describe() << ")\n" << std::flush;
-                        } else if (tick_start - last_stats_log >= std::chrono::seconds(10)) {
-                            last_stats_log = tick_start;
-                            std::cout << "[host] streaming: " << frames_sent << " frames submitted, "
-                                      << dst_w << "x" << dst_h << " (" << desktop_->Describe() << ")\n" << std::flush;
-                        }
+                    }
+                    ++frames_sent;
+                    if (!logged_first_frame) {
+                        logged_first_frame = true;
+                        last_stats_log = tick_start;
+                        std::cout << "[host] first frame submitted: " << dst_w << "x" << dst_h
+                                  << " (" << desktop_->Describe() << ")\n" << std::flush;
+                    } else if (tick_start - last_stats_log >= std::chrono::seconds(10)) {
+                        last_stats_log = tick_start;
+                        std::cout << "[host] streaming: " << frames_sent << " frames submitted, "
+                                  << dst_w << "x" << dst_h << " (" << desktop_->Describe() << ")\n" << std::flush;
                     }
                 }
             }
@@ -576,8 +559,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             }
         }
 
-        auto wake = tick_start + frame_interval;
-        if (const auto repeat = cadence.NextWake(); repeat && *repeat > tick_start) wake = std::min(wake, *repeat);
+        const auto wake = tick_start + frame_interval;
         const auto now = std::chrono::steady_clock::now();
         if (wake > now) {
             desktop_->WaitForActivity(std::chrono::ceil<std::chrono::microseconds>(wake - now), stop);

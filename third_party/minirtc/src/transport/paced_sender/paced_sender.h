@@ -77,18 +77,12 @@ class PacedSender : public webrtc::RtpPacketPacer,
     }
     if (packet->packet_type() == webrtc::RtpPacketMediaType::kForwardErrorCorrection) {
       const auto now = clock_->CurrentTime();
-      const bool expired =
-          (packet->fec_deadline() && now >= *packet->fec_deadline()) ||
-          (!packet->fec_deadline() &&
-           now - packet->capture_time() >= webrtc::TimeDelta::Millis(450)) ||
-          now - packet->capture_time() >= webrtc::TimeDelta::Millis(500);
-      const bool enforce_budget = !packet->fec_keyframe_priority();
-      if (expired ||
+      if ((packet->fec_deadline() && now >= *packet->fec_deadline()) ||
+          now - packet->capture_time() >= webrtc::TimeDelta::Millis(150) ||
           (fec_budget_managed_ &&
            (!fec_stream_budgets_.count(packet->Ssrc()) ||
-            (enforce_budget &&
-             (!fec_stream_budgets_.at(packet->Ssrc()).Consume(packet->size() + 64, now.ms()) ||
-              !fec_budget_.Consume(packet->size() + 64, now.ms())))))) {
+            !fec_stream_budgets_.at(packet->Ssrc()).Consume(packet->size() + 64, now.ms()) ||
+            !fec_budget_.Consume(packet->size() + 64, now.ms())))) {
         ++fec_dropped_;
         return;
       }
@@ -126,8 +120,7 @@ class PacedSender : public webrtc::RtpPacketPacer,
   }
 
  public:
-  void SetSendBurstInterval(webrtc::TimeDelta burst_interval, bool incremental_refill = false);
-  void SetBurstSizeLimit(webrtc::DataSize limit);
+  void SetSendBurstInterval(webrtc::TimeDelta burst_interval);
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -192,7 +185,6 @@ class PacedSender : public webrtc::RtpPacketPacer,
   // current packets in the queue, given the current size and bitrate, ignoring
   // priority.
   webrtc::TimeDelta ExpectedQueueTime() const override;
-  webrtc::DataSize MediaSendBudget(webrtc::TimeDelta window) const;
 
   // Set the average upper bound on pacer queuing delay. The pacer may send at
   // a higher rate than what was configured via SetPacingRates() in order to
@@ -210,7 +202,6 @@ class PacedSender : public webrtc::RtpPacketPacer,
     webrtc::Timestamp oldest_packet_enqueue_time;
     webrtc::DataSize queue_size;
     webrtc::TimeDelta expected_queue_time;
-    webrtc::PacingController::MediaPacingState media_pacing;
     std::optional<webrtc::Timestamp> first_sent_packet_time;
   };
   void OnStatsUpdated(const Stats& stats);

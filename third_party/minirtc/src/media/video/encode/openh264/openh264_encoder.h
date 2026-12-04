@@ -72,8 +72,6 @@ class OpenH264Encoder : public MediaCodec {
   std::string nv12_file_name_;
   unsigned char* nv12_data_ = nullptr;
   unsigned int seq_ = 0;
-  bool recover_from_frame_skips_ = false;
-  int64_t first_skipped_frame_ms_ = -1;
 
   // openh264
   ISVCEncoder* openh264_encoder_ = nullptr;

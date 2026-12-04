@@ -110,7 +110,7 @@ class IceTransportController
                                  bool reliable = false);
 
   int SendVideo(const MiniRtcVideoFrame* video_frame,
-                const std::string& channel_name, bool desktop_repeat = false);
+                const std::string& channel_name);
   int SendAudio(const MiniRtcAudioFrame* audio_frame,
                 const std::string& channel_name);
   int SendData(const char* data, size_t size, const std::string& channel_name);
@@ -133,11 +133,11 @@ class IceTransportController
     std::lock_guard<std::mutex> lock(force_i_frame_streams_mutex_);
     force_i_frame_streams_.insert(channel_name);
   }
-  void OnRemoteFir(uint32_t media_ssrc, uint32_t requester_ssrc, uint8_t sequence);
+  void FullIntraRequest(uint32_t media_ssrc);
   void FullIntraRequestAllVideoStreams();
 
   void UpdateNetworkAvaliablity(bool network_available);
-  void SetRelayPath(bool relay_path, bool host_udp_path);
+  void SetRelayPath(bool relay_path);
   MiniRtcVideoSendQueueStats TakeVideoSendQueueStats();
 
   int DecryptIncomingPacket(uint8_t* buffer, int* size, uint32_t* out_ssrc);
@@ -239,34 +239,9 @@ class IceTransportController
     std::optional<int> applied_target_bitrate;
     bool bitrate_update_queued = false;
     FecAdaptationController fec_controller;
-    DesktopLossBudget desktop_loss_budget;
     FecProtectionConfig fec_protection;
     int64_t fec_last_active_ms = -1;
     double rtx_bitrate_ewma = 0;
-    int64_t last_keyframe_encoded_ms = 0;
-    int64_t controlled_reference_source_us = 0;
-    uint64_t controlled_reference_generation = 0;
-    bool remote_fir_pending = false;
-    uint32_t last_fir_requester = 0;
-    uint8_t last_fir_sequence = 0;
-    int64_t last_fir_ms = -1;
-    int64_t settled_link_media_bps = 0;
-    int64_t settled_feedback_ms = -1;
-    size_t last_keyframe_bytes = 0;
-    int64_t desktop_repeat_capacity_bps = 0;
-    int64_t latest_desktop_capture_us = 0;
-    struct DesktopMotionQuality {
-      int64_t start_us = 0;
-      uint64_t generation = 0;
-      float peak_qp = -1.0f;
-      int64_t last_high_qp_us = 0;
-    } desktop_motion;
-    int64_t desktop_repeat_idr_attempted_us = 0;
-    int64_t desktop_send_timestamp_floor_us = 0;
-    float latest_desktop_output_qp = -1.0f;
-    bool desktop_repeat_queued = false;
-    int last_keyframe_width = 0;
-    int last_keyframe_height = 0;
     bool startup_resolution_attempted = false;
     bool startup_keyframe_pending = false;
     int startup_keyframe_retry_count = 0;
@@ -289,18 +264,6 @@ class IceTransportController
     };
     std::optional<KeyframeResolutionRecovery> keyframe_resolution_recovery;
     uint64_t video_settings_generation = 0;
-    struct VideoEncodeJob {
-      RawFrame frame;
-      bool force_i_frame;
-      int target_width;
-      int target_height;
-      uint64_t settings_generation;
-      int64_t queued_at_ms;
-      int64_t desktop_source_us;
-      int64_t repeat_deadline_us;
-    };
-    // Accessed under stream_senders_mutex_ until consumed by the encode task.
-    std::shared_ptr<VideoEncodeJob> pending_native_frame;
     bool initial_resolution_recovery = true;
     bool native_resolution_probe_attempted = false;
     int encode_exceed_count = 0;
@@ -365,8 +328,6 @@ class IceTransportController
     int64_t high_encode_queue_drop_since_ms = 0;
     EncoderQualityStats last_encoder_quality_stats;
     float normalized_qp_ewma = -1.0f;
-    float recent_normalized_qp = -1.0f;
-    float peak_normalized_qp_since_keyframe = -1.0f;
     std::deque<std::pair<int64_t, int>> encode_queue_delay_samples;
     int64_t encode_queue_delay_tracking_started_ms = 0;
     bool encode_queue_delay_window_ready = false;
@@ -453,8 +414,6 @@ class IceTransportController
     void ResetEncoderQualityTracking() {
       last_encoder_quality_stats = {};
       normalized_qp_ewma = -1.0f;
-      recent_normalized_qp = -1.0f;
-      peak_normalized_qp_since_keyframe = -1.0f;
     }
 
     void ResetEncodeQueueDelayTracking() {
@@ -489,22 +448,11 @@ class IceTransportController
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,
                                  int retry_width, int retry_height);
-  int64_t DesktopRepeatMediaBitrate(const StreamContext& context) const;
-  size_t DesktopRepeatReferenceBudget(const StreamContext& context, int64_t deadline_us) const;
-  bool TryDesktopRepeatIdr(const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
-                          const StreamContext::VideoEncodeJob& job);
-  struct StagedDesktopReference;
-  void QueueStagedDesktopReference(std::shared_ptr<StagedDesktopReference> job);
-  bool CanQueueDesktopRepeat(const StreamContext& context) const;
   int OnVideoEncoded(const std::string& channel_name,
                      const std::shared_ptr<StreamContext>& context,
                      int queue_delay_ms, bool measure_encode_delay,
                      const EncodedFrame& encoded_frame,
-                     uint64_t settings_generation, int64_t desktop_source_us,
-                     bool desktop_repeat, int64_t deadline_us = 0,
-                     const DesktopReferenceCommit& commit_reference = {},
-                     std::shared_ptr<MediaCodec> replacement = {},
-                     std::optional<int> replacement_bitrate = std::nullopt);
+                     uint64_t settings_generation);
 
   std::map<std::string, std::shared_ptr<StreamContext>> stream_senders_;
   std::map<std::string, std::shared_ptr<StreamContext>> stream_receivers_;
@@ -552,14 +500,8 @@ class IceTransportController
   std::atomic<bool> media_transport_ready_{false};
   // -1 means ICE has not selected a pair yet, 0 direct, 1 relay.
   std::atomic<int> relay_path_state_{-1};
-  // Path and burst policy are owned by the congestion-control queue.
-  bool host_udp_path_ = false;
-  bool desktop_burst_expanded_ = false;
-  int64_t desktop_burst_path_since_ms_ = -1;
-  int64_t desktop_burst_healthy_since_ms_ = -1;
   std::atomic<int64_t> video_transport_bitrate_bps_{MINIRTC_INIT_BITRATE};
   std::optional<webrtc::NetworkEstimate> video_network_estimate_;
-  std::atomic<float> video_loss_ratio_{0.0f};
   // Physical viewport bound for this peer; guarded by stream_senders_mutex_.
   int video_resolution_width_ = 0;
   int video_resolution_height_ = 0;
@@ -580,10 +522,6 @@ class IceTransportController
   std::shared_ptr<TaskQueue> task_queue_cc_;
   std::shared_ptr<TaskQueue> task_queue_pacer_;
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
-  // Only the encode queue starts staging jobs. Stop it before joining this
-  // worker during teardown.
-  std::unique_ptr<TaskQueueLockFree> task_queue_desktop_reference_;
-  std::weak_ptr<StagedDesktopReference> staged_desktop_reference_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_trans_fb_;
   webrtc::DataSize congestion_window_size_;

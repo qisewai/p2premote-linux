@@ -73,19 +73,9 @@ void RtpFecSender::Reset() {
   pending_.clear();
   source_scratch_.clear();
   repair_scratch_.clear();
-  last_repair_keyframe_flags_.clear();
   credit_bytes_ = 0;
   last_packet_ms_ = -1;
-  repair_deadline_ms_ = -1;
-  keyframe_repair_ts_ = 0;
-  keyframe_repairs_for_ts_ = 0;
   rate_budget_ = FecRateBudget();
-}
-
-int64_t RtpFecSender::FlushDelayMs(int64_t now_ms) const {
-  if (pending_.empty()) return -1;
-  const int64_t flush_ms = keyframe_ ? kKeyframeFecFlushMs : kDeltaFecFlushMs;
-  return std::max<int64_t>(1, first_ms_ + flush_ms - now_ms);
 }
 
 void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_ms) {
@@ -93,16 +83,11 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
   auto next = config;
   next.source_ratio = std::isfinite(next.source_ratio) ?
       std::clamp(next.source_ratio, 0.0, 0.25) : 0;
-  next.keyframe_source_ratio = std::isfinite(next.keyframe_source_ratio) ?
-      std::clamp(next.keyframe_source_ratio, 0.0, 0.50) : 0;
-  next.recovery_window_ms = std::clamp<int64_t>(next.recovery_window_ms, 20, kFecWindowMs);
+  next.recovery_window_ms = std::clamp<int64_t>(next.recovery_window_ms, 20, 150);
   if (config_.source_ratio > 0 && next.source_ratio < config_.source_ratio)
     credit_bytes_ *= next.source_ratio / config_.source_ratio;
-  if ((!next.source_ratio || next.fec_bitrate_bps == 0) &&
-      !(keyframe_ && next.keyframe_source_ratio > 0)) {
+  if (!next.source_ratio || next.fec_bitrate_bps == 0) {
     pending_.clear();
-    credit_bytes_ = 0;
-  } else if (!next.source_ratio || next.fec_bitrate_bps == 0) {
     credit_bytes_ = 0;
   }
   if (next.fec_bitrate_bps >= 0)
@@ -112,9 +97,7 @@ void RtpFecSender::SetProtection(const FecProtectionConfig& config, int64_t now_
 
 FecSymbols RtpFecSender::FlushExpired(uint32_t repair_ssrc, int64_t now_ms) {
   repair_deadline_ms_ = -1;
-  last_repair_keyframe_flags_.clear();
-  const int64_t flush_ms = keyframe_ ? kKeyframeFecFlushMs : kDeltaFecFlushMs;
-  if (pending_.empty() || now_ms - first_ms_ < flush_ms) return {};
+  if (pending_.empty() || now_ms - first_ms_ < 20) return {};
   return Flush(repair_ssrc, now_ms);
 }
 
@@ -123,7 +106,6 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
                                    bool keyframe) {
   FecSymbols result;
   repair_deadline_ms_ = -1;
-  last_repair_keyframe_flags_.clear();
   if (!HeaderSize(p, size) || size > kFecMaxMediaPacket || !repair_ssrc ||
       repair_ssrc == Read32(p + 8)) {
     pending_.clear();
@@ -131,9 +113,7 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     return result;
   }
   ++stats_.source_packets;
-  const bool delta_fec = config_.source_ratio > 0 && config_.fec_bitrate_bps != 0;
-  const bool kf_fec = keyframe && config_.keyframe_source_ratio > 0;
-  if (!delta_fec && !kf_fec) return result;
+  if (!config_.source_ratio || config_.fec_bitrate_bps == 0) return result;
   if (last_packet_ms_ < 0 && config_.fec_bitrate_bps >= 0)
     rate_budget_.SetRate(config_.fec_bitrate_bps, now_ms);
   if (last_packet_ms_ >= 0 &&
@@ -142,16 +122,13 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     pending_.clear();
   }
   last_packet_ms_ = now_ms;
-  if (delta_fec && !keyframe) {
-    credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, 9600.0);
-  }
+  credit_bytes_ = std::min(credit_bytes_ + size * config_.source_ratio, 4800.0);
   if (!pending_.empty()) {
     const auto& last = pending_.back();
-    const int64_t flush_ms = keyframe_ ? kKeyframeFecFlushMs : kDeltaFecFlushMs;
     if (Read32(last.data() + 8) != Read32(p + 8) ||
         Read32(last.data() + 4) != Read32(p + 4) ||
         uint16_t(Read16(last.data() + 2) + 1) != Read16(p + 2) ||
-        now_ms < first_ms_ || now_ms - first_ms_ >= flush_ms) {
+        now_ms < first_ms_ || now_ms - first_ms_ >= 20) {
       result = Flush(repair_ssrc, now_ms);
     }
   }
@@ -161,8 +138,7 @@ FecSymbols RtpFecSender::AddPacket(const uint8_t* p, size_t size,
     keyframe_ = keyframe;
   }
   pending_.emplace_back(p, p + size);
-  const size_t max_sources = keyframe_ ? kKeyframeFecMaxSources : kFecMaxSources;
-  if (pending_.size() >= max_sources || (p[1] & 0x80)) {
+  if (pending_.size() == kFecMaxSources || (p[1] & 0x80)) {
     auto tail = Flush(repair_ssrc, now_ms);
     for (auto& repair : tail) result.push_back(std::move(repair));
   }
@@ -174,7 +150,6 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
   if (pending_.empty()) return packets;
   FecSymbols pending;
   pending.swap(pending_);
-  const bool is_keyframe_block = keyframe_;
   const int64_t deadline = first_ms_ +
       std::min(config_.recovery_window_ms, block_config_.recovery_window_ms);
   if (now_ms >= deadline) {
@@ -190,42 +165,16 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
     ++stats_.budget_skips;
     return packets;
   }
-  const double delta_ratio = std::min(config_.source_ratio, block_config_.source_ratio);
-  const double kf_ratio = std::min(config_.keyframe_source_ratio,
-                                   block_config_.keyframe_source_ratio);
-  size_t repair_count = 0;
-  const bool use_keyframe_budget = is_keyframe_block && kf_ratio > 0;
-  if (use_keyframe_budget) {
-    const double effective_ratio = std::max(delta_ratio, kf_ratio);
-    const uint32_t ts = Read32(pending.front().data() + 4);
-    if (ts != keyframe_repair_ts_) {
-      keyframe_repair_ts_ = ts;
-      keyframe_repairs_for_ts_ = 0;
-    }
-    const size_t remaining =
-        keyframe_repairs_for_ts_ < kMaxKeyframeRepairsPerFrame
-            ? (kMaxKeyframeRepairsPerFrame - keyframe_repairs_for_ts_)
-            : 0;
-    size_t wanted = std::min(
-        kFecMaxRepairs,
-        std::max<size_t>(1, size_t(std::ceil(pending.size() * effective_ratio))));
-    if (pending.size() >= 4 && effective_ratio >= 0.35) {
-      wanted = std::max<size_t>(wanted, 3);
-    }
-    repair_count = std::min(wanted, remaining);
-  } else {
-    const double block_ratio =
-        is_keyframe_block && block_config_.keyframe_priority && delta_ratio > 0
-            ? std::min(0.25, delta_ratio + 0.05)
-            : delta_ratio;
-    repair_count =
-        std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
-                  size_t(credit_bytes_ / (wire_size + 64))});
-    size_t affordable = 0;
-    while (affordable < repair_count && rate_budget_.Consume(wire_size + 64, now_ms))
-      ++affordable;
-    repair_count = affordable;
-  }
+  const double ratio = std::min(config_.source_ratio, block_config_.source_ratio);
+  const double block_ratio = keyframe_ && block_config_.keyframe_priority && ratio > 0
+                                 ? std::min(0.25, ratio + 0.05) : ratio;
+  size_t repair_count =
+      std::min({kFecMaxRepairs, size_t(std::ceil(pending.size() * block_ratio)),
+                size_t(credit_bytes_ / (wire_size + 64))});
+  size_t affordable = 0;
+  while (affordable < repair_count && rate_budget_.Consume(wire_size + 64, now_ms))
+    ++affordable;
+  repair_count = affordable;
   if (!repair_count) {
     ++stats_.budget_skips;
     return packets;
@@ -262,13 +211,8 @@ FecSymbols RtpFecSender::Flush(uint32_t repair_ssrc, int64_t now_ms) {
     std::copy(repairs[i].begin(), repairs[i].end(),
               packet.begin() + header + kFecHeaderSize);
     packets.push_back(std::move(packet));
-    last_repair_keyframe_flags_.push_back(use_keyframe_budget);
   }
-  if (use_keyframe_budget) {
-    keyframe_repairs_for_ts_ += repairs.size();
-  } else {
-    credit_bytes_ -= repairs.size() * (wire_size + 64);
-  }
+  credit_bytes_ -= repairs.size() * (wire_size + 64);
   repair_deadline_ms_ = repair_deadline_ms_ < 0 ? deadline :
                         std::min(repair_deadline_ms_, deadline);
   stats_.repair_packets += repairs.size();

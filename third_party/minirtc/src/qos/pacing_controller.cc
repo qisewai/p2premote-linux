@@ -240,9 +240,8 @@ void PacingController::SetTransportOverhead(DataSize overhead_per_packet) {
   transport_overhead_per_packet_ = overhead_per_packet;
 }
 
-void PacingController::SetSendBurstInterval(TimeDelta burst_interval, bool incremental_refill) {
+void PacingController::SetSendBurstInterval(TimeDelta burst_interval) {
   send_burst_interval_ = burst_interval;
-  incremental_burst_refill_ = incremental_refill;
 }
 
 void PacingController::SetAllowProbeWithoutMediaPacket(bool allow) {
@@ -262,27 +261,6 @@ void PacingController::ClearProbingSendFailure(const char* trigger) {
 
 TimeDelta PacingController::ExpectedQueueTime() const {
   return QueueSizeData() / adjusted_media_rate_;
-}
-
-DataSize PacingController::MediaPacingState::BytesAvailable(
-    Timestamp now, TimeDelta window, DataSize queued) const {
-  if (rate.IsZero() || window <= TimeDelta::Zero()) return DataSize::Zero();
-  const auto elapsed = debt_time.IsFinite() ? std::max(TimeDelta::Zero(), now - debt_time)
-                                           : TimeDelta::Zero();
-  const auto outstanding = debt - std::min(debt, rate * elapsed);
-  const auto capacity = rate * window + burst;
-  return capacity - std::min(capacity, outstanding + queued);
-}
-
-PacingController::MediaPacingState PacingController::GetMediaPacingState() const {
-  if (paused_ || congested_) return {};
-  // Budget against the configured rate, without relying on probes or the
-  // temporary speedup used to drain large queues. Only incremental refill
-  // can reliably use burst credit throughout the send window.
-  const auto burst = incremental_burst_refill_
-      ? std::min(max_burst_size_, pacing_rate_ * send_burst_interval_)
-      : DataSize::Zero();
-  return {pacing_rate_, burst, media_debt_, last_process_time_};
 }
 
 size_t PacingController::QueueSizePackets() const {
@@ -382,19 +360,13 @@ Timestamp PacingController::NextSendTime() const {
     // debt is allowed to grow up to one packet more than what can be sent
     // during 'send_burst_period_'.
     TimeDelta drain_time = media_debt_ / adjusted_media_rate_;
-    // Bound the burst by time and bytes to avoid overfilling socket buffers.
+    // Ensure that a burst of sent packet is not larger than kMaxBurstSize in
+    // order to not risk overfilling socket buffers at high bitrate.
     TimeDelta send_burst_interval =
-        std::min(send_burst_interval_, max_burst_size_ / adjusted_media_rate_);
-    TimeDelta until_send = drain_time;
-    if (send_burst_interval > drain_time) {
-      until_send = TimeDelta::Zero();
-    } else if (incremental_burst_refill_ && send_burst_interval > TimeDelta::Zero()) {
-      // Refill just enough of the bounded burst allowance for the next
-      // packets. Draining all debt waits a full burst interval between
-      // chunks of one desktop frame even on an uncongested direct path.
-      until_send = drain_time - send_burst_interval + TimeDelta::Micros(200);
-    }
-    next_send_time = last_process_time_ + until_send;
+        std::min(send_burst_interval_, kMaxBurstSize / adjusted_media_rate_);
+    next_send_time =
+        last_process_time_ +
+        ((send_burst_interval > drain_time) ? TimeDelta::Zero() : drain_time);
   } else if (padding_rate_ > DataRate::Zero() && packet_queue_.Empty()) {
     // If we _don't_ have pending packets, check how long until we have
     // bandwidth for padding packets. Both media and padding debts must

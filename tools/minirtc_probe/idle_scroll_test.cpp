@@ -1,15 +1,12 @@
 #include "d3d11_preview.h"
-#include "desktop_repeat_cadence.h"
 #include "direct_signal.h"
 #include "dxgi_capturer.h"
 #include "minirtc_call.h"
 #include "qpc.h"
 
 #include <winrt/Windows.Data.Json.h>
-#include <d3d11_4.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -197,100 +194,6 @@ int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer
     return decoded >= 440 && worst_decode < 100 ? 0 : 1;
 }
 
-int CheckEncoderBacklog(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
-    const std::function<void()>& pump) {
-    const auto still = MakeFrame(device, 32);
-    const std::array updates{MakeFrame(device, 72), MakeFrame(device, 110), MakeFrame(device, 150), MakeFrame(device, 220)};
-    const auto warmup = Clock::now() + 2s;
-    while (true) {
-        host.Submit(still);
-        std::this_thread::sleep_for(25ms);
-        pump();
-        if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, 32)) break;
-        if (Clock::now() >= warmup) throw std::runtime_error("Encoder backlog warmup failed");
-    }
-
-    // Stall GPU access briefly while the capture path submits more recent textures.
-    winrt::com_ptr<ID3D11Multithread> multithread;
-    winrt::check_hresult(device->QueryInterface(__uuidof(ID3D11Multithread), multithread.put_void()));
-    {
-        struct GpuHold {
-            ID3D11Multithread& context;
-            explicit GpuHold(ID3D11Multithread& context) : context(context) { context.Enter(); }
-            ~GpuHold() { context.Leave(); }
-        } hold{*multithread.get()};
-        for (const auto& frame : updates) {
-            std::this_thread::sleep_for(21ms);
-            host.Submit(frame);
-        }
-    }
-
-    const auto released = Clock::now();
-    do {
-        pump();
-        if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, 220)) {
-            std::printf("Newest drag frame after GPU stall: %.2f ms\n",
-                std::chrono::duration<double, std::milli>(Clock::now() - released).count());
-            return 0;
-        }
-        std::this_thread::sleep_for(1ms);
-    } while (Clock::now() - released < 500ms);
-    throw std::runtime_error("Timed out waiting for the newest frame after GPU stall");
-}
-
-int CheckDesktopRepeats(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
-    const std::function<void()>& pump) {
-    if (!host.SupportsDesktopRepeat()) throw std::runtime_error("MiniRTC desktop repeat API is missing");
-    if (!host.SetVideoBitrate(12'000'000)) throw std::runtime_error("Cannot set the desktop repeat test bitrate");
-    const auto wait_for = [&](int marker, Clock::time_point deadline) {
-        while (Clock::now() < deadline) {
-            pump();
-            if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, marker)) return true;
-            std::this_thread::sleep_for(1ms);
-        }
-        return false;
-    };
-
-    for (auto* input_device : {static_cast<ID3D11Device*>(nullptr), device}) {
-        const auto still = MakeFrame(input_device, 32);
-        const auto changed = MakeFrame(input_device, 220);
-        host.Submit(still);
-        if (!wait_for(32, Clock::now() + 1s)) throw std::runtime_error("Desktop repeat test did not show the first frame");
-        DesktopRepeatCadence cadence{true};
-        cadence.Captured(Clock::now());
-        for (unsigned i = 0; i < DesktopRepeatCadence::burst_frames; ++i) {
-            std::this_thread::sleep_until(*cadence.NextWake());
-            const bool queued = host.RepeatDesktop(still);
-            cadence.Complete(Clock::now(), queued);
-            if (!queued || !wait_for(32, Clock::now() + 500ms))
-                throw std::runtime_error("The idle link did not deliver the desktop repeat");
-        }
-        const auto idle_due = *cadence.NextWake();
-        if (cadence.InBurst() || cadence.Due(idle_due - 1ms))
-            throw std::runtime_error("Desktop repeats did not reduce to idle pacing");
-        std::this_thread::sleep_until(idle_due);
-        const bool idle_queued = host.RepeatDesktop(still);
-        cadence.Complete(Clock::now(), idle_queued);
-        if (!idle_queued || !wait_for(32, Clock::now() + 500ms))
-            throw std::runtime_error("The one-second idle frame did not arrive");
-
-        // First changed frame after a repeat must remain eligible immediately.
-        // Exercise both the console's CPU NV12 path and a native DXGI texture.
-        host.Submit(still);
-        if (!wait_for(32, Clock::now() + 500ms))
-            throw std::runtime_error("Could not start the second repeat window");
-        std::this_thread::sleep_for(DesktopRepeatCadence::burst_interval);
-        if (!host.RepeatDesktop(still)) throw std::runtime_error("Could not queue the interruptible repeat");
-        const auto resumed = Clock::now();
-        host.Submit(changed);
-        if (!wait_for(220, resumed + 500ms)) throw std::runtime_error("Ordinary repeat delayed the first changed frame");
-        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - resumed).count();
-        std::printf("Desktop repeats input=%s: %u burst frames, one-second idle frame, first changed frame %.2f ms\n",
-            input_device ? "D3D11 NV12" : "CPU NV12", DesktopRepeatCadence::burst_frames, ms);
-    }
-    return 0;
-}
-
 int Run(std::string_view mode) {
     winrt::com_ptr<ID3D11Device> device;
     try {
@@ -319,13 +222,11 @@ int Run(std::string_view mode) {
     }
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
-    if (mode == "--ordinary-desktop-repeat") return CheckDesktopRepeats(device.get(), host, viewer, pump);
-    if (mode == "--encoder-backlog") return CheckEncoderBacklog(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
-    int misses = 0, mistimed = 0;
-    std::puts("trial,repeat_to_change_ms,submit_to_decode_ms,result");
-    for (int trial = 0; trial < 10;) {
+    int misses = 0;
+    std::puts("trial,submit_to_decode_ms,result");
+    for (int trial = 1; trial <= 10; ++trial) {
         // Confirm the neutral marker on the receiver before arming each measurement.
         viewer.TakeFrame();
         const auto reset_deadline = Clock::now() + 2s;
@@ -338,18 +239,7 @@ int Run(std::string_view mode) {
             if (Clock::now() >= reset_deadline) throw std::runtime_error("Neutral marker did not arrive");
         } while (true);
         std::this_thread::sleep_for(1s);
-        const auto repeat = QpcNow();
-        host.Submit(still);
-        const int offset_ms = trial % 2 == 0 ? 2 : 250;
-        const auto due = repeat + QpcFrequency() * offset_ms / 1000;
-        if (offset_ms > 2) std::this_thread::sleep_for(245ms);
-        while (QpcNow() < due) YieldProcessor();
         const auto changed = QpcNow();
-        const double gap = QpcMilliseconds(changed - repeat);
-        if (offset_ms == 2 && gap >= 4.0) {
-            if (++mistimed >= 3) throw std::runtime_error("Timing inconclusive: missed the 2 ms collision window three times");
-            continue;
-        }
         host.Submit(scroll); // Exactly one change. A later frame must never rescue this trial.
         const auto timeout = changed + QpcFrequency() / 2;
         double latency = -1;
@@ -362,7 +252,7 @@ int Run(std::string_view mode) {
             std::this_thread::sleep_for(1ms);
         }
         if (latency < 0) ++misses;
-        std::printf("%d,%.2f,%.2f,%s\n", ++trial, gap, latency, latency < 0 ? "MISS" : "PASS");
+        std::printf("%d,%.2f,%s\n", trial, latency, latency < 0 ? "MISS" : "PASS");
     }
     return misses ? 1 : 0;
 }
@@ -463,9 +353,8 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
-        if (argc != 1 && mode != "--continuous" && mode != "--encoder-backlog" && mode != "--diagnostics-only" &&
-                mode != "--lan-video" && mode != "--ordinary-desktop-repeat") {
-            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --encoder-backlog | --diagnostics-only | --lan-video | --ordinary-desktop-repeat]");
+        if (argc != 1 && mode != "--continuous" && mode != "--diagnostics-only" && mode != "--lan-video") {
+            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --diagnostics-only | --lan-video]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();

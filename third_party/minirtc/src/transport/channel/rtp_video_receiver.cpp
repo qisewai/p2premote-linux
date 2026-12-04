@@ -168,11 +168,9 @@ bool RtpVideoReceiver::RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
 }
 
 void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
-                                               uint16_t sequence_number,
-                                               bool keyframe_start) {
+                                               uint16_t sequence_number) {
   std::lock_guard<std::mutex> lock(pending_frames_mtx_);
   PendingFrame& pending_frame = pending_frames_[timestamp];
-  pending_frame.is_keyframe |= keyframe_start;
   if (pending_frame.arrival_time == 0) {
     pending_frame.arrival_time = clock_->CurrentTime().ms();
   }
@@ -181,7 +179,6 @@ void RtpVideoReceiver::TrackPendingFramePacket(uint32_t timestamp,
                       *pending_frame.last_sequence_number)) {
     pending_frame.last_sequence_number = sequence_number;
   }
-  pending_frame.last_progress_ms = clock_->CurrentTime().ms();
 }
 
 bool RtpVideoReceiver::GetFrameSequenceRange(
@@ -230,7 +227,6 @@ void RtpVideoReceiver::CommitPendingFrame(
                                       : clock_->CurrentTime().ms();
   pending_frame = {std::move(frame), true, first_arrival_time, is_keyframe,
                    end_sequence_number};
-  Wake();
 }
 
 void RtpVideoReceiver::ClearFrameMarkers(uint32_t timestamp) {
@@ -449,13 +445,13 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     receive_side_congestion_controller_.OnReceivedPacket(
         rtp_packet_received, MediaType::VIDEO);
   }
-  if (RtxEnabled() && !is_recovered) {
+  if (RtxEnabled()) {
     std::vector<uint16_t> nack_batch;
     bool request_keyframe_for_nack_overflow = false;
     {
       std::lock_guard<std::mutex> lock(nack_mtx_);
       nack_batch = nack_->OnReceivedPacket(media_packet->SequenceNumber(),
-                                           false);
+                                           is_recovered);
       request_keyframe_for_nack_overflow = nack_->ConsumeKeyFrameRequest();
     }
     SendPreparedNackBatch(std::move(nack_batch));
@@ -468,18 +464,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
     return;
   }
 
-  // Keep the NACK blocking newer delta frames until the recovered packet is
-  // visible to frame assembly. Its earlier Wake() may run before the NACK is
-  // cleared, so wake the receiver again after removing the blocker.
-  const auto retire_recovered_nack = [&]() {
-    if (!is_recovered || !RtxEnabled()) return;
-    {
-      std::lock_guard<std::mutex> lock(nack_mtx_);
-      nack_->OnReceivedPacket(media_packet->SequenceNumber(), true);
-    }
-    Wake();
-  };
-
   if (payload_type == rtp::PAYLOAD_TYPE::AV1) {
     RtpPacketAv1 rtp_packet_av1;
     if (!rtp_packet_av1.Build(media_packet->Buffer().data(),
@@ -488,7 +472,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
       LOG_WARN("Invalid AV1 RTP payload at sequence {}",
                media_packet->SequenceNumber());
       RequestKeyFrame();
-      retire_recovered_nack();
       return;
     }
 #ifdef SAVE_RTP_RECV_STREAM
@@ -507,7 +490,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
       LOG_WARN("Invalid H264 RTP payload at sequence {}",
                media_packet->SequenceNumber());
       RequestKeyFrame();
-      retire_recovered_nack();
       return;
     }
 #ifdef SAVE_RTP_RECV_STREAM
@@ -519,7 +501,6 @@ void RtpVideoReceiver::InsertMediaPacket(RtpPacket& rtp_packet,
       ProcessH264RtpPacket(rtp_packet_h264);
     }
   }
-  retire_recovered_nack();
 }
 
 void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
@@ -544,14 +525,8 @@ void RtpVideoReceiver::ProcessH264RtpPacket(RtpPacketH264& rtp_packet_h264) {
                          std::move(received_frame), is_keyframe,
                          rtp_packet_h264.SequenceNumber(), false);
     } else if (rtp::NAL_UNIT_TYPE::FU_A == nalu_type) {
-      // An out-of-order repair advances assembly even after the last fragment
-      // arrived. Only a new fragment may extend the reference recovery window.
-      auto [slot, inserted] = incomplete_h264_frame_list_.try_emplace(
-          rtp_packet_h264.SequenceNumber(), rtp_packet_h264);
-      if (!inserted) {
-        if (slot->second.Timestamp() == rtp_packet_h264.Timestamp()) return;
-        slot->second = rtp_packet_h264;
-      }
+      incomplete_h264_frame_list_[rtp_packet_h264.SequenceNumber()] =
+          rtp_packet_h264;
       CheckIsH264FrameCompleted(rtp_packet_h264,
                                 rtp_packet_h264.FuAStart(),
                                 rtp_packet_h264.FuAEnd());
@@ -574,8 +549,7 @@ bool RtpVideoReceiver::CheckIsH264FrameCompleted(RtpPacketH264& rtp_packet_h264,
   uint16_t start_seq, end_seq;
   uint32_t packet_count;
 
-  TrackPendingFramePacket(timestamp, seq, is_start && IsH264KeyFrame(
-      rtp_packet_h264.Payload(), rtp_packet_h264.PayloadSize()));
+  TrackPendingFramePacket(timestamp, seq);
 
   if (is_start) {
     fua_start_sequence_numbers_[timestamp] = seq;
@@ -832,19 +806,16 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
     return;
   }
   last_recovery_stats_log_ms_ = now_ms;
-  FecTransportStats fec_stats{};
-  bool has_fec_stats = false;
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
     if (fec_receiver_) {
-      fec_stats = fec_receiver_->Stats();
-      has_fec_stats = true;
+      const auto& fec = fec_receiver_->Stats();
       LOG_DEBUG(
           "FEC receive: channel={} source={} repair={} recovered={} expired={} "
           "rejected={} codec_errors={}",
-          log_context_, fec_stats.source_packets, fec_stats.repair_packets,
-          fec_stats.recovered_packets, fec_stats.expired_blocks,
-          fec_stats.rejected_packets, fec_stats.codec_errors);
+          log_context_, fec.source_packets, fec.repair_packets,
+          fec.recovered_packets, fec.expired_blocks, fec.rejected_packets,
+          fec.codec_errors);
     }
   }
 
@@ -874,15 +845,11 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
           ? static_cast<int64_t>(fir_response_total_ms / fir_responses)
           : -1;
 
-  const bool has_fec_activity =
-      has_fec_stats && (fec_stats.repair_packets != 0 ||
-                        fec_stats.recovered_packets != 0 ||
-                        fec_stats.expired_blocks != 0);
   const bool has_recovery_activity =
       discarded_frames != 0 || soft_stalls != 0 || hard_timeouts != 0 ||
       obsolete_packets != 0 || accepted_rtx_packets != 0 || fir_sent != 0 ||
       fir_suppressed != 0 || fir_failed != 0 || soft_fir_sent != 0 ||
-      soft_fir_avoided != 0 || fir_responses != 0 || has_fec_activity;
+      soft_fir_avoided != 0 || fir_responses != 0;
   if (!has_recovery_activity) {
     return;
   }
@@ -905,8 +872,7 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
         "obsolete_packets={} accepted_rtx_packets={} late_rtx_packets={} "
         "fir_pending={} fir_sent={} fir_suppressed={} fir_failed={} "
         "soft_fir_sent={} soft_fir_avoided={} "
-        "fir_response_count={} fir_response_avg_ms={} fir_response_max_ms={} "
-        "fec_src={} fec_repair={} fec_recovered={} fec_expired={}",
+        "fir_response_count={} fir_response_avg_ms={} fir_response_max_ms={}",
         log_context_, remote_ssrc_.load(), interval_ms, rtt_ms,
         recovery_timing.soft_deadline_ms,
         recovery_timing.soft_fir_confirmation_delay_ms,
@@ -915,31 +881,7 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
         accepted_rtx_packets, late_rtx_packets,
         keyframe_request_pending_.load(std::memory_order_relaxed), fir_sent,
         fir_suppressed, fir_failed, soft_fir_sent, soft_fir_avoided,
-        fir_responses, fir_response_avg_ms, fir_response_max_ms,
-        fec_stats.source_packets, fec_stats.repair_packets,
-        fec_stats.recovered_packets, fec_stats.expired_blocks);
-  } else if (has_fec_activity) {
-    LOG_INFO(
-        "Video recovery activity: channel={} media_ssrc={} interval_ms={} "
-        "rtt_ms={} soft_deadline_ms={} soft_fir_delay_ms={} "
-        "hard_deadline_ms={} completed_frames={} "
-        "discarded_frames={} soft_stalls={} hard_timeouts={} "
-        "obsolete_packets={} accepted_rtx_packets={} late_rtx_packets={} "
-        "fir_pending={} fir_sent={} fir_suppressed={} fir_failed={} "
-        "soft_fir_sent={} soft_fir_avoided={} "
-        "fir_response_count={} fir_response_avg_ms={} fir_response_max_ms={} "
-        "fec_src={} fec_repair={} fec_recovered={} fec_expired={}",
-        log_context_, remote_ssrc_.load(), interval_ms, rtt_ms,
-        recovery_timing.soft_deadline_ms,
-        recovery_timing.soft_fir_confirmation_delay_ms,
-        recovery_timing.hard_deadline_ms, completed_frames,
-        discarded_frames, soft_stalls, hard_timeouts, obsolete_packets,
-        accepted_rtx_packets, late_rtx_packets,
-        keyframe_request_pending_.load(std::memory_order_relaxed), fir_sent,
-        fir_suppressed, fir_failed, soft_fir_sent, soft_fir_avoided,
-        fir_responses, fir_response_avg_ms, fir_response_max_ms,
-        fec_stats.source_packets, fec_stats.repair_packets,
-        fec_stats.recovered_packets, fec_stats.expired_blocks);
+        fir_responses, fir_response_avg_ms, fir_response_max_ms);
   } else {
     LOG_DEBUG(
         "Video recovery activity: channel={} media_ssrc={} interval_ms={} "
@@ -949,8 +891,7 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
         "obsolete_packets={} accepted_rtx_packets={} late_rtx_packets={} "
         "fir_pending={} fir_sent={} fir_suppressed={} fir_failed={} "
         "soft_fir_sent={} soft_fir_avoided={} "
-        "fir_response_count={} fir_response_avg_ms={} fir_response_max_ms={} "
-        "fec_src={} fec_repair={} fec_recovered={} fec_expired={}",
+        "fir_response_count={} fir_response_avg_ms={} fir_response_max_ms={}",
         log_context_, remote_ssrc_.load(), interval_ms, rtt_ms,
         recovery_timing.soft_deadline_ms,
         recovery_timing.soft_fir_confirmation_delay_ms,
@@ -959,17 +900,30 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
         accepted_rtx_packets, late_rtx_packets,
         keyframe_request_pending_.load(std::memory_order_relaxed), fir_sent,
         fir_suppressed, fir_failed, soft_fir_sent, soft_fir_avoided,
-        fir_responses, fir_response_avg_ms, fir_response_max_ms,
-        fec_stats.source_packets, fec_stats.repair_packets,
-        fec_stats.recovered_packets, fec_stats.expired_blocks);
+        fir_responses, fir_response_avg_ms, fir_response_max_ms);
   }
 }
 
 void RtpVideoReceiver::MaybeRetryKeyFrameRequest() {
+  bool awaiting_keyframe = false;
   {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
-    if (!awaiting_keyframe_) return;
+    awaiting_keyframe = awaiting_keyframe_;
+    if (awaiting_keyframe) {
+      // Packet ingestion can complete the requested key frame between worker
+      // ticks. Let Process() consume it instead of sending a duplicate FIR at
+      // the retry boundary.
+      for (const auto& [_, pending_frame] : pending_frames_) {
+        if (pending_frame.is_complete && pending_frame.is_keyframe) {
+          return;
+        }
+      }
+    }
   }
+  if (!awaiting_keyframe) {
+    return;
+  }
+
   const int64_t now_ms = clock_->CurrentTime().ms();
   if (now_ms >=
       next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
@@ -1056,7 +1010,6 @@ bool RtpVideoReceiver::Process() {
   MaybeRetryKeyFrameRequest();
 
   const FrameRecoveryTiming recovery_timing = GetFrameRecoveryTiming();
-  const int64_t max_ref_wait_ms = ReferenceMaxWaitMs();
   while (true) {
     std::unique_ptr<ReceivedFrame> completed_frame;
     uint32_t dropped_timestamp = 0;
@@ -1089,10 +1042,8 @@ bool RtpVideoReceiver::Process() {
           last_complete_frame_ts_.has_value() &&
           !webrtc::AheadOf(it->first, *last_complete_frame_ts_);
       bool newer_complete_keyframe_available = false;
-      const bool complete_keyframe =
-          it->second.is_complete && it->second.is_keyframe;
-      const bool blocked = !it->second.is_complete || has_blocking_nacks;
-      if (!complete_keyframe && (awaiting_keyframe_ || blocked)) {
+      if ((awaiting_keyframe_ || it->second.recovery_escalated) &&
+          !(it->second.is_complete && it->second.is_keyframe)) {
         for (auto keyframe_it = std::next(it);
              keyframe_it != pending_frames_.end(); ++keyframe_it) {
           if (keyframe_it->second.is_complete &&
@@ -1109,14 +1060,13 @@ bool RtpVideoReceiver::Process() {
         pending_frames_.erase(it);
       } else if (newer_complete_keyframe_available) {
         // A complete synchronization point is already available. Do not let
-        // an older blocked frame hold it behind another timeout.
+        // an older incomplete delta frame hold it behind another timeout.
         awaiting_keyframe_ = true;
         dropped_timestamp = it->first;
         dropped_frame = true;
-        MarkFrameDiscardedLocked(dropped_timestamp);
         pending_frames_.erase(it);
-      } else if (complete_keyframe) {
-        // A complete keyframe can be decoded despite losses in older frames.
+      } else if (it->second.is_complete && awaiting_keyframe_ &&
+                 it->second.is_keyframe) {
         soft_fir_avoided = it->second.recovery_escalated &&
                            !it->second.soft_fir_requested;
         awaiting_keyframe_ = false;
@@ -1138,9 +1088,6 @@ bool RtpVideoReceiver::Process() {
         completed_keyframe = it->second.is_keyframe;
         completed_frame = std::move(it->second.frame);
         pending_frames_.erase(it);
-      } else if (it->second.ReceivingReference(now_ms,
-                                             max_ref_wait_ms)) {
-        break;
       } else if (frame_age_ms > recovery_timing.hard_deadline_ms) {
         dropped_timestamp = it->first;
         dropped_frame = true;
@@ -1405,47 +1352,19 @@ void RtpVideoReceiver::SendPreparedNackBatch(
   }
 }
 
-int64_t RtpVideoReceiver::ReferenceMaxWaitMs() {
-  int64_t rtt_ms = 0;
-  {
-    std::lock_guard<std::mutex> lock(nack_mtx_);
-    if (nack_ && nack_->HasRttSample()) {
-      rtt_ms = nack_->RttMs();
-    }
-  }
-  return rtt_ms > 0 ? std::clamp<int64_t>(6 * rtt_ms + 300, 900, 1500) : 1200;
-}
-
 bool RtpVideoReceiver::SendKeyFrameRequest(bool enter_awaiting_state) {
-  const int64_t max_ref_wait_ms = ReferenceMaxWaitMs();
-  {
+  if (enter_awaiting_state) {
     std::lock_guard<std::mutex> lock(pending_frames_mtx_);
-    if (enter_awaiting_state) awaiting_keyframe_ = true;
-    // A deadline on an older delta can fire while the replacement IDR is
-    // arriving. Apply this check to both deadline requests and periodic retries.
-    const auto now = clock_->CurrentTime().ms();
-    for (const auto& entry : pending_frames_) {
-      const auto& frame = entry.second;
-      if ((frame.is_complete && frame.is_keyframe) ||
-          frame.ReceivingReference(now, max_ref_wait_ms)) {
-        recovery_fir_suppressed_.fetch_add(1, std::memory_order_relaxed);
-        return false;
-      }
-    }
+    awaiting_keyframe_ = true;
   }
 
-  int64_t rtt_ms = 0;
-  {
-    std::lock_guard<std::mutex> lock(nack_mtx_);
-    if (nack_ && nack_->HasRttSample()) rtt_ms = nack_->RttMs();
-  }
   std::lock_guard<std::mutex> lock(rtcp_sender_mtx_);
   const int64_t now_ms = clock_->CurrentTime().ms();
-  // Retry sooner on short paths. Allow a slow in-flight reference frame
-  // to arrive before requesting another one over a long path.
-  const int64_t retry_ms = rtt_ms > 0
-      ? std::clamp<int64_t>(4 * rtt_ms + 200, 450, 1500) : 1500;
-  constexpr int64_t kFailedFirRetryIntervalMs = 250;
+  // Most successful TURN keyframes in the field complete within 300-1400 ms.
+  // A 1.5 s retry avoids generating a second large frame while the first is
+  // still being encoded or relayed, while retaining bounded loss recovery.
+  constexpr int64_t kFirRetryIntervalMs = 1500;
+  constexpr int64_t kFailedFirRetryIntervalMs = 500;
   if (now_ms <
       next_keyframe_request_ms_.load(std::memory_order_relaxed)) {
     recovery_fir_suppressed_.fetch_add(1, std::memory_order_relaxed);
@@ -1473,7 +1392,7 @@ bool RtpVideoReceiver::SendKeyFrameRequest(bool enter_awaiting_state) {
     keyframe_request_started_ms_.store(now_ms, std::memory_order_relaxed);
     keyframe_request_pending_.store(true, std::memory_order_release);
   }
-  next_keyframe_request_ms_.store(now_ms + retry_ms,
+  next_keyframe_request_ms_.store(now_ms + kFirRetryIntervalMs,
                                   std::memory_order_relaxed);
   recovery_fir_sent_.fetch_add(1, std::memory_order_relaxed);
   return true;

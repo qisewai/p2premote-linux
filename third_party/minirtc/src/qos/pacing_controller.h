@@ -153,8 +153,7 @@ class PacingController {
   // The pacer is allowed to send enqued packets in bursts and can build up a
   // packet "debt" that correspond to approximately the send rate during
   // 'burst_interval'.
-  void SetSendBurstInterval(TimeDelta burst_interval, bool incremental_refill = false);
-  void SetBurstSizeLimit(DataSize limit) { max_burst_size_ = limit; }
+  void SetSendBurstInterval(TimeDelta burst_interval);
 
   // A probe may be sent without first waing for a media packet.
   void SetAllowProbeWithoutMediaPacket(bool allow);
@@ -180,16 +179,6 @@ class PacingController {
   // Returns the number of milliseconds it will take to send the current
   // packets in the queue, given the current size and bitrate, ignoring prio.
   TimeDelta ExpectedQueueTime() const;
-
-  struct MediaPacingState {
-    DataRate rate = DataRate::Zero();
-    DataSize burst = DataSize::Zero();
-    DataSize debt = DataSize::Zero();
-    Timestamp debt_time = Timestamp::MinusInfinity();
-
-    DataSize BytesAvailable(Timestamp now, TimeDelta window, DataSize queued) const;
-  };
-  MediaPacingState GetMediaPacingState() const;
 
   void SetQueueTimeLimit(TimeDelta limit);
   void SetDrainLargeQueues(bool drain) { drain_large_queues_ = drain; }
@@ -257,8 +246,6 @@ class PacingController {
   DataRate max_rate = DataRate::BitsPerSec(100'000'000);
   DataSize transport_overhead_per_packet_;
   TimeDelta send_burst_interval_;
-  bool incremental_burst_refill_ = false;
-  DataSize max_burst_size_ = kMaxBurstSize;
 
   // TODO(webrtc:9716): Remove this when we are certain clocks are monotonic.
   // The last millisecond timestamp returned by `clock_`.

@@ -127,7 +127,6 @@ class SendSideBandwidthEstimation {
                                 BandwidthUsage delay_detector_state,
                                 std::optional<DataRate> probe_bitrate,
                                 bool in_alr);
-  bool IsDelayCongested(Timestamp at_time) const;
   bool PaceAtLossBasedEstimate() const;
 
  private:
@@ -199,9 +198,6 @@ class SendSideBandwidthEstimation {
   DataRate bitrate_threshold_;
   bool disable_receiver_limit_caps_only_;
   LossBasedState loss_based_state_;
-  BandwidthUsage last_delay_detector_state_;
-  Timestamp last_overuse_time_;
-  std::deque<std::pair<Timestamp, TimeDelta>> rtt_window_;
 };
 }  // namespace webrtc
 }  // namespace minirtc

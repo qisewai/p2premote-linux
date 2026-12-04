@@ -139,12 +139,6 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   void set_fec_protect_packet(bool protect) { fec_protect_packet_ = protect; }
   bool fec_protect_packet() const { return fec_protect_packet_; }
 
-  // Marks keyframe FEC repair packets so pacer rate limits do not drop them.
-  void set_fec_keyframe_priority(bool priority) {
-    fec_keyframe_priority_ = priority;
-  }
-  bool fec_keyframe_priority() const { return fec_keyframe_priority_; }
-
   // Indicates if packet is using RED encapsulation, in accordance with
   // https://tools.ietf.org/html/rfc2198
   void set_is_red(bool is_red) { is_red_ = is_red; }
@@ -189,7 +183,6 @@ class RtpPacketToSend : public minirtc::RtpPacket {
   bool is_first_packet_of_frame_ = false;
   bool is_key_frame_ = false;
   bool fec_protect_packet_ = false;
-  bool fec_keyframe_priority_ = false;
   bool is_red_ = false;
   bool send_as_ect1_ = false;
   std::optional<TimeDelta> time_in_send_queue_;

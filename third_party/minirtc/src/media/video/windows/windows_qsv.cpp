@@ -39,7 +39,7 @@ public:
         loader_ = MFXLoad();
         if (!loader_ || !Filter("mfxImplDescription.Impl", MFX_IMPL_TYPE_HARDWARE) ||
             !Filter("mfxImplDescription.AccelerationMode", MFX_ACCEL_MODE_VIA_D3D11)) return -1;
-        staged_reference_ = EnableDesktopReferenceStaging(device_.get(), config);
+        ProtectEncoderDevice(device_.get());
 
         for (mfxU32 index = 0; index < 16; ++index) {
             const auto status = MFXCreateSession(loader_, index, &session_);
@@ -60,15 +60,6 @@ public:
         *width = static_cast<int>(dimensions >> 32);
         *height = static_cast<int>(static_cast<uint32_t>(dimensions));
         return 0;
-    }
-
-    bool SupportsStagedDesktopReference() const override { return staged_reference_; }
-
-    DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const override {
-        if (!staged_reference_) return {};
-        return [clock = clock_, device = device_](const MediaCodecConfig& config) -> std::shared_ptr<MediaCodec> {
-            return CreateWindowsQsvEncoder(clock, device.get(), config);
-        };
     }
 
     int ForceIdr() override {
@@ -174,10 +165,7 @@ private:
         rate.TargetKbps = Kbps(bitrate_);
         rate.MaxKbps = Kbps(DesktopVideoProfile::PeakBitrateBps(bitrate_, max_bitrate));
         rate.BufferSizeInKB = static_cast<mfxU16>(std::max(1, DesktopVideoProfile::VbvBufferBits(bitrate_) / 8000));
-        rate.InitialDelayInKB = config_.desktop_reference_buffer_bits > 0
-            ? static_cast<mfxU16>(std::clamp(config_.desktop_reference_buffer_bits / 8000,
-                                           1, static_cast<int>(rate.BufferSizeInKB)))
-            : rate.BufferSizeInKB / 2;
+        rate.InitialDelayInKB = rate.BufferSizeInKB / 2;
     }
 
     bool Open(uint32_t width, uint32_t height) {
@@ -244,7 +232,6 @@ private:
         parser_.Reset();
         force_idr_ = true;
         resolution_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
-        config_.desktop_reference_buffer_bits = 0;
         LOG_INFO("Intel Quick Sync desktop encoder opened: {}x{} {} fps", width, height, info.FrameRateExtN);
         return true;
     }
@@ -296,7 +283,6 @@ private:
     mfxU64 next_timestamp_{};
     int bitrate_{};
     bool opened_{}, force_idr_{};
-    bool staged_reference_{};
 };
 
 } // namespace

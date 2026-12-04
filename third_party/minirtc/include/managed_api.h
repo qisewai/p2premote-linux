@@ -22,13 +22,7 @@ struct Api {
 };
 
 inline constexpr unsigned abi_version = 5;
-inline constexpr unsigned desktop_repeat_api_version = 9;
 using GetApi = const Api* (*)(unsigned);
-
-struct DesktopRepeatApi : Api {
-    // Returns zero when queued and positive when the transport is busy.
-    decltype(&SendVideoFrame) send_repeat;
-};
 
 } // namespace p2premote::native_minirtc
 

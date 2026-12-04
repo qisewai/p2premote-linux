@@ -25,8 +25,7 @@ constexpr float kDefaultPaceMultiplier = 2.5f;
 constexpr double kProbeDropThroughputFraction = 0.85;
 
 constexpr DataRate kDirectStartingRate = DataRate::BitsPerSec(2500000);
-constexpr DataRate kRelayStartingRate = DataRate::BitsPerSec(650000);
-constexpr TimeDelta kDesktopStartupWindow = TimeDelta::Seconds(1);
+constexpr DataRate kRelayStartingRate = DataRate::BitsPerSec(1500000);
 constexpr TimeDelta kProbeEstimateSettleTime = TimeDelta::Millis(100);
 
 }  // namespace
@@ -57,10 +56,8 @@ BandwidthLimitedCause GetBandwidthLimitedCause(LossBasedState loss_based_state,
   }
 }
 
-CongestionControl::CongestionControl(int desktop_bitrate_bps)
-    : video_budget_(DataRate::BitsPerSec(desktop_bitrate_bps)),
-      quality_first_desktop_(desktop_bitrate_bps > 0),
-      packet_feedback_only_(true),
+CongestionControl::CongestionControl()
+    : packet_feedback_only_(true),
       use_min_allocatable_as_lower_bound_(false),
       ignore_probes_lower_than_network_estimate_(false),
       limit_probes_lower_than_throughput_estimate_(false),
@@ -86,8 +83,7 @@ CongestionControl::CongestionControl(int desktop_bitrate_bps)
   config.constraints.min_data_rate = DataRate::BitsPerSec(300000);
   config.constraints.max_data_rate =
       DataRate::BitsPerSec(kDefaultMaxNetworkBitrateBps);
-  config.constraints.starting_rate =
-      quality_first_desktop_ ? video_budget_ : kDirectStartingRate;
+  config.constraints.starting_rate = kDirectStartingRate;
 
   config.stream_based_config.at_time = Timestamp::PlusInfinity();
   config.stream_based_config.requests_alr_probing = true;
@@ -110,79 +106,6 @@ void CongestionControl::SetRepeatedInitialProbing(bool enable) {
   probe_controller_->EnableRepeatedInitialProbing(enable);
 }
 
-NetworkControlUpdate CongestionControl::SetVideoBudget(int bitrate_bps,
-                                                       Timestamp now) {
-  video_budget_ = DataRate::BitsPerSec(bitrate_bps);
-  refresh_after_loss_ = false;
-  if (initial_desktop_budget_received_ || !DesktopStartupOpen(now) ||
-      video_budget_.IsZero()) {
-    return {};
-  }
-  // Allow the viewer's first settings message to replace the default during
-  // connection setup. Later changes must respect the measured capacity.
-  initial_desktop_budget_received_ = true;
-  return ApplyStartingRate(video_budget_, now);
-}
-
-bool CongestionControl::DesktopStartupOpen(Timestamp now) const {
-  return quality_first_desktop_ && now < desktop_startup_until_;
-}
-
-bool CongestionControl::IsDelayCongested(Timestamp now) const {
-  return (delay_based_bwe_ &&
-          delay_based_bwe_->last_state() == BandwidthUsage::kBwOverusing) ||
-         (bandwidth_estimation_ && bandwidth_estimation_->IsDelayCongested(now));
-}
-
-int64_t CongestionControl::DesktopMediaBudget(int64_t available_bps,
-                                              int64_t queue_ms, Timestamp now) {
-  const bool clean_direct =
-      !relay_path_ && !DesktopUnderPressure(now) && !IsDelayCongested(now) &&
-      queue_ms < 15 && bandwidth_estimation_->fraction_loss() == 0;
-  // Use nearly full capacity on clean direct links while preserving headroom on relays or under loss/queue.
-  const int64_t ceiling = available_bps * (clean_direct ? 90 : 88) / 100;
-  if (ceiling <= 0) return 0;
-  const bool fresh = DesktopDeliveryFresh(now);
-  if (!fresh || queue_ms >= 25) quiet_since_ = now;
-  const bool pressure = DesktopUnderPressure(now) ||
-                        (IsDelayCongested(now) && queue_ms >= 60) ||
-                        (queue_ms >= 160 && !DesktopStartupOpen(now));
-  if (pressure) {
-    quiet_since_ = now;
-    if (now >= next_change_) {
-      const int64_t current = std::min(smooth_limit_bps_, ceiling);
-      const int64_t delivered = fresh && delivered_bps_ > 0 ? delivered_bps_ : current;
-      smooth_limit_bps_ = std::min(current, std::max<int64_t>(300000,
-          std::min(current * (now < severe_loss_until_ ? 55 : 85) / 100, delivered * 80 / 100)));
-      next_change_ = now + TimeDelta::Millis(200);
-    }
-  } else if (fresh && queue_ms < 25 && smooth_limit_bps_ < ceiling &&
-             now - quiet_since_ >= TimeDelta::Seconds(1) && now >= next_change_) {
-    smooth_limit_bps_ = std::min(ceiling, smooth_limit_bps_ + std::max<int64_t>(50000, smooth_limit_bps_ / 8));
-    next_change_ = now + TimeDelta::Millis(500);
-  }
-  return std::min(smooth_limit_bps_, ceiling);
-}
-
-bool CongestionControl::TakeDesktopQualityRefresh(int64_t media_bps, int64_t queue_ms,
-                                                  Timestamp now) {
-  if (!refresh_after_loss_) return false;
-  // Wait for measured delivery at the recovered rate. An optimistic encoder
-  // target on its own can trigger a large reference on a still-limited path.
-  const int64_t threshold = std::max<int64_t>(4000000, video_budget_.bps() * 3 / 5);
-  if (!DesktopDeliveryFresh(now) || DesktopUnderPressure(now) || queue_ms >= 15 ||
-      delivered_bps_ < threshold || media_bps < threshold ||
-      now - quiet_since_ < TimeDelta::Seconds(3)) {
-    refresh_good_since_ = Timestamp::PlusInfinity();
-    return false;
-  }
-  if (!refresh_good_since_.IsFinite()) refresh_good_since_ = now;
-  if (now - refresh_good_since_ < TimeDelta::Seconds(3)) return false;
-  refresh_after_loss_ = false;
-  refresh_good_since_ = Timestamp::PlusInfinity();
-  return true;
-}
-
 NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
                                                      Timestamp at_time) {
   NetworkControlUpdate update;
@@ -191,14 +114,8 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   }
 
   pending_probe_.reset();
-  refresh_after_loss_ = false;
-  smooth_limit_bps_ = INT64_MAX;
-  last_delivery_ = severe_loss_until_ = pressure_until_ = quiet_since_ = next_change_ = Timestamp::MinusInfinity();
   relay_path_ = relay_path;
   probe_controller_->SetRelayPath(relay_path);
-  // The first nominated ICE pair uses the desktop budget, including TURN.
-  if (DesktopStartupOpen(at_time)) return update;
-
   const DataRate desired_starting_rate =
       relay_path_ ? kRelayStartingRate : kDirectStartingRate;
 
@@ -222,46 +139,24 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
     return update;
   }
 
+  TargetRateConstraints constraints;
+  constraints.at_time = at_time;
+  constraints.min_data_rate = min_data_rate_;
+  constraints.max_data_rate = max_data_rate_;
+  constraints.starting_rate = desired_starting_rate;
+  update.probe_cluster_configs = ResetConstraints(constraints);
+  MaybeTriggerOnNetworkChanged(&update, at_time);
   LOG_INFO("Congestion-control startup profile applied: path={} "
            "starting_bitrate_bps={}",
            relay_path_ ? "relay" : "direct",
            desired_starting_rate.bps());
-  return ApplyStartingRate(desired_starting_rate, at_time);
-}
-
-NetworkControlUpdate CongestionControl::ApplyStartingRate(DataRate rate,
-                                                           Timestamp now) {
-  NetworkControlUpdate update;
-  if (initial_config_) {
-    initial_config_->constraints.starting_rate = rate;
-    return update;
-  }
-  TargetRateConstraints constraints;
-  constraints.at_time = now;
-  constraints.min_data_rate = min_data_rate_;
-  constraints.max_data_rate = max_data_rate_;
-  constraints.starting_rate = rate;
-  update.probe_cluster_configs = ResetConstraints(constraints);
-  MaybeTriggerOnNetworkChanged(&update, now);
   return update;
 }
 
 NetworkControlUpdate CongestionControl::OnNetworkAvailability(
     NetworkAvailability msg) {
-  if (quality_first_desktop_) {
-    if (msg.network_available && desktop_startup_until_.IsPlusInfinity()) {
-      desktop_startup_until_ = msg.at_time + kDesktopStartupWindow;
-    } else if (!msg.network_available && network_available_) {
-      desktop_startup_until_ = msg.at_time;
-    }
-  }
   network_available_ = msg.network_available;
-  if (!network_available_) {
-    pending_probe_.reset();
-    refresh_after_loss_ = false;
-    smooth_limit_bps_ = INT64_MAX;
-    last_delivery_ = severe_loss_until_ = pressure_until_ = quiet_since_ = next_change_ = Timestamp::MinusInfinity();
-  }
+  if (!network_available_) pending_probe_.reset();
   NetworkControlUpdate update;
   update.probe_cluster_configs = probe_controller_->OnNetworkAvailability(msg);
   return update;
@@ -305,21 +200,16 @@ NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
                                       probes.begin(), probes.end());
   update.congestion_window = current_data_window_;
 
-  const bool startup_pacing = DesktopStartupOpen(msg.at_time);
-  if (desktop_startup_pacing_ != startup_pacing) {
-    desktop_startup_pacing_ = startup_pacing;
-    update.pacer_config = GetPacingRates(msg.at_time);
-  }
   MaybeTriggerOnNetworkChanged(&update, msg.at_time);
   MaybeApplyPendingProbe(&update, msg.at_time);
   return update;
 }
 
-bool CongestionControl::ProbeNetworkHealthy(Timestamp at_time) const {
+bool CongestionControl::ProbeNetworkHealthy() const {
   const TimeDelta rtt = bandwidth_estimation_->round_trip_time();
   return network_available_ &&
-         !IsDelayCongested(at_time) &&
-         bandwidth_estimation_->fraction_loss() / 255.0 < 0.12 &&
+         delay_based_bwe_->last_state() != BandwidthUsage::kBwOverusing &&
+         bandwidth_estimation_->fraction_loss() / 255.0 < 0.05 &&
          rtt.IsFinite() && rtt < TimeDelta::Millis(300);
 }
 
@@ -328,13 +218,8 @@ std::optional<DataRate> CongestionControl::FilterProbeResult(
   if (pending_probe_ && pending_probe_->id != probe_id) {
     pending_probe_.reset();
   }
-  if (!ProbeNetworkHealthy(at_time)) {
+  if (!ProbeNetworkHealthy()) {
     pending_probe_.reset();
-    // Do not let an upward probe cancel congestion or severe loss backoff.
-    if (IsDelayCongested(at_time) ||
-        bandwidth_estimation_->fraction_loss() / 255.0 >= 0.15) {
-      if (bitrate > bandwidth_estimation_->target_rate()) return std::nullopt;
-    }
     return bitrate;
   }
   const DataRate reference =
@@ -359,7 +244,7 @@ std::optional<DataRate> CongestionControl::FilterProbeResult(
 void CongestionControl::MaybeApplyPendingProbe(NetworkControlUpdate* update,
                                                Timestamp at_time) {
   if (!pending_probe_) return;
-  if (!ProbeNetworkHealthy(at_time)) {
+  if (!ProbeNetworkHealthy()) {
     pending_probe_.reset();
     return;
   }
@@ -578,34 +463,6 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   result = delay_based_bwe_->IncomingPacketFeedbackVector(
       report, acknowledged_bitrate, probe_bitrate, alr_start_time.has_value());
 
-  if (video_budget_ > DataRate::Zero() && !report.packet_feedbacks.empty()) {
-    const size_t lost = report.packet_feedbacks.size() - feedbacks.size();
-    if (DesktopStartupOpen(report.feedback_time) &&
-        (result.delay_detector_state == BandwidthUsage::kBwOverusing ||
-         (lost >= 3 && lost * 100 >= report.packet_feedbacks.size() * 3))) {
-      desktop_startup_until_ = report.feedback_time;
-    }
-    if (!feedbacks.empty() && acknowledged_bitrate) {
-      if (!DesktopDeliveryFresh(report.feedback_time)) quiet_since_ = report.feedback_time;
-      last_delivery_ = report.feedback_time;
-      delivered_bps_ = acknowledged_bitrate->bps();
-    }
-    const bool burst = lost >= 6 && lost * 6 >= report.packet_feedbacks.size() &&
-                       (result.delay_detector_state == BandwidthUsage::kBwOverusing ||
-                        lost * 3 >= report.packet_feedbacks.size());
-    if (burst) {
-      severe_loss_until_ = report.feedback_time + TimeDelta::Millis(200);
-      refresh_after_loss_ = true;
-      refresh_good_since_ = Timestamp::PlusInfinity();
-    }
-    if (burst) {
-      // React to the first congestion report even during a quality ramp.
-      if (!DesktopUnderPressure(report.feedback_time))
-        next_change_ = std::min(next_change_, report.feedback_time);
-      pressure_until_ = report.feedback_time + TimeDelta::Millis(350);
-    }
-  }
-
   if (result.updated) {
     if (result.probe) {
       bandwidth_estimation_->SetSendBitrate(result.target_bitrate,
@@ -619,19 +476,12 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   bandwidth_estimation_->UpdateLossBasedEstimator(
       report, result.delay_detector_state, probe_bitrate,
       alr_start_time.has_value());
-  if (!ProbeNetworkHealthy(report.feedback_time)) pending_probe_.reset();
+  if (!ProbeNetworkHealthy()) pending_probe_.reset();
   if (result.updated) {
     // Update the estimate in the ProbeController, in case we want to probe.
     MaybeTriggerOnNetworkChanged(&update, report.feedback_time);
   }
 
-  if (update.probe_cluster_configs.empty()) {
-    update.probe_cluster_configs = probe_controller_->MaybeProbeVideoBudget(
-        video_budget_, acknowledged_bitrate.value_or(DataRate::Zero()),
-        ProbeNetworkHealthy(report.feedback_time) &&
-            report.feedback_time >= pressure_until_,
-        report.feedback_time);
-  }
   recovered_from_overuse = result.recovered_from_overuse;
   MaybeApplyPendingProbe(&update, report.feedback_time);
 
@@ -726,8 +576,7 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
                                  bandwidth_estimation_->IsRttAboveLimit(),
                                  delay_based_bwe_->last_state()),
         at_time,
-        !IsDelayCongested(at_time) && fraction_loss / 255.0 < 0.12 &&
-            round_trip_time.IsFinite() &&
+        fraction_loss / 255.0 < 0.05 && round_trip_time.IsFinite() &&
             round_trip_time < TimeDelta::Millis(300));
     update->probe_cluster_configs.insert(update->probe_cluster_configs.end(),
                                          probes.begin(), probes.end());
@@ -760,19 +609,6 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
     pacing_rate =
         std::max({estimate_->link_capacity_upper, min_total_allocated_bitrate_,
                   last_loss_based_target_rate_});
-  }
-
-  if (video_budget_ > DataRate::Zero()) {
-    const double loss_ratio = bandwidth_estimation_->fraction_loss() / 255.0;
-    if (DesktopStartupOpen(at_time)) {
-      // The initial estimate has no delivery samples yet. Pace the first
-      // reference at that rate without the usual overshoot allowance.
-      pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_);
-    } else if (IsDelayCongested(at_time) || loss_ratio >= 0.15) {
-      pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_ * 1.2);
-    } else if (loss_ratio >= 0.05) {
-      pacing_rate = std::min(pacing_rate, last_loss_based_target_rate_ * 2.0);
-    }
   }
 
   DataRate padding_rate =

@@ -2,7 +2,6 @@
 #include "linux_key_map.h"
 #include "latest_frame_slot.h"
 #include "kms_scanout.h"
-#include "video_frame_cadence.h"
 #include "cursor_packet.h"
 #include "desktop_access.h"
 #include "clipboard_endpoint.h"
@@ -260,111 +259,6 @@ void CheckKmsScanout() {
     Check(!sampled.SameOutput(current));
 }
 
-void CheckVideoCadence() {
-    using namespace p2premote::linux_host;
-    using namespace std::chrono_literals;
-    VideoFrameCadence cadence{true};
-    auto now = VideoFrameCadence::Clock::time_point{};
-    std::uint8_t pixels[16]{};
-    VideoFrameView frame{2, 2, VideoPixelFormat::bgra32, pixels, 8, nullptr, 0, 0, 0, {}};
-    Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::convert);
-    // Retry a prepared frame immediately if send_video did not accept it.
-    Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
-    cadence.Submitted(now);
-    const auto interval = p2premote::DesktopRepeatCadence::burst_interval;
-    for (unsigned count = 1; count <= 3; ++count) {
-        const auto due = now + count * interval;
-        Check(cadence.Next(frame, 2, 2, due - 1us) == FrameSubmission::skip);
-        Check(cadence.Next(frame, 2, 2, due) == FrameSubmission::repeat);
-        Check(cadence.RepeatDue(due));
-        cadence.Repeated(due, true);
-    }
-    const auto idle = now + 3 * interval + 1s;
-    Check(cadence.Next(frame, 2, 2, idle - 1us) == FrameSubmission::skip);
-    Check(cadence.Next(frame, 2, 2, idle) == FrameSubmission::repeat);
-    cadence.Repeated(idle, true);
-    Check(cadence.Next(frame, 2, 2, idle + 999ms) == FrameSubmission::skip);
-    now += 2s;
-    pixels[4] = 255;
-    Check(cadence.Next(frame, 2, 2, now + 33ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 33ms);
-    Check(cadence.Next(frame, 4, 4, now + 66ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 66ms);
-    cadence.Reset();
-    Check(cadence.Next(frame, 4, 4, now + 67ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 67ms);
-    Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::skip);
-    // A cursor mode change must reach the viewer even with identical video pixels.
-    frame.local_cursor = true;
-    Check(cadence.Next(frame, 4, 4, now + 68ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 68ms);
-    Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::skip);
-    frame.local_cursor = false;
-    Check(cadence.Next(frame, 4, 4, now + 69ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 69ms);
-    frame.tracks_changes = true;
-    frame.sequence = 1;
-    Check(cadence.Next(frame, 4, 4, now + 70ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 70ms);
-    Check(cadence.Next(frame, 4, 4, now + 71ms) == FrameSubmission::skip);
-    ++frame.sequence;
-    Check(cadence.Next(frame, 4, 4, now + 72ms) == FrameSubmission::convert);
-    cadence.Submitted(now + 72ms);
-    ++frame.desktop_epoch;
-    Check(cadence.Next(frame, 4, 4, now + 73ms) == FrameSubmission::convert);
-
-    // Sequence-only KMS updates still start a new repeat window.
-    auto tracked_pixels = std::make_shared<std::vector<std::uint8_t>>(96 * 96 * 4);
-    VideoFrameView tracked{96, 96, VideoPixelFormat::bgrx32, tracked_pixels->data(),
-        96 * 4, nullptr, 0, 1, 0, tracked_pixels, 1, false, true};
-    cadence.Reset();
-    Check(cadence.Next(tracked, 96, 96, now) == FrameSubmission::convert);
-    cadence.Submitted(now);
-    auto updated_pixels = std::make_shared<std::vector<std::uint8_t>>(96 * 96 * 4, 42);
-    tracked.plane0 = updated_pixels->data();
-    tracked.storage = updated_pixels;
-    ++tracked.sequence;
-    Check(cadence.Next(tracked, 96, 96, now + 1s) == FrameSubmission::convert);
-    const auto captured = now + 1s;
-    cadence.Submitted(captured);
-    Check(cadence.Next(tracked, 96, 96, captured + interval) == FrameSubmission::repeat);
-    cadence.Repeated(captured + interval, true);
-    ++tracked.sequence;
-    const auto resumed = captured + 2 * interval;
-    Check(cadence.Next(tracked, 96, 96, resumed) == FrameSubmission::convert);
-    Check(!cadence.RepeatDue(resumed));
-    cadence.Submitted(resumed);
-    const auto busy = resumed + interval;
-    Check(cadence.Next(tracked, 96, 96, busy) == FrameSubmission::repeat);
-    cadence.Repeated(busy, false);
-    Check(cadence.Next(tracked, 96, 96, busy + 999ms) == FrameSubmission::skip);
-    Check(cadence.Next(tracked, 96, 96, busy + 1s) == FrameSubmission::repeat);
-
-    VideoFrameCadence configured_rate{true, 100ms};
-    Check(configured_rate.Next(tracked, 96, 96, now) == FrameSubmission::convert);
-    configured_rate.Submitted(now);
-    Check(configured_rate.NextWake() == now + 100ms);
-    Check(configured_rate.Next(tracked, 96, 96, now + 99ms) == FrameSubmission::skip);
-    Check(configured_rate.Next(tracked, 96, 96, now + 100ms) == FrameSubmission::repeat);
-    configured_rate.Repeated(now + 100ms, true);
-    Check(configured_rate.NextWake() == now + 200ms);
-
-    VideoFrameCadence changes_only{false};
-    for (int round = 0; round < 2; ++round) {
-        changes_only.Reset();
-        Check(changes_only.Next(tracked, 96, 96, now) == FrameSubmission::convert);
-        changes_only.Submitted(now);
-        for (const auto delay : {40ms, 120ms, 900ms, 2000ms}) {
-            Check(changes_only.Next(tracked, 96, 96, now + delay) == FrameSubmission::skip);
-            Check(!changes_only.RepeatDue(now + delay));
-        }
-        ++tracked.sequence;
-        now += 3s;
-        Check(changes_only.Next(tracked, 96, 96, now) == FrameSubmission::convert);
-        changes_only.Submitted(now);
-    }
-}
-
 void CheckFrameFormatsAndActivity() {
     using namespace p2premote::linux_host;
     using namespace std::chrono_literals;
@@ -413,20 +307,6 @@ void CheckFrameFormatsAndActivity() {
     Check(std::abs(static_cast<int>(converted.Pixels()[4]) - 42) <= 2);
     Check(std::abs(static_cast<int>(converted.Pixels()[5]) - 26) <= 2);
 
-    VideoFrameCadence cadence;
-    const auto now = VideoFrameCadence::Clock::now();
-    Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::convert);
-    cadence.Submitted(now);
-    (*pixels)[2] = 42; // Padded bytes do not affect visual cadence.
-    Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::skip);
-    (*pixels)[9] = 42; // Chroma is part of NV12 frame identity.
-    Check(cadence.Next(*latest, 2, 2, now) == FrameSubmission::convert);
-    Check(cadence.Next(packed, 2, 2, now) == FrameSubmission::convert);
-    cadence.Submitted(now);
-    bgrx[3] = 255;
-    Check(cadence.Next(packed, 2, 2, now) == FrameSubmission::skip);
-    bgrx[2] = 120;
-    Check(cadence.Next(packed, 2, 2, now) == FrameSubmission::convert);
     Check(WaitingDesktopStatus(DesktopSessionState::waiting_permission) == "permission");
     Check(WaitingDesktopStatus(DesktopSessionState::revoked) == "revoked");
 
@@ -673,7 +553,6 @@ void CheckAutomaticDesktopSelection() {
 
 int main() {
     using namespace p2premote::linux_host;
-    CheckVideoCadence();
     CheckKmsScanout();
     CheckFrameFormatsAndActivity();
     CheckDesktopAccess();

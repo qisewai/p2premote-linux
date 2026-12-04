@@ -1,10 +1,10 @@
 # 构建 P2P Remote 的 MiniRTC
 
-此目录包含可独立构建的 MiniRTC 源码，基于 [上游 MiniRTC](https://github.com/kunkundi/minirtc/tree/f5b53e920db0713b456e23af6a0fe9907d94a612)。与 P2P Remote 集成的信令、统计、弱网传输和画质恢复已经合入源码。Windows 和 Linux 都使用正式构建的恢复包排序行为。
+此目录包含可独立构建的 MiniRTC 源码，基于 [上游 MiniRTC](https://github.com/kunkundi/minirtc/tree/f5b53e920db0713b456e23af6a0fe9907d94a612)。测试分支保留 P2P Remote 的信令、统计和原生编解码接入。视频帧准入、码率、发包和弱网恢复沿用上游实现。
 
 `src/media/video/windows/` 下包含 D3D11、NVENC、Quick Sync 和 AMF 接入。`src/media/video/linux/` 下包含 FFmpeg 的 VA-API、NVENC 和 H.264 解码接入。应用使用 `src/api/minirtc.h` 和 `include/managed_api.h` 提供的接口。
 
-`P2PRemoteMiniRtcApi` 提供基础表 v5 和普通画面补帧表 v9。版本查询对旧的画质实验表 v6 至 v8 返回空指针。
+`P2PRemoteMiniRtcApi` 提供基础表 v5。
 
 ## Windows x64
 

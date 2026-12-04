@@ -4,86 +4,6 @@
 #include <cmath>
 
 namespace minirtc {
-namespace {
-struct DesktopLossTier {
-  int bitrate_percent;
-  int max_fps;
-  double loss_to_lower;
-  double loss_to_raise;
-};
-
-constexpr std::array<DesktopLossTier, 4> kDesktopLossTiers{{
-    {100, 60, 0.03, 0.00},
-    {75, 30, 0.07, 0.01},
-    {50, 20, 0.12, 0.025},
-    {30, 12, 1.00, 0.05},
-}};
-constexpr int64_t kLossSampleIntervalMs = 1000;
-constexpr int64_t kLossDropHoldMs = 2000;
-constexpr int64_t kLossRecoveryHoldMs = 12000;
-constexpr int64_t kFailedRecoveryCooldownMs = 30000;
-}  // namespace
-
-bool DesktopLossBudget::Update(const FecNetworkSnapshot& network) {
-  const auto& feedback = network.feedback;
-  const auto now = network.now_ms;
-  if (last_sample_ms_ >= 0 && now - last_sample_ms_ > 2200) {
-    high_loss_since_ms_ = stable_since_ms_ = -1;
-    last_rtt_ms_ = 0;
-  }
-  // Read at most one rolling one-second snapshot per second. Missing or stale
-  // feedback cannot start a downshift or confirm that losses have recovered.
-  if ((last_sample_ms_ >= 0 && now - last_sample_ms_ < kLossSampleIntervalMs) ||
-      feedback.feedback_generation == generation_ || feedback.samples < 24 ||
-      feedback.last_feedback_ms < 0 || now < feedback.last_feedback_ms ||
-      now - feedback.last_feedback_ms > 750) {
-    return false;
-  }
-  generation_ = feedback.feedback_generation;
-  last_sample_ms_ = now;
-  const bool rtt_unstable = last_rtt_ms_ > 0 && network.rtt_ms > 0 &&
-      std::abs(network.rtt_ms - last_rtt_ms_) > 35;
-  last_rtt_ms_ = network.rtt_ms;
-
-  const auto& current = kDesktopLossTiers[tier_];
-  const auto loss = feedback.loss_rate();
-  if (tier_ + 1 < kDesktopLossTiers.size() && loss >= current.loss_to_lower) {
-    if (high_loss_since_ms_ < 0) high_loss_since_ms_ = now;
-  } else {
-    high_loss_since_ms_ = -1;
-  }
-  if (tier_ > 0 && loss <= current.loss_to_raise && !rtt_unstable &&
-      !network.congested && !network.delay_congested && network.queue_ms < 30) {
-    if (stable_since_ms_ < 0) stable_since_ms_ = now;
-  } else {
-    stable_since_ms_ = -1;
-  }
-
-  if (high_loss_since_ms_ >= 0 && now - high_loss_since_ms_ >= kLossDropHoldMs) {
-    ++tier_;
-    if (last_raise_ms_ >= 0 && now - last_raise_ms_ < kLossRecoveryHoldMs) {
-      recovery_hold_until_ms_ = now + kFailedRecoveryCooldownMs;
-    }
-    last_raise_ms_ = -1;
-  } else if (stable_since_ms_ >= 0 && now >= recovery_hold_until_ms_ &&
-             now - stable_since_ms_ >= kLossRecoveryHoldMs) {
-    --tier_;
-    last_raise_ms_ = now;
-  } else {
-    return false;
-  }
-  high_loss_since_ms_ = stable_since_ms_ = -1;
-  return true;
-}
-
-int64_t DesktopLossBudget::LimitBitrate(int64_t available) const {
-  return std::max<int64_t>(0, available) * kDesktopLossTiers[tier_].bitrate_percent / 100;
-}
-
-int DesktopLossBudget::LimitFrameRate(int configured_fps) const {
-  return std::min(configured_fps, kDesktopLossTiers[tier_].max_fps);
-}
-
 const char *FecDecisionName(FecDecision reason) {
   switch (reason) {
   case FecDecision::kOff:
@@ -154,8 +74,6 @@ FecFeedbackTracker::Snapshot(int64_t now_ms, int64_t rtt_ms) {
     auto &s = result[p.ssrc];
     if (now_ms - p.sent_ms < 1000 && now_ms >= p.sent_ms) {
       s.sent_bps[static_cast<size_t>(p.kind)] += int64_t(p.bytes) * 8;
-      if (p.kind == FecPacketKind::kRtx && now_ms - p.sent_ms < 200)
-        s.recent_rtx_bps += int64_t(p.bytes) * 8 * 5;
       if (p.kind == FecPacketKind::kMedia) {
         payloads[p.ssrc] += p.payload;
         media_bytes[p.ssrc] += p.bytes;
@@ -200,18 +118,14 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
     version_ = version;
     mode_ = mode;
   }
-  // Do not treat an IDR pacing spike on an uncongested link as urgent congestion.
-  const bool urgent = n.congested || n.transport_bps <= 0 ||
-                      (n.delay_congested && n.queue_ms >= 120) ||
-                      n.queue_ms >= 300;
+  // Urgent congestion/zero budget bypasses the normal control cadence.
+  const bool urgent = n.congested || n.queue_ms >= 100 || n.transport_bps <= 0;
   if (!urgent && last_update_ms_ >= 0 && n.now_ms - last_update_ms_ < 200)
     return current_;
   const bool falling =
-      n.delay_congested && previous_bitrate_ > 0 &&
-      n.transport_bps < previous_bitrate_ * 8 / 10;
+      previous_bitrate_ > 0 && n.transport_bps < previous_bitrate_ * 8 / 10;
   const bool growing_queue =
-      (n.delay_congested && n.queue_ms >= 40 && n.queue_ms > previous_queue_ms_ + 10) ||
-      (n.queue_ms >= 180 && n.queue_ms > previous_queue_ms_ + 20);
+      n.queue_ms >= 40 && n.queue_ms > previous_queue_ms_ + 10;
   if (urgent || falling || growing_queue)
     congestion_until_ms_ = n.now_ms + 1000;
   previous_bitrate_ = n.transport_bps;
@@ -280,53 +194,26 @@ FecAdaptationController::Update(FecMode mode, const FecNetworkSnapshot &n) {
   last_feedback_generation_ = f.feedback_generation;
   current_.version = ++version_;
   current_.source_ratio = ratio_;
-  if (mode == FecMode::kOff || n.congested || n.transport_bps <= 0) {
-    current_.keyframe_source_ratio = 0.0;
-  } else if (mode == FecMode::kFixed) {
-    current_.keyframe_source_ratio = 0.50;
-  } else if (!fresh || f.samples < 40) {
-    current_.keyframe_source_ratio = 0.38;
-  } else if (reason == FecDecision::kCongested) {
-    current_.keyframe_source_ratio = 0.25;
-  } else if (f.loss_rate() < 0.005 && f.max_loss_run <= 1 && !n.keyframe_recent) {
-    current_.keyframe_source_ratio = 0.0;
-  } else {
-    const double base_kf = f.max_loss_run >= 3 ? 0.50 : 0.30;
-    current_.keyframe_source_ratio = std::clamp(std::max(ratio_ + 0.15, base_kf), 0.25, 0.50);
-  }
-  current_.recovery_window_ms =
-      n.rtt_ms > 0 ? std::clamp<int64_t>(2 * n.rtt_ms + 120, 180, 450) : 350;
   current_.keyframe_priority = mode == FecMode::kAdaptive;
   current_.reason = reason;
   return current_;
 }
 
 FecProtectionConfig AllocateFecBudget(FecProtectionConfig c, int64_t bps,
-                                      double fraction,
-                                      std::optional<int64_t> recent_media_wire_bps) {
+                                      double fraction) {
   bps = std::clamp<int64_t>(bps, 0, 1000000000);
   c.source_ratio =
       std::isfinite(c.source_ratio) ? std::clamp(c.source_ratio, 0.0, 0.25) : 0;
-  c.keyframe_source_ratio = std::isfinite(c.keyframe_source_ratio)
-                                ? std::clamp(c.keyframe_source_ratio, 0.0, 0.50)
-                                : 0;
-  fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0)
-                                    : kDefaultMediaPayloadFraction;
-  const auto media_wire_bps = static_cast<int64_t>(bps / (1 + c.source_ratio));
-  c.fec_bitrate_bps = bps - media_wire_bps;
-  // A few tiny desktop packets describe the bandwidth already spent on them.
-  // Allow normal RTP payload efficiency for the unused portion of the budget.
-  const auto measured_bps = std::clamp(recent_media_wire_bps.value_or(media_wire_bps),
-                                       int64_t{0}, media_wire_bps);
-  const auto unused_bps = media_wire_bps - measured_bps;
-  c.media_bitrate_bps = static_cast<int64_t>(
-      measured_bps * fraction + unused_bps * std::max(fraction, kDefaultMediaPayloadFraction));
+  fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.05, 1.0) : 0.94;
+  const auto media = static_cast<int64_t>(bps / (1 + c.source_ratio));
+  c.fec_bitrate_bps = bps - media;
+  c.media_bitrate_bps = static_cast<int64_t>(media * fraction);
   return c;
 }
 void FecRateBudget::Refill(int64_t now_ms) {
   if (last_ms_ >= 0 && now_ms >= last_ms_ && rate_bps_ > 0)
     credit_ = std::min(
-        9600.0, credit_ + double(std::min<int64_t>(now_ms - last_ms_, 1000)) *
+        4800.0, credit_ + double(std::min<int64_t>(now_ms - last_ms_, 1000)) *
                               rate_bps_ / 8000);
   if (now_ms < last_ms_)
     credit_ = 0;

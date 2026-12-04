@@ -104,8 +104,7 @@ class RtpVideoReceiver : public ThreadBase {
                         uint32_t packet_count, uint32_t timestamp);
   bool RestoreMediaPacketFromRtx(RtpPacket& rtx_packet,
                                  RtpPacket* media_packet);
-  void TrackPendingFramePacket(uint32_t timestamp, uint16_t sequence_number,
-                               bool keyframe_start = false);
+  void TrackPendingFramePacket(uint32_t timestamp, uint16_t sequence_number);
   bool GetFrameSequenceRange(uint32_t timestamp, const char* codec_name,
                              uint16_t* start_sequence_number,
                              uint16_t* end_sequence_number,
@@ -132,7 +131,6 @@ class RtpVideoReceiver : public ThreadBase {
   void MaybeRetryKeyFrameRequest();
   void OnCompleteKeyFrame(int64_t now_ms);
   bool SendKeyFrameRequest(bool enter_awaiting_state);
-  int64_t ReferenceMaxWaitMs();
   bool RtxEnabled() const { return rtx_ssrc_.load() != 0; }
 
  private:
@@ -177,14 +175,6 @@ class RtpVideoReceiver : public ThreadBase {
     std::optional<uint16_t> last_sequence_number;
     bool recovery_escalated = false;
     bool soft_fir_requested = false;
-    int64_t last_progress_ms = 0;
-
-    bool ReceivingReference(int64_t now_ms, int64_t max_duration_ms) const {
-      // A paced IDR can take several RTTs to serialize, but stop suppressing FIR
-      // if it stalls past the RTT-scaled recovery budget.
-      return is_keyframe && !is_complete && now_ms - last_progress_ms < 250 &&
-             now_ms - arrival_time < max_duration_ms;
-    }
   };
   struct RtpTimestampLess {
     bool operator()(uint32_t lhs, uint32_t rhs) const {

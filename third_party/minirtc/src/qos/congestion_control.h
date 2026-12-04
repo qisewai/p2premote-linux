@@ -22,7 +22,7 @@ using namespace webrtc;
 
 class CongestionControl {
  public:
-  explicit CongestionControl(int desktop_bitrate_bps = 0);
+  CongestionControl();
   ~CongestionControl();
 
  public:
@@ -39,15 +39,6 @@ class CongestionControl {
 
   void SetRepeatedInitialProbing(bool enable);
 
-  NetworkControlUpdate SetVideoBudget(int bitrate_bps, Timestamp now);
-  bool IsDelayCongested(Timestamp now) const;
-  bool DesktopUnderPressure(Timestamp now) const { return now < pressure_until_; }
-  bool DesktopDeliveryFresh(Timestamp now) const {
-    return last_delivery_.IsFinite() && now - last_delivery_ < TimeDelta::Millis(500);
-  }
-  bool TakeDesktopQualityRefresh(int64_t media_bps, int64_t queue_ms, Timestamp now);
-  int64_t DesktopMediaBudget(int64_t available_bps, int64_t queue_ms, Timestamp now);
-
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time);
 
   void MaybeTriggerOnNetworkChanged(NetworkControlUpdate* update,
@@ -55,26 +46,10 @@ class CongestionControl {
 
  private:
   void ClampConstraints();
-  bool DesktopStartupOpen(Timestamp now) const;
-  NetworkControlUpdate ApplyStartingRate(DataRate rate, Timestamp now);
   std::vector<ProbeClusterConfig> ResetConstraints(
       TargetRateConstraints new_constraints);
   PacerConfig GetPacingRates(Timestamp at_time) const;
-  DataRate video_budget_ = DataRate::Zero();
-  const bool quality_first_desktop_;
-  bool initial_desktop_budget_received_ = false;
-  bool desktop_startup_pacing_ = false;
-  Timestamp desktop_startup_until_ = Timestamp::PlusInfinity();
-  int64_t smooth_limit_bps_ = INT64_MAX;
-  bool refresh_after_loss_ = false;
-  Timestamp refresh_good_since_ = Timestamp::PlusInfinity();
-  int64_t delivered_bps_ = 0;
-  Timestamp last_delivery_ = Timestamp::MinusInfinity();
-  Timestamp severe_loss_until_ = Timestamp::MinusInfinity();
-  Timestamp pressure_until_ = Timestamp::MinusInfinity();
-  Timestamp quiet_since_ = Timestamp::MinusInfinity();
-  Timestamp next_change_ = Timestamp::MinusInfinity();
-  bool ProbeNetworkHealthy(Timestamp at_time) const;
+  bool ProbeNetworkHealthy() const;
   std::optional<DataRate> FilterProbeResult(DataRate bitrate, int probe_id,
                                             Timestamp at_time);
   void MaybeApplyPendingProbe(NetworkControlUpdate* update, Timestamp at_time);

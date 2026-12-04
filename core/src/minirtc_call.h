@@ -36,8 +36,6 @@ public:
     void ReceiveSignal(const std::string& payload);
     static bool IsSessionSignal(const std::string& payload);
     void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
-    bool SupportsDesktopRepeat() const noexcept;
-    bool RepeatDesktop(const Nv12Frame& frame);
     bool SetVideoBitrate(int max_bitrate_bps);
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
@@ -66,7 +64,6 @@ public:
     std::uint64_t ReplacedFrames() const;
 
 private:
-    bool SendVideo(const Nv12Frame& frame, std::int64_t capture_qpc, bool repeat);
     static void SignalOut(const char*, size_t, void*) noexcept;
     static void Status(ConnectionStatus, const char*, size_t, void*);
     static void Video(const MiniRtcVideoFrame*, const char*, size_t, const char*, size_t, void*);
@@ -82,7 +79,6 @@ private:
     PeerPtr* peer_{};
     std::vector<IceServerOptions> ice_;
     std::vector<std::uint8_t> nv12_;
-    std::int64_t last_video_submit_qpc_{};
     std::atomic_bool connected_{};
     InputSendState input_send_;
     mutable std::mutex mutex_;

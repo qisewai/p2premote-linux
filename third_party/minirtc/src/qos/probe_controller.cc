@@ -297,28 +297,6 @@ std::vector<ProbeClusterConfig> ProbeController::SetEstimatedBitrate(
   return {};
 }
 
-std::vector<ProbeClusterConfig> ProbeController::MaybeProbeVideoBudget(
-    DataRate budget, DataRate acknowledged, bool healthy, Timestamp now) {
-  // Probe only a sustained active stream below its preset. A measured probe
-  // can raise the media allocation; the configured budget alone cannot.
-  if (now - last_video_feedback_ > TimeDelta::Millis(500))
-    video_demand_since_ = Timestamp::PlusInfinity();
-  last_video_feedback_ = now;
-  if (!network_available_ || !healthy || estimated_bitrate_.IsZero() ||
-      estimated_bitrate_ >= budget * 0.9 ||
-      acknowledged < estimated_bitrate_ * 0.65 ||
-      bandwidth_limited_cause_ != BandwidthLimitedCause::kDelayBasedLimited) {
-    video_demand_since_ = Timestamp::PlusInfinity();
-    return {};
-  }
-  if (video_demand_since_.IsInfinite()) video_demand_since_ = now;
-  if (now - video_demand_since_ < TimeDelta::Seconds(2) ||
-      now - time_last_probing_initiated_ < TimeDelta::Seconds(2) ||
-      state_ != State::kProbingComplete || pending_drop_recovery_ ||
-      pending_path_probe_) return {};
-  return InitiateProbing(now, {std::min(budget, estimated_bitrate_ * 1.5)}, false);
-}
-
 void ProbeController::EnablePeriodicAlrProbing(bool enable) {
   enable_periodic_alr_probing_ = enable;
 }
@@ -347,7 +325,7 @@ void ProbeController::SetRelayPath(bool relay_path) {
     // sooner. This reduces the chance that padding competes with the first
     // keyframes on a lossy TURN allocation.
     config_.first_exponential_probe_scale = 2.0;
-    config_.second_exponential_probe_scale = 2.5;
+    config_.second_exponential_probe_scale = 4.0;
     config_.further_exponential_probe_scale = 1.5;
     config_.further_probe_threshold = 0.85;
     config_.repeated_initial_probing_time_period = TimeDelta::Seconds(3);
@@ -355,10 +333,6 @@ void ProbeController::SetRelayPath(bool relay_path) {
 
     // Apply the same restraint to later allocation and ALR probes so the
     // relay is not hit by a second abrupt burst immediately after startup.
-    // Spread relay probes across several pacing opportunities so a short burst
-    // absorbed by a queue does not look like sustainable capacity.
-    config_.min_probe_duration = TimeDelta::Millis(80);
-    config_.min_probe_delta = TimeDelta::Millis(8);
     config_.alr_probing_interval = TimeDelta::Seconds(8);
     config_.alr_probe_scale = 1.5;
     config_.second_allocation_probe_scale = 1.5;
@@ -477,11 +451,8 @@ std::vector<ProbeClusterConfig> ProbeController::MaybeProbeAfterDrop(
   }
   // Probe capacity rather than raising the media rate without evidence. The
   // normal congestion and configured-rate limits still apply to this burst.
-  DataRate probe_rate = recovery.reference_rate * kProbeFractionAfterDrop;
-  // After a relay collapses, a burst at its former rate can lose the very
-  // keyframe that would restore playback. Grow from the new estimate.
-  if (relay_path_) probe_rate = std::min(probe_rate, estimated_bitrate_ * 1.5);
-  auto probes = InitiateProbing(at_time, {probe_rate}, false);
+  auto probes = InitiateProbing(
+      at_time, {recovery.reference_rate * kProbeFractionAfterDrop}, false);
   recovery.next_attempt = at_time + kDropRecoveryInterval;
   if (!probes.empty()) {
     ++recovery.attempts;

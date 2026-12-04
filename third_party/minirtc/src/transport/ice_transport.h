@@ -86,7 +86,7 @@ class IceTransport {
   int SetTransmissionId(const std::string& transmission_id);
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                     const std::string& stream_name, bool desktop_repeat = false);
+                     const std::string& stream_name);
 
   int RequestVideoKeyFrame(const std::string& stream_name);
 

@@ -125,7 +125,6 @@ private:
     void Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate);
     void Close(std::wstring status, bool intentional);
     void Recover(std::wstring status);
-    void RepeatCachedVideo();
     void UpdateVideoSettings();
     void UpdateConsoleOptions();
     void ApplyAudioOptions();

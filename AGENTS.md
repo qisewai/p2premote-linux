@@ -37,7 +37,7 @@ cmake --build --preset windows-x64-qt-release --target p2premote_qt
 | --- | --- |
 | Qt 界面 | 构建 `p2premote_qt`，验证受影响的窗口和状态切换。涉及状态刷新时覆盖一次无变化的轮询和一次真实变化。 |
 | C++ 核心、协议或插件 | 先构建相关测试目标，再用 `ctest --preset windows-x64-qt-release -R <测试名>` 运行。测试目标和名称见 [CMakeLists.txt](CMakeLists.txt) 与 [cmake/qt-frontend.cmake](cmake/qt-frontend.cmake)。 |
-| 采集、编码和远控延迟 | 按改动检查 `idle_scroll_test`、`continuous_scroll_test`、`encoder_backlog_test` 或 `lan_video_test`。这类验证需要 Windows 和可用的 D3D11 GPU。 |
+| 采集、编码和远控延迟 | 按改动检查 `idle_scroll_test`、`continuous_scroll_test` 或 `lan_video_test`。这类验证需要 Windows 和可用的 D3D11 GPU。 |
 | Go 账号、信令或中继 | 运行 `go -C signaling test ./...`。需要本机联调时可用 `go -C signaling build -o ../out/p2premote_signaling.exe .`，用回环地址和临时数据库启动。 |
 
 完整 Windows 构建后可运行 `ctest --preset windows-x64-qt-release`。交付时说明实际验证过的路径和因环境限制跳过的检查。

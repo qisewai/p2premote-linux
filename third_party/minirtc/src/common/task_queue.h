@@ -14,13 +14,6 @@
 #include <thread>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 #include "any_invocable.h"
 #include "log.h"
 
@@ -28,35 +21,17 @@ namespace minirtc {
 
 class TaskQueue {
  public:
-  enum class Timer { Default, HighResolution };
-
   TaskQueue(std::string task_name, bool log_enabled = false,
-            size_t numThreads = 1, Timer timer = Timer::Default)
+            size_t numThreads = 1)
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
         stop_(false) {
-#if defined(_WIN32)
-    if (timer == Timer::HighResolution && numThreads == 1) {
-      deadline_timer_ = CreateWaitableTimerExW(
-          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-          TIMER_MODIFY_STATE | SYNCHRONIZE);
-      if (deadline_timer_) {
-        deadline_changed_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-      }
-    }
-#endif
     for (size_t i = 0; i < numThreads; ++i) {
       workers_.emplace_back([this]() { this->WorkerThread(); });
     }
   }
 
-  ~TaskQueue() {
-    Stop();
-#if defined(_WIN32)
-    if (deadline_changed_) CloseHandle(deadline_changed_);
-    if (deadline_timer_) CloseHandle(deadline_timer_);
-#endif
-  }
+  ~TaskQueue() { Stop(); }
 
   bool PostTask(AnyInvocable<void()> task) {
     return PostDelayedTask(std::move(task), 0);
@@ -86,7 +61,6 @@ class TaskQueue {
       taskQueue_.swap(cleared_tasks);
     }
     cond_var_.notify_all();
-    WakeDeadlineWait();
   }
 
   void Stop() {
@@ -95,7 +69,6 @@ class TaskQueue {
       stop_ = true;
     }
     cond_var_.notify_all();
-    WakeDeadlineWait();
     for (std::thread& worker : workers_) {
       if (worker.joinable()) {
         worker.join();
@@ -105,36 +78,6 @@ class TaskQueue {
   }
 
  private:
-  void WakeDeadlineWait() {
-#if defined(_WIN32)
-    if (deadline_changed_) SetEvent(deadline_changed_);
-#endif
-  }
-
-  void WaitForDeadline(std::unique_lock<std::mutex>& lock,
-                       std::chrono::steady_clock::time_point deadline) {
-#if defined(_WIN32)
-    if (deadline_changed_ && !deadline_wait_failed_) {
-      using WindowsTicks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
-      const auto remaining = deadline - std::chrono::steady_clock::now();
-      if (remaining <= std::chrono::steady_clock::duration::zero()) return;
-      // Relative Windows waitable-timer deadlines use negative 100 ns units.
-      LARGE_INTEGER due{};
-      due.QuadPart = -std::chrono::ceil<WindowsTicks>(remaining).count();
-      if (SetWaitableTimer(deadline_timer_, &due, 0, nullptr, nullptr, FALSE)) {
-        const HANDLE handles[] = {deadline_timer_, deadline_changed_};
-        lock.unlock();
-        const auto result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
-        lock.lock();
-        deadline_wait_failed_ = result == WAIT_FAILED;
-        return;  // Recheck the queue even if the wait failed.
-      }
-      deadline_wait_failed_ = true;
-    }
-#endif
-    cond_var_.wait_until(lock, deadline);
-  }
-
   bool PostDelayedTaskAt(
       AnyInvocable<void()> task,
       std::chrono::steady_clock::time_point execute_time) {
@@ -151,7 +94,6 @@ class TaskQueue {
     }
     if (notify) {
       cond_var_.notify_one();
-      WakeDeadlineWait();
     }
     return true;
   }
@@ -207,7 +149,7 @@ class TaskQueue {
           auto execute_time = top.execute_time;
 
           if (execute_time > now) {
-            WaitForDeadline(lock, execute_time);
+            cond_var_.wait_until(lock, execute_time);
             if (stop_) return;
             continue;
           }
@@ -255,11 +197,6 @@ class TaskQueue {
   std::condition_variable cond_var_;
   bool stop_;
   uint64_t next_sequence_id_ = 0;
-#if defined(_WIN32)
-  HANDLE deadline_timer_ = nullptr;
-  HANDLE deadline_changed_ = nullptr;
-  bool deadline_wait_failed_ = false;
-#endif
 
   inline static thread_local const TaskQueue* current_queue_ = nullptr;
 };
