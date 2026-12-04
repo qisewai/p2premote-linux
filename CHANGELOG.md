@@ -2,6 +2,14 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.5.0
+
+- Automatically select X11 or Wayland DRM/KMS for the Linux host service. Supported Wayland sessions include remote keyboard and mouse, file transfer, bidirectional clipboard, and TCP forwarding.
+- Open a separate Linux desktop for LAN or account connections. Choose Plasma Wayland or a supported Ubuntu GNOME, UKUI, or XFCE session.
+- Send Linux desktop video at up to 60 fps, with optional VA-API or NVENC hardware encoding. Improve Linux viewer frame presentation and align desktop color conversion across platforms.
+- Prioritize fresh desktop frames during motion and send a short burst of frames after the desktop settles. Windows prefers native NVENC, Quick Sync, or AMF encoding when available and falls back to OpenH264.
+- Switch between the main window and remote desktop, and manage sessions with a redesigned tab strip and a borderless video area.
+
 ## 0.4.1
 
 - Start desktop streams at the selected quality budget on direct and TURN connections. Sustained packet loss lowers bitrate and frame rate while keeping the selected resolution.
