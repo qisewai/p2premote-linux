@@ -33,6 +33,7 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTabBar>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -57,10 +58,18 @@ QString overlayVisibilityId(const p2premote::PluginOverlayItem& item) {
 }
 
 constexpr int kTabStripHeight = 40;
-constexpr int kBridgeHeight = 4;
+constexpr int kBridgeHeight = 3;
 constexpr int kTabTop = 6;
-constexpr qreal kTopRadius = 9.0;
-constexpr qreal kFootRadius = 9.0;
+constexpr int kTabWidth = 196;
+constexpr int kMinTabWidth = 108;
+constexpr int kTabIconSize = 16;
+constexpr int kTabIconInset = 16;
+constexpr int kTabIconGap = 8;
+constexpr int kTabCloseSize = 22;
+constexpr int kTabCloseInset = 12;
+constexpr int kTabTextGap = 4;
+constexpr qreal kTopRadius = 10.0;
+constexpr qreal kFootRadius = 8.0;
 
 #if defined(Q_OS_WIN)
 // Qt accounts for the native resize frame while we draw the title bar ourselves.
@@ -71,6 +80,12 @@ constexpr auto kRemoteWindowFlags = Qt::Window | Qt::FramelessWindowHint;
 
 QColor tabActiveColor(const ThemePalette& theme) {
     return theme.is_dark ? QColor(theme.surface_alt) : QColor(theme.surface);
+}
+
+QColor tabOutlineColor(const ThemePalette& theme) {
+    QColor color(theme.border_strong);
+    color.setAlpha(165);
+    return color;
 }
 
 QIcon makeControlCenterIcon(const QColor& color) {
@@ -103,7 +118,7 @@ protected:
         const int bridge_top = height() - kBridgeHeight;
         if (bridge_top > 0) {
             painter.fillRect(QRect(0, bridge_top, width(), kBridgeHeight), tabActiveColor(theme));
-            painter.setPen(QPen(QColor(theme.border), 1.0));
+            painter.setPen(QPen(tabOutlineColor(theme), 1.0));
             painter.drawLine(QPointF(0.0, bridge_top + 0.5), QPointF(static_cast<qreal>(width()), bridge_top + 0.5));
         }
     }
@@ -113,7 +128,7 @@ class TabCloseButton final : public QAbstractButton {
 public:
     explicit TabCloseButton(QWidget* parent) : QAbstractButton(parent) {
         setAttribute(Qt::WA_Hover, true);
-        setFixedSize(20, 20);
+        setFixedSize(kTabCloseSize, kTabCloseSize);
         setFocusPolicy(Qt::NoFocus);
         setToolTip(QStringLiteral("关闭标签页"));
         setAccessibleName(toolTip());
@@ -158,12 +173,11 @@ protected:
             }
             painter.drawEllipse(QRectF(rect()).adjusted(1.5, 1.5, -1.5, -1.5));
         }
-        QColor stroke = hot ? QColor(theme.text)
-            : (tab_active_ ? QColor(theme.text_secondary) : QColor(theme.text_muted));
-        painter.setPen(QPen(stroke, 1.3, Qt::SolidLine, Qt::RoundCap));
+        const QColor stroke(hot || tab_active_ ? theme.text : theme.text_secondary);
+        painter.setPen(QPen(stroke, 1.5, Qt::SolidLine, Qt::RoundCap));
         const auto center = QRectF(rect()).center();
-        painter.drawLine(center + QPointF(-3.2, -3.2), center + QPointF(3.2, 3.2));
-        painter.drawLine(center + QPointF(-3.2, 3.2), center + QPointF(3.2, -3.2));
+        painter.drawLine(center + QPointF(-3.5, -3.5), center + QPointF(3.5, 3.5));
+        painter.drawLine(center + QPointF(-3.5, 3.5), center + QPointF(3.5, -3.5));
     }
 
 private:
@@ -177,6 +191,9 @@ public:
         setAttribute(Qt::WA_Hover, true);
         setMouseTracking(true);
         setFixedHeight(kTabStripHeight);
+        for (auto* button : findChildren<QToolButton*>(Qt::FindDirectChildrenOnly)) {
+            connect(button, &QToolButton::clicked, this, [this] { layoutCloseButtons(); });
+        }
         connect(this, &QTabBar::currentChanged, this, [this](int) {
             layoutCloseButtons();
             update();
@@ -251,70 +268,63 @@ protected:
         }
     }
 
-    QSize tabSizeHint(int index) const override {
-        constexpr int chrome_padding = static_cast<int>(kFootRadius * 2) + 24 + 34;
-        const int width = fontMetrics().horizontalAdvance(tabText(index)) + chrome_padding;
-        return QSize(std::clamp(width, 146, 240), kTabStripHeight);
-    }
+    QSize tabSizeHint(int) const override { return {kTabWidth, kTabStripHeight}; }
+    QSize minimumTabSizeHint(int) const override { return {kMinTabWidth, kTabStripHeight}; }
 
     void paintEvent(QPaintEvent*) override {
         const auto& theme = AppTheme::current();
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
 
+        painter.setClipRect(tabViewport());
         const qreal base_y = static_cast<qreal>(height() - kBridgeHeight) + 0.5;
         const int current = currentIndex();
         const QColor active_bg = tabActiveColor(theme);
-        const QColor border_color(theme.border);
+        const QColor outline_color = tabOutlineColor(theme);
+        const QColor divider_color(theme.border_strong);
+        QFont font = this->font();
+        font.setPixelSize(theme.font_size);
+        font.setWeight(QFont::Normal);
+        painter.setFont(font);
+        const QFontMetrics metrics(font);
 
         auto paintTabContent = [&](int i, const QRectF& r, bool selected) {
-            const qreal body_left = r.left() + kFootRadius;
-            const qreal body_right = r.right() - kFootRadius;
-            const qreal body_top = static_cast<qreal>(kTabTop);
-            const qreal body_h = base_y - body_top;
-            const qreal cy = body_top + body_h / 2.0;
-
+            constexpr int body_height = kTabStripHeight - kBridgeHeight - kTabTop;
+            int text_left = qRound(r.left()) + kTabIconInset;
             const QIcon icon = tabIcon(i);
             if (!icon.isNull()) {
-                const QPixmap pm = icon.pixmap(10, 10);
-                painter.drawPixmap(QPointF(body_left + 10.0, cy - 5.0), pm);
+                icon.paint(&painter, QRect(text_left, kTabTop + (body_height - kTabIconSize) / 2,
+                    kTabIconSize, kTabIconSize));
+                text_left += kTabIconSize + kTabIconGap;
             }
 
-            const qreal text_left = body_left + 26.0;
-            const qreal text_right = body_right - 30.0;
-            if (text_right > text_left) {
-                QFont font = this->font();
-                font.setPixelSize(std::max(12, theme.font_size - 1));
-                font.setWeight(selected ? QFont::DemiBold : QFont::Normal);
-                painter.setFont(font);
+            const int text_width = qRound(r.right()) - kTabCloseInset - kTabCloseSize - kTabTextGap - text_left;
+            if (text_width > 0) {
                 painter.setPen(QColor(selected || i == hovered_tab_ ? theme.text : theme.text_secondary));
-                const QString elided = QFontMetrics(font).elidedText(
-                    tabText(i), Qt::ElideRight, static_cast<int>(text_right - text_left));
-                painter.drawText(QRectF(text_left, body_top, text_right - text_left, body_h),
-                    Qt::AlignVCenter | Qt::AlignLeft, elided);
+                painter.drawText(QRect(text_left, kTabTop, text_width, body_height),
+                    Qt::AlignVCenter | Qt::AlignLeft, metrics.elidedText(tabText(i), Qt::ElideRight, text_width));
             }
         };
 
-        // 1. Paint inactive tabs first (with hover pill and Chrome-style dividers)
         for (int i = 0; i < count(); ++i) {
             if (i == current) continue;
             const QRectF r = tabRect(i);
             if (!r.isValid()) continue;
 
             if (i == hovered_tab_) {
-                const QRectF pill(r.left() + kFootRadius - 2.0, kTabTop + 1.0,
-                    r.width() - (kFootRadius - 2.0) * 2.0, base_y - kTabTop - 4.0);
+                const QRectF hover(r.left() + 2.0, kTabTop + 1.0,
+                    r.width() - 4.0, base_y - kTabTop - 3.0);
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(QColor(theme.surface_hover));
-                painter.drawRoundedRect(pill, 7.5, 7.5);
+                painter.setBrush(QColor(theme.is_dark ? theme.surface_hover : theme.surface_pressed));
+                painter.drawRoundedRect(hover, 8.0, 8.0);
             }
 
-            // Vertical divider on right edge when neither this nor next tab is selected or hovered
-            const bool next_active = (i + 1 == current) || (i + 1 == hovered_tab_);
-            if (i != hovered_tab_ && !next_active && i + 1 < count()) {
-                painter.setPen(QPen(border_color, 1.0));
-                const qreal dx = std::floor(r.right()) - 0.5;
-                painter.drawLine(QPointF(dx, kTabTop + 7.0), QPointF(dx, base_y - 7.0));
+            const int next = i + (layoutDirection() == Qt::RightToLeft ? -1 : 1);
+            if (i != hovered_tab_ && next >= 0 && next < count() && next != current && next != hovered_tab_) {
+                painter.setPen(QPen(divider_color, 1.0, Qt::SolidLine, Qt::RoundCap));
+                const qreal x = r.right() - 0.5;
+                const qreal center = (base_y + kTabTop) / 2.0;
+                painter.drawLine(QPointF(x, center - 7.0), QPointF(x, center + 7.0));
             }
 
             paintTabContent(i, r, false);
@@ -356,7 +366,7 @@ protected:
 
                 // Crisp rim along the curve that merges seamlessly into the bridge's top hairline
                 painter.setBrush(Qt::NoBrush);
-                painter.setPen(QPen(border_color, 1.0));
+                painter.setPen(QPen(outline_color, 1.0));
                 painter.drawPath(outline);
 
                 paintTabContent(current, r, true);
@@ -365,19 +375,34 @@ protected:
     }
 
 private:
+    QRect tabViewport() const {
+        QRect viewport = rect();
+        for (const auto* button : findChildren<QToolButton*>(Qt::FindDirectChildrenOnly)) {
+            if (!button->isVisibleTo(this)) continue;
+            const auto bounds = button->geometry();
+            if (bounds.center().x() < rect().center().x()) {
+                viewport.setLeft(std::max(viewport.left(), bounds.right() + 1));
+            } else {
+                viewport.setRight(std::min(viewport.right(), bounds.left() - 1));
+            }
+        }
+        return viewport;
+    }
+
     void layoutCloseButtons() {
         const int current = currentIndex();
         const int body_h = height() - kBridgeHeight - kTabTop;
+        const QRect viewport = tabViewport();
         for (int i = 0; i < static_cast<int>(close_buttons_.size()); ++i) {
             auto* btn = close_buttons_[static_cast<size_t>(i)];
             const QRect r = tabRect(i);
-            if (!r.isValid() || r.width() < 60) {
+            const QRect bounds(r.x() + r.width() - kTabCloseInset - btn->width(),
+                kTabTop + (body_h - btn->height()) / 2, btn->width(), btn->height());
+            if (r.width() < kMinTabWidth || !viewport.contains(bounds)) {
                 btn->hide();
                 continue;
             }
-            const int x = r.right() - static_cast<int>(kFootRadius) - 6 - btn->width();
-            const int y = kTabTop + (body_h - btn->height()) / 2;
-            btn->move(x, y);
+            btn->move(bounds.topLeft());
             btn->setTabActive(i == current);
             btn->show();
             btn->raise();
@@ -388,15 +413,27 @@ private:
     std::vector<TabCloseButton*> close_buttons_;
 };
 
-QIcon statusDotIcon(const QColor& color) {
-    QPixmap pix(10, 10);
-    pix.fill(Qt::transparent);
-    QPainter painter(&pix);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(Qt::NoPen);
-    painter.setBrush(color);
-    painter.drawEllipse(1, 1, 8, 8);
-    return QIcon(pix);
+QIcon sessionStatusIcon(const QColor& color) {
+    QIcon icon;
+    for (const int scale : {1, 2}) {
+        QPixmap pix(kTabIconSize * scale, kTabIconSize * scale);
+        pix.setDevicePixelRatio(scale);
+        pix.fill(Qt::transparent);
+        {
+            QPainter painter(&pix);
+            painter.setRenderHint(QPainter::Antialiasing, true);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(color);
+            painter.drawRoundedRect(QRectF(0.5, 0.5, 15, 15), 4, 4);
+            painter.setBrush(Qt::NoBrush);
+            painter.setPen(QPen(QColor("#11151d"), 1.1, Qt::SolidLine, Qt::RoundCap));
+            painter.drawRoundedRect(QRectF(3.6, 4.2, 8.8, 6.2), 1.0, 1.0);
+            painter.drawLine(QPointF(8, 10.4), QPointF(8, 12.5));
+            painter.drawLine(QPointF(6, 12.5), QPointF(10, 12.5));
+        }
+        icon.addPixmap(pix);
+    }
+    return icon;
 }
 
 void addMenuSection(QMenu& menu, const QString& name) {
@@ -529,9 +566,9 @@ public:
     }
 
     QIcon tabIcon() const {
-        static const auto connected = statusDotIcon(QColor(0x22, 0xc5, 0x5e));
-        static const auto connecting = statusDotIcon(QColor(0xf5, 0x9e, 0x0b));
-        static const auto stopped = statusDotIcon(QColor(0x64, 0x74, 0x8b));
+        static const auto connected = sessionStatusIcon(QColor(0x22, 0xc5, 0x5e));
+        static const auto connecting = sessionStatusIcon(QColor(0xf5, 0x9e, 0x0b));
+        static const auto stopped = sessionStatusIcon(QColor(0x94, 0xa3, 0xb8));
         if (playing()) return connected;
         return active() ? connecting : stopped;
     }
@@ -755,7 +792,7 @@ RemoteWindow::RemoteWindow()
     tabs_->setDrawBase(false);
     tabs_->setExpanding(false);
     tabs_->setUsesScrollButtons(true);
-    tabs_->setIconSize(QSize(10, 10));
+    tabs_->setIconSize(QSize(kTabIconSize, kTabIconSize));
     tabs_->setElideMode(Qt::ElideRight);
     tab_row->addWidget(tabs_, 0, Qt::AlignBottom);
 
