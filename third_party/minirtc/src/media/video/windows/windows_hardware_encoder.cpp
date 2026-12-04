@@ -51,7 +51,6 @@ std::unique_ptr<MediaCodec> CreateWindowsH264Encoder(std::shared_ptr<SystemClock
             if (auto encoder = factory(clock, encode_device.get(), config)) return encoder;
         }
     }
-    LOG_ERROR("No native GPU could initialize a Windows H.264 encoder");
     return nullptr;
 }
 

@@ -105,7 +105,11 @@ VideoEncoderFactory::CreateInitializedVideoEncoder(
     void* windows_d3d11_device) {
 #if defined(_WIN32)
   if (hardware_acceleration && codec_type == VideoCodecType::H264) {
-    return CreateWindowsH264Encoder(clock, config, windows_d3d11_device);
+    if (auto encoder = CreateWindowsH264Encoder(clock, config, windows_d3d11_device)) {
+      return encoder;
+    }
+    LOG_WARN("No native Windows H.264 encoder could initialize; falling back to OpenH264");
+    hardware_acceleration = false;
   }
 #endif
   auto encoder = CreateVideoEncoder(clock, hardware_acceleration, codec_type);
