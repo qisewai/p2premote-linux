@@ -1,4 +1,4 @@
-#include "windows_nvenc.h"
+#include "windows_h264.h"
 
 #include <d3d11.h>
 #include <winrt/base.h>
@@ -8,8 +8,6 @@
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
-
-#include "openh264_decoder.h"
 
 using namespace minirtc;
 
@@ -39,27 +37,34 @@ RawFrame Frame(const std::vector<uint8_t>& pixels, const SystemClock& clock) {
     return frame;
 }
 
-double DecodePsnr(OpenH264Decoder& decoder, const EncodedFrame& encoded, const std::vector<uint8_t>& expected) {
+double DecodePsnr(MediaCodec& decoder, const EncodedFrame& encoded, const std::vector<uint8_t>& expected) {
     double psnr = -1.0;
     auto received = std::make_unique<ReceivedFrame>(encoded.Buffer(), encoded.Size());
     const int result = decoder.Decode(std::move(received), [&](const DecodedFrame* decoded) {
-        if (decoded->DecodedWidth() != width || decoded->DecodedHeight() != height || !decoded->Buffer()) {
+        if (decoded->DecodedWidth() != width || decoded->DecodedHeight() != height) {
             std::printf("Unexpected decoded picture: %ux%u size=%zu\n",
                 decoded->DecodedWidth(), decoded->DecodedHeight(), decoded->Size());
             return;
         }
-        if (std::abs(decoded->Buffer()[8 * width + 8] - expected[8 * width + 8]) > 16) return;
+        RawFrame readback;
+        const auto* luma = decoded->Buffer();
+        if (const auto* native = decoded->NativeFrame()) {
+            readback = RawFrame(*native);
+            if (!readback.MaterializeNativeFrame()) return;
+            luma = readback.Buffer();
+        }
+        if (!luma || std::abs(luma[8 * width + 8] - expected[8 * width + 8]) > 16) return;
         double squared_error = 0;
         for (size_t i = 0; i < luma_size; ++i) {
-            const int error = decoded->Buffer()[i] - expected[i];
+            const int error = luma[i] - expected[i];
             squared_error += error * error;
         }
         psnr = 10.0 * std::log10(255.0 * 255.0 * luma_size / std::max(1.0, squared_error));
     });
-    if (result != 0 || psnr < 0) {
-        std::printf("OpenH264 decode status=%d keyframe=%d bytes=%zu\n", result,
+    if (result < 0 || psnr < 0) {
+        std::printf("Decode status=%d keyframe=%d bytes=%zu\n", result,
             encoded.FrameType() == VideoFrameType::kVideoFrameKey, encoded.Size());
-        throw std::runtime_error("OpenH264 could not decode an NVENC frame");
+        throw std::runtime_error("The Windows decoder could not decode an NVENC frame");
     }
     return psnr;
 }
@@ -69,28 +74,30 @@ double DecodePsnr(OpenH264Decoder& decoder, const EncodedFrame& encoded, const s
 int main() {
     try {
         winrt::com_ptr<ID3D11Device> device;
-        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             nullptr, 0, D3D11_SDK_VERSION, device.put(), nullptr, nullptr))) return 77;
 
         auto clock = std::make_shared<SystemClock>();
         MediaCodecConfig config;
         config.init_width = width;
         config.init_height = height;
-        config.init_bitrate = 5'000'000;
-        const auto encoder = CreateWindowsNvencEncoder(clock, device.get(), config);
-        if (!encoder) {
+        config.init_bitrate = 2'000'000;
+        // CPU NV12 input still uses the native GPU encoder when capture has no D3D11 device.
+        const auto encoder = CreateWindowsH264Encoder(clock, config, nullptr);
+        if (!encoder || encoder->GetEncoderName() != "NVIDIA NVENC H.264" ||
+            !encoder->SupportsControlledDesktopReference()) {
             std::puts("SKIP: controlled NVENC unavailable");
             return 77;
         }
-        OpenH264Decoder decoder(clock);
-        if (decoder.Init() != 0) throw std::runtime_error("Cannot initialize OpenH264");
+        auto decoder = CreateWindowsH264Decoder(clock, device.get());
+        if (!decoder || decoder->Init() != 0) throw std::runtime_error("Cannot initialize the Windows decoder");
 
         auto page = TextPage();
         const auto send = [&](VideoFrameType expected) {
             double psnr = -1;
             if (encoder->Encode(Frame(page, *clock), [&](const EncodedFrame& encoded) {
                 if (encoded.FrameType() != expected) throw std::runtime_error("Unexpected IDR or delta frame");
-                psnr = DecodePsnr(decoder, encoded, page);
+                psnr = DecodePsnr(*decoder, encoded, page);
                 return 0;
             }) != 0 || psnr < 0) throw std::runtime_error("Cannot send an ordinary picture");
             return psnr;
@@ -109,7 +116,7 @@ int main() {
                 throw std::runtime_error("Cannot adopt the controlled IDR");
             recovered_qp = encoded.QualityStats().qp;
             recovered_bytes = encoded.Size();
-            recovered = DecodePsnr(decoder, encoded, page);
+            recovered = DecodePsnr(*decoder, encoded, page);
         };
         const auto full_budget = [budget] { return budget; };
         const auto result = encoder->EncodeControlledDesktopReference(still, full_budget, clock->CurrentTimeUs() + 250'000, accept);

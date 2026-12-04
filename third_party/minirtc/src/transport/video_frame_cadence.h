@@ -17,7 +17,7 @@ namespace minirtc {
 // do not accumulate a burst of overdue frames after capture pauses.
 class VideoFrameCadence {
  public:
-  // A sparse desktop refresh may immediately precede the first scroll frame.
+  // A desktop repeat may immediately precede the first scroll frame.
   // Allow exactly one close pair, then anchor the normal cadence to motion.
   bool CanResumeDesktop(int64_t now_us) const {
     return resume_until_us_ != 0 && now_us <= resume_until_us_;

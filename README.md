@@ -200,7 +200,7 @@ Host 和 Viewer 在局域网整桌面控制中会协商本地光标。Host 单�
 
 用 `Start-Viewer-SyncedCursor.cmd` 或给局域网 Viewer 加 `--video-cursor`，可以对照画面同步光标。Windows 将 Host 光标与桌面合到同一条视频流里，拖拽时 Viewer 看到两者一起更新。这个模式下光标响应也受视频回显延迟影响。
 
-局域网直连的 Viewer 使用 0–30 ms 的 WebRTC 播放目标范围。局域网直连和选中 UDP 直连的 MiniRTC 会话都使用 DXGI 同步间隔 0。`--test-playout-delay` 可独立将 WebRTC 播放延迟目标设为 0 ms。其他模式可用 `--test-present-immediate` 验证 DXGI 同步间隔 0。
+局域网直连和选中 UDP 直连的 MiniRTC 会话使用 DXGI 同步间隔 0。
 
 局域网 Host 的 WebRTC 屏幕共享使用 6 Mbps 的初始带宽估计、更高的短时发包速率和约 30 ms 的发送队列排空目标。编码码率上限由画质档位决定，拥塞控制仍根据网络反馈调整发送预算。
 
@@ -214,17 +214,15 @@ Viewer 状态栏显示「直写上屏」时，GPU 在一次视频处理操作里
 
 Windows Host 使用 DXGI Desktop Duplication 采集桌面。视频会话启动时会请求唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若 Windows 被控服务等待 DXGI 首帧超过一秒，会在普通桌面上用 GDI 以最高 60 fps 采样，静止时复用已转换的画面，DXGI 恢复出帧后自动切回。若主控端仍未收到首帧，会显示提示并继续等待画面。
 
-Windows 和 Linux 被控端共用停稳策略。源画面保持相同时，最快每 55 ms 复用最后一张源画面提交一次补帧，短时最多提交 3 次，然后按每秒一帧发送。源画面停稳至少 150 ms 后，如果停稳前 250 ms 内运动帧的 QP 达到过 30、可用视频码率至少 8 Mbps、发送队列为空且未进入丢包降档，支持可控参考帧的 H.264 硬件编码器可尝试发送一张高质量 IDR。IDR 通过实际大小和发送预算检查后才替换编码参考帧，成功则提前结束普通补帧。编码或发送积压也会提前结束这一轮补帧。画面重新变化时优先提交新采集帧，尚未发送的旧 IDR 候选失效。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧对照版。
+Windows 和 Linux 被控端共用停稳策略。源画面保持相同时，最快每 55 ms 复用最后一张源画面提交一次补帧，短时最多提交 3 次，然后按每秒一帧发送。源画面停稳至少 150 ms 后，如果停稳前 250 ms 内运动帧的 QP 达到过 30、可用视频码率至少 8 Mbps、发送队列为空且未进入丢包降档，支持可控参考帧的 H.264 硬件编码器可尝试发送一张高质量 IDR。IDR 通过实际大小和发送预算检查后才替换编码参考帧，成功则提前结束普通补帧。编码或发送积压也会提前结束这一轮补帧。画面重新变化时优先提交新采集帧，尚未发送的旧 IDR 候选失效。
 
-Windows 被控服务会尝试创建 D3D11 编码设备，编码控制台工作进程通过共享内存送来的 NV12 画面。根据编码设备的显卡和驱动，选用 Intel Quick Sync（oneVPL）、AMD AMF 或 NVIDIA NVENC 编码 H.264 Baseline。专用编码器不可用时，先尝试 Media Foundation，再回退到 OpenH264。运动时按链路预算使用可变码率。
+Windows 被控端用 NVIDIA NVENC、Intel Quick Sync（oneVPL）或 AMD AMF 编码 H.264，运动时按链路预算使用可变码率。优先使用采集设备对应的显卡。该显卡无法初始化编码器时，尝试其他受支持的硬件适配器，并按需将 NV12 画面回读后交给编码器。找不到可用硬件编码器时，会话初始化失败，日志记录原因。
 
-NVIDIA 显卡和驱动支持 NVENC 12.2 的编码状态保存、首帧视频预算达到 4 Mbps 时，直接使用 NVENC。停稳补帧沿用运动阶段的编码器和参考帧链。可用环境变量 `P2PREMOTE_DISABLE_NVENC=1` 对照测量 Media Foundation。主控请求完整帧（FIR）时，被控端按正常恢复流程编码关键帧。
+NVENC 使用 H.264 High。支持保存编码状态的 NVIDIA 显卡和驱动可以在运行中的编码器上试编停稳 IDR。Quick Sync 和 AMF 可用同一后端试编候选 IDR。主控请求完整帧（FIR）时，被控端按正常恢复流程编码关键帧。
 
 使用 `--latency-trace` 时，`h264_gop` 记录驱动接受的 GOP 帧数，`h264_encoded` 的位 0 表示实际 IDR、位 1 表示 WebRTC 请求了关键帧。Viewer 的 `h264_decode_input` 与 `frame_present_submitted` 使用同一个 RTP 时间戳，可对齐关键帧和呈现时间。进行静止画质对照时，让全屏静态图覆盖被控端的状态栏、系统时钟和其他会更新的界面。
 
 排查实时性时，给两端加 `--latency-trace <目录>`，或使用测试包的 Diagnostics 启动脚本。正常断开后，CSV 记录本机单调时钟上的输入序号、视频 RTP 序号及大小、带宽估计、编码目标码率、解码和提交呈现事件。两端的输入序号和 RTP 标识可用于匹配，跨机时间仍需先对齐。日志到达容量上限后会统计省略事件数。
-
-编译工作区中的 `codec_probe.exe` 可以单机验证 H.264 编解码、GPU 纹理和 720p 至 1080p 的尺寸切换。探针报告的是媒体转换耗时。键鼠到画面回显的延迟需要用串流连接测试。
 
 ### 自动验证静止后滚动首帧
 
@@ -241,9 +239,7 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 运行 `idle_scroll_test.exe --encoder-backlog` 可检查编码积压时的拖动回显。测试短暂阻塞 GPU，同时提交多个位置不同的画面，释放 GPU 后验证主控能收到最后一个位置。
 
-运行 `idle_scroll_test.exe --static-detail` 可检查编码器在低码率下的静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和连续提交 36 张静止源帧后的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
-
-`idle_scroll_test.exe --ordinary-desktop-repeat` 验证最多 3 次短时补帧、每秒一帧的静止节拍，以及补帧排队时出现第一张新画面后的解码延迟。测试覆盖 CPU NV12 和 D3D11 纹理输入。`--settled-recovery`、`--settled-keyframe-retry` 和 `--settled-overwrite` 用于验证 MiniRTC 的按需关键帧恢复接口。
+`idle_scroll_test.exe --ordinary-desktop-repeat` 验证最多 3 次短时补帧、每秒一帧的静止节拍，以及补帧排队时出现第一张新画面后的解码延迟。测试覆盖 CPU NV12 和 D3D11 纹理输入。
 
 ## 公网连接测试
 

@@ -4,6 +4,8 @@
 
 `src/media/video/windows/` 下包含 D3D11、NVENC、Quick Sync 和 AMF 接入。`src/media/video/linux/` 下包含 FFmpeg 的 VA-API、NVENC 和 H.264 解码接入。应用使用 `src/api/minirtc.h` 和 `include/managed_api.h` 提供的接口。
 
+`P2PRemoteMiniRtcApi` 提供基础表 v5 和普通画面补帧表 v9。版本查询对旧的画质实验表 v6 至 v8 返回空指针。
+
 ## Windows x64
 
 使用 VS 2022 x64 Developer PowerShell、Windows SDK、CMake 和 Xmake 3.1.1。在此目录运行下列命令，默认把 DLL、头文件和许可文件写入 `out/minirtc/`。

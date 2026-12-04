@@ -104,9 +104,8 @@ VideoEncoderFactory::CreateInitializedVideoEncoder(
     bool hardware_acceleration, VideoCodecType codec_type,
     void* windows_d3d11_device) {
 #if defined(_WIN32)
-  if (hardware_acceleration && windows_d3d11_device && codec_type == VideoCodecType::H264) {
-    auto encoder = CreateWindowsH264Encoder(clock, windows_d3d11_device);
-    return encoder->Init(config) == 0 ? std::move(encoder) : nullptr;
+  if (hardware_acceleration && codec_type == VideoCodecType::H264) {
+    return CreateWindowsH264Encoder(clock, config, windows_d3d11_device);
   }
 #endif
   auto encoder = CreateVideoEncoder(clock, hardware_acceleration, codec_type);

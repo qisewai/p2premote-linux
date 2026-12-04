@@ -61,12 +61,11 @@ public:
         size_t size{};
         if (!raw.Buffer() || !GetNv12FrameSize(raw.Width(), raw.Height(), &size) || raw.Size() < size) return -1;
         const auto bitrate = wanted_bitrate_.load();
-        const bool wants_refresh = refresh_idr_.load();
         if (!software_) {
             const auto now = std::chrono::steady_clock::now();
             const auto threshold = active_bitrate_ / 5;
             const bool rate_changed = (bitrate < active_bitrate_ - threshold || bitrate > active_bitrate_ + threshold) &&
-                ((wants_refresh && bitrate > active_bitrate_) || now - last_open_ >= std::chrono::seconds(2));
+                now - last_open_ >= std::chrono::seconds(2);
             if (!encoder_ || width != width_.load() || height != height_.load() || rate_changed) {
                 // Reopen for substantial changes so the driver uses the current VBV budget.
                 if (!Open(width, height, bitrate) && !Fallback(width, height, bitrate)) return -1;
@@ -78,10 +77,7 @@ public:
             software_->SetTargetBitrate(bitrate);
             active_bitrate_ = bitrate;
         }
-        if (refresh_idr_.exchange(false)) {
-            request_idr_.store(false);
-            software_->ForceIdrForDesktopRefresh();
-        } else if (request_idr_.exchange(false)) {
+        if (request_idr_.exchange(false)) {
             software_->ForceIdr();
         }
         width_.store(width);
@@ -90,12 +86,6 @@ public:
     }
 
     int ForceIdr() override {
-        request_idr_.store(true);
-        return 0;
-    }
-
-    int ForceIdrForDesktopRefresh() override {
-        refresh_idr_.store(true);
         request_idr_.store(true);
         return 0;
     }
@@ -118,8 +108,7 @@ public:
     }
 
     bool SupportsStagedDesktopReference() const override {
-        return config_.allow_controlled_desktop_reference &&
-            config_.video_content_type == VideoContentType::ScreenContent &&
+        return config_.video_content_type == VideoContentType::ScreenContent &&
             config_.video_degradation_preference == VideoDegradationPreference::MaintainResolution &&
             !using_software_.load();
     }
@@ -255,8 +244,7 @@ private:
             frame = surface_;
         }
         frame->pts = next_pts_++;
-        const bool refresh = refresh_idr_.exchange(false);
-        const bool idr = request_idr_.exchange(false) || refresh;
+        const bool idr = request_idr_.exchange(false);
         frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
         if (avcodec_send_frame(encoder_, frame) < 0) return false;
         capture_times_.emplace_back(frame->pts, raw.CapturedTimestamp());
@@ -312,7 +300,7 @@ private:
     AVFrame* surface_{};
     AVPacket* packet_{};
     std::atomic<int> width_{}, height_{}, wanted_bitrate_{};
-    std::atomic<bool> request_idr_{}, refresh_idr_{}, using_software_{};
+    std::atomic<bool> request_idr_{}, using_software_{};
     bool using_nvenc_{};
     int active_bitrate_{}, max_bitrate_{};
     std::int64_t next_pts_{};

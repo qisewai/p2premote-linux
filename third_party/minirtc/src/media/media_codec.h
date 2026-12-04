@@ -83,7 +83,6 @@ class MediaCodecConfig {
   ~MediaCodecConfig() {}
 
   bool audio_fec_enabled = false;
-  bool allow_controlled_desktop_reference = true;
   // Startup rate-control hints for an isolated desktop reference candidate.
   int desktop_reference_buffer_bits = 0;
   int desktop_reference_initial_qp = -1;
@@ -148,7 +147,6 @@ class MediaCodec {
   }
 
   virtual int ForceIdr() { return 0; }
-  virtual int ForceIdrForDesktopRefresh() { return ForceIdr(); }
 
   virtual bool SupportsControlledDesktopReference() const { return false; }
   virtual bool SupportsStagedDesktopReference() const { return false; }
@@ -159,7 +157,6 @@ class MediaCodec {
   }
   virtual int EncodeControlledDesktopReference(const RawFrame&, const DesktopReferenceBudget&, int64_t,
                                                const DesktopReferenceOutput&) { return -1; }
-  virtual void SetStartupVideoBitrateLimit(int /*bitrate*/) {}
   virtual int SetTargetBitrate(int bitrate) { return 0; }
 
   virtual bool SupportsDynamicEncodingSpeedPriority() const { return false; }

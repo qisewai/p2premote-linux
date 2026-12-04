@@ -10,6 +10,7 @@
 #include <core/Factory.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -42,10 +43,28 @@ public:
         if (!init || init(AMF_FULL_VERSION, &factory_) != AMF_OK || !factory_ ||
             factory_->CreateContext(&context_) != AMF_OK || !context_ ||
             context_->InitDX11(device_.get()) != AMF_OK) return -1;
+        staged_reference_ = EnableDesktopReferenceStaging(device_.get(), config);
         return Open(config.init_width, config.init_height) ? 0 : -1;
     }
 
     std::string GetEncoderName() const override { return "AMD AMF H.264"; }
+
+    int GetResolution(int* width, int* height) const override {
+        const auto dimensions = resolution_.load(std::memory_order_relaxed);
+        if (!width || !height || !dimensions) return -1;
+        *width = static_cast<int>(dimensions >> 32);
+        *height = static_cast<int>(static_cast<uint32_t>(dimensions));
+        return 0;
+    }
+
+    bool SupportsStagedDesktopReference() const override { return staged_reference_; }
+
+    DesktopReferenceEncoderFactory GetDesktopReferenceEncoderFactory() const override {
+        if (!staged_reference_) return {};
+        return [clock = clock_, device = device_](const MediaCodecConfig& config) -> std::shared_ptr<MediaCodec> {
+            return CreateWindowsAmfEncoder(clock, device.get(), config);
+        };
+    }
 
     bool SupportsNativeFrameInput(MiniRtcNativeVideoFrameType type) const override {
         return type == MiniRtcNativeVideoFrameD3d11Nv12;
@@ -70,7 +89,8 @@ public:
     }
 
     int Encode(const RawFrame& frame, std::function<int(const EncodedFrame&)> output) override {
-        if ((frame.Width() != width_ || frame.Height() != height_) && !Open(frame.Width(), frame.Height())) return -1;
+        if ((!encoder_ || frame.Width() != width_ || frame.Height() != height_) &&
+            !Open(frame.Width(), frame.Height())) return -1;
         auto surface = MakeSurface(frame);
         if (!surface) return -1;
         surface->SetPts(frame.CapturedTimestamp() * 10);
@@ -147,6 +167,7 @@ private:
         Set(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, amf_int64{10});
         width_ = width;
         height_ = height;
+        resolution_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
         force_idr_ = true;
         config_.desktop_reference_buffer_bits = 0;
         parser_.Reset();
@@ -208,9 +229,11 @@ private:
     amf::AMFContextPtr context_;
     amf::AMFComponentPtr encoder_;
     H264BitstreamParser parser_;
+    std::atomic<uint64_t> resolution_{};
     uint32_t width_{}, height_{};
     int bitrate_{};
     bool force_idr_{};
+    bool staged_reference_{};
 };
 
 } // namespace

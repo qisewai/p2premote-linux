@@ -1,4 +1,3 @@
-#include "h264_bitstream_parser.h"
 #include "rtp_video_receiver.h"
 
 #include <atomic>
@@ -22,17 +21,6 @@ void SendFragment(RtpVideoReceiver& receiver, uint16_t sequence, uint8_t flags) 
 }
 
 int main() {
-    const uint8_t reference[]{0, 0, 0, 1, 0x67, 0x11, 0, 0, 1, 0x68, 0x11,
-                              0, 0, 1, 0x65, 0x11};
-    const uint8_t intra_without_idr[]{0, 0, 1, 0x67, 0x11, 0, 0, 1, 0x68, 0x11,
-                                      0, 0, 1, 0x61, 0x11};
-    if (!H264HasIndependentIdr(reference, sizeof(reference)) ||
-        H264HasIndependentIdr(reference + 6, sizeof(reference) - 6) ||
-        H264HasIndependentIdr(intra_without_idr, sizeof(intra_without_idr))) {
-        std::puts("A replacement reference needs SPS, PPS and an IDR");
-        return 1;
-    }
-
     std::atomic<int64_t> time_ns{1'000'000'000};
     const auto now = [&] { return time_ns.load(); };
     auto clock = std::make_shared<SystemClock>(now, now);

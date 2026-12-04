@@ -7,7 +7,6 @@
 #ifndef _ICE_TRANSPORT_H_
 #define _ICE_TRANSPORT_H_
 
-#include "desktop_refresh.h"
 #include <atomic>
 #include <iostream>
 #include <optional>
@@ -87,7 +86,7 @@ class IceTransport {
   int SetTransmissionId(const std::string& transmission_id);
 
   int SendVideoFrame(const MiniRtcVideoFrame* video_frame,
-                     const std::string& stream_name, DesktopRefreshSubmission desktop_refresh = {});
+                     const std::string& stream_name, bool desktop_repeat = false);
 
   int RequestVideoKeyFrame(const std::string& stream_name);
 

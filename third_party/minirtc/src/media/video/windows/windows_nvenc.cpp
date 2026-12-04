@@ -1,14 +1,13 @@
 #include "windows_nvenc.h"
+#include "windows_hardware_encoder.h"
 
 #include <d3d11.h>
-#include <dxgi.h>
 #include <winrt/base.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -21,15 +20,6 @@ namespace {
 // Reserve these slots in the live encoder for the bounded, per-picture QP search.
 constexpr std::array<int, 3> kDesktopReferenceQps{22, 26, 30};
 constexpr char kEncoderName[] = "NVIDIA NVENC H.264";
-
-bool IsNvidiaDevice(ID3D11Device* device) {
-    winrt::com_ptr<IDXGIDevice> dxgi;
-    winrt::com_ptr<IDXGIAdapter> adapter;
-    DXGI_ADAPTER_DESC desc{};
-    return SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), dxgi.put_void())) &&
-        SUCCEEDED(dxgi->GetAdapter(adapter.put())) && SUCCEEDED(adapter->GetDesc(&desc)) &&
-        desc.VendorId == 0x10de;
-}
 
 class NvencEncoder final : public MediaCodec {
 public:
@@ -72,6 +62,10 @@ public:
     int SetTargetBitrate(int bitrate) override {
         if (bitrate <= 0) return -1;
         bitrate = ClampEncoderTargetBitrate(bitrate, MaxBitrate());
+        if (!output_) {
+            bitrate_ = bitrate;
+            return 0;
+        }
         if (bitrate == bitrate_) return 0;
         auto candidate = encoder_config_;
         SetMotionRate(candidate.rcParams, bitrate);
@@ -82,7 +76,8 @@ public:
     }
 
     int Encode(const RawFrame& raw, std::function<int(const EncodedFrame&)> output) override {
-        if ((raw.Width() != width_ || raw.Height() != height_) && !Open(raw.Width(), raw.Height())) return -1;
+        if ((!output_ || raw.Width() != width_ || raw.Height() != height_) &&
+            !Open(raw.Width(), raw.Height())) return -1;
         if (!Upload(raw)) return -1;
         const auto captured_us = raw.CapturedTimestamp();
         const int64_t frame_us = 1'000'000 / init_.frameRateNum;
@@ -96,12 +91,13 @@ public:
         return 0;
     }
 
-    bool SupportsControlledDesktopReference() const override { return true; }
+    bool SupportsControlledDesktopReference() const override { return controlled_reference_; }
 
     int EncodeControlledDesktopReference(const RawFrame& raw, const DesktopReferenceBudget& budget, int64_t deadline_us,
         const DesktopReferenceOutput& output) override {
         // A resolution change belongs to a real capture and its first IDR.
-        if (!picture_index_ || raw.Width() != width_ || raw.Height() != height_ ||
+        if (!controlled_reference_ || !output_ || !picture_index_ ||
+            raw.Width() != width_ || raw.Height() != height_ ||
             clock_->CurrentTimeUs() >= deadline_us || !budget()) return 0;
         if (!Upload(raw)) return -1;
 
@@ -111,7 +107,10 @@ public:
         rc.constQP = {kDesktopReferenceQps.front(), kDesktopReferenceQps.front(), kDesktopReferenceQps.front()};
         rc.enableMinQP = rc.enableMaxQP = rc.enableAQ = rc.enableTemporalAQ = 0;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-        if (!Reconfigure(fixed_quality)) return -1;
+        if (!Reconfigure(fixed_quality)) {
+            Close();
+            return -1;
+        }
 
         // An uncommitted candidate cannot change the decoder's reference chain.
         // Re-use the same index for each quality, then move on even if none fit.
@@ -148,7 +147,10 @@ public:
             break;
         }
         const bool restored = Reconfigure(encoder_config_);
-        return valid && restored ? 0 : -1;
+        if (valid && restored) return 0;
+        // Reopen on the next input so recovery stays in NVENC and starts with an IDR.
+        Close();
+        return -1;
     }
 
 private:
@@ -163,7 +165,7 @@ private:
         if (!get_version || !create || get_version(&version) != NV_ENC_SUCCESS ||
             version < (NVENCAPI_MAJOR_VERSION << 4 | NVENCAPI_MINOR_VERSION)) return false;
         api_.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-        return Check(create(&api_), "load API") && api_.nvEncRestoreEncoderState;
+        return Check(create(&api_), "load API");
     }
 
     bool Check(NVENCSTATUS status, const char* operation) const {
@@ -219,9 +221,13 @@ private:
         open.device = device_.get();
         open.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
         open.apiVersion = NVENCAPI_VERSION;
-        if (!Check(api_.nvEncOpenEncodeSessionEx(&open, &session_), "open session") ||
-            !HasCapability(NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE) ||
-            !HasCapability(NV_ENC_CAPS_SUPPORT_DYN_FORCE_CONSTQP)) return false;
+        if (!Check(api_.nvEncOpenEncodeSessionEx(&open, &session_), "open session")) return false;
+        controlled_reference_ =
+            config_.video_content_type == VideoContentType::ScreenContent &&
+            config_.video_degradation_preference == VideoDegradationPreference::MaintainResolution &&
+            api_.nvEncRestoreEncoderState &&
+            HasCapability(NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE) &&
+            HasCapability(NV_ENC_CAPS_SUPPORT_DYN_FORCE_CONSTQP);
 
         NV_ENC_PRESET_CONFIG preset{};
         preset.version = NV_ENC_PRESET_CONFIG_VER;
@@ -263,7 +269,7 @@ private:
         rc.enableAQ = 1;
         rc.aqStrength = 8;
         rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
-        rc.qpMapMode = NV_ENC_QP_MAP_DELTA;
+        rc.qpMapMode = controlled_reference_ ? NV_ENC_QP_MAP_DELTA : NV_ENC_QP_MAP_DISABLED;
 
         init_ = {};
         init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
@@ -275,7 +281,7 @@ private:
         init_.frameRateNum = std::clamp(config_.max_frame_rate, 1, 60);
         init_.frameRateDen = 1;
         init_.enablePTD = 1;
-        init_.numStateBuffers = static_cast<uint32_t>(kDesktopReferenceQps.size());
+        if (controlled_reference_) init_.numStateBuffers = static_cast<uint32_t>(kDesktopReferenceQps.size());
         init_.encodeConfig = &encoder_config_;
         if (!Check(api_.nvEncInitializeEncoder(session_, &init_), "initialize H.264")) return false;
 
@@ -301,7 +307,8 @@ private:
         picture_index_ = 0;
         previous_capture_us_ = 0;
         force_idr_ = true;
-        qp_deltas_.resize(static_cast<size_t>((width + 15) / 16) * ((height + 15) / 16));
+        if (controlled_reference_)
+            qp_deltas_.resize(static_cast<size_t>((width + 15) / 16) * ((height + 15) / 16));
         resolution_.store(static_cast<uint64_t>(width) << 32 | height, std::memory_order_relaxed);
         LOG_INFO("NVENC desktop encoder opened: {}x{} {} fps", width, height, init_.frameRateNum);
         return true;
@@ -419,21 +426,18 @@ private:
     int64_t previous_capture_us_{};
     int bitrate_{};
     bool force_idr_{};
+    bool controlled_reference_{};
 };
 
 } // namespace
 
 std::unique_ptr<MediaCodec> CreateWindowsNvencEncoder(std::shared_ptr<SystemClock> clock,
     ID3D11Device* device, const MediaCodecConfig& config) {
-    wchar_t disabled[2]{};
-    if (!device || !config.allow_controlled_desktop_reference ||
-        config.video_content_type != VideoContentType::ScreenContent ||
-        config.video_degradation_preference != VideoDegradationPreference::MaintainResolution ||
-        (GetEnvironmentVariableW(L"P2PREMOTE_DISABLE_NVENC", disabled, 2) == 1 && disabled[0] == L'1') ||
-        !IsNvidiaDevice(device)) return nullptr;
+    DXGI_ADAPTER_DESC adapter{};
+    if (!GetEncoderAdapter(device, adapter) || adapter.VendorId != kNvidiaAdapterVendor) return nullptr;
     auto encoder = std::make_unique<NvencEncoder>(std::move(clock), device);
     if (encoder->Init(config) == 0) return encoder;
-    LOG_INFO("Controlled desktop reference encoding unavailable on this NVIDIA driver or GPU");
+    LOG_WARN("NVENC H.264 could not initialize on the selected NVIDIA adapter");
     return nullptr;
 }
 

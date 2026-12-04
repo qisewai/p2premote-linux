@@ -86,7 +86,7 @@ int DataChannelConnection::ReleaseAllIceTransmission() {
 
 int DataChannelConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                           const char* stream_id,
-                                          DesktopRefreshSubmission /*desktop_refresh*/) {
+                                          bool /*desktop_repeat*/) {
   if (!dc_ready_) {
     return -1;
   }

@@ -10,7 +10,7 @@ inline constexpr int kDefaultMaxNetworkBitrateBps = 32'000'000;
 inline constexpr int kDefaultMaxEncoderBitrateBps = 48'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
 
-// Shared desktop H.264 compression and settled-recovery profile across platforms.
+// Shared desktop H.264 compression profile across platforms.
 struct DesktopVideoProfile {
   static constexpr int kMinQp = 10;
   static constexpr int kMaxQp = 51;
@@ -19,10 +19,7 @@ struct DesktopVideoProfile {
   static constexpr int kHighBitrateVbvMs = 500;
   static constexpr int kHighBitrateThresholdBps = 4'000'000;
   static constexpr int kQualityVsSpeed = 80;
-  static constexpr int kRefreshOpenH264Fps = 4;
   static constexpr int64_t kMaxHardwareSampleDurationUs = 250'000;
-  static constexpr float kSettledKeyframeMinNormalizedQp = 0.36f;
-  static constexpr int64_t kSettledKeyframeMaxQueueMs = 40;
 
   static constexpr int VbvBufferBytes(int bitrate_bps) {
     if (bitrate_bps <= 0) return 1;

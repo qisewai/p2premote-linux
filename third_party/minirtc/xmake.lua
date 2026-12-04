@@ -242,14 +242,12 @@ target("media")
     if is_os("windows") then
         add_files("src/media/video/encode/*.cpp",
         "src/media/video/decode/*.cpp",
-        "src/media/video/decode/wmf/*.cpp",
         "src/media/video/encode/openh264/*.cpp",
         "src/media/video/decode/openh264/*.cpp",
         "src/media/video/encode/avt/*.cpp",
         "src/media/video/decode/dav1d/*.cpp")
         add_includedirs("src/media/video/encode",
         "src/media/video/decode",
-        "src/media/video/decode/wmf",
         "src/media/video/encode/openh264",
         "src/media/video/decode/openh264",
         "src/media/video/encode/avt",
@@ -339,7 +337,8 @@ target("media")
     if is_os("windows") then
         local sdks = os.getenv("P2PREMOTE_MINIRTC_DEPS") or path.join(os.projectdir(), "out/deps")
         add_files("src/media/video/windows/windows_h264.cpp", "src/media/video/windows/windows_nvenc.cpp",
-                  "src/media/video/windows/windows_amf.cpp", "src/media/video/windows/windows_qsv.cpp")
+                  "src/media/video/windows/windows_amf.cpp", "src/media/video/windows/windows_qsv.cpp",
+                  "src/media/video/windows/windows_hardware_encoder.cpp")
         add_includedirs(path.join(sdks, "nv-codec-headers-12.2.72.0"),
                         path.join(sdks, "encoder-sdk/AMF-1.4.33/amf/public/include"),
                         path.join(sdks, "encoder-sdk/libvpl-2.14.0/api"), "include")

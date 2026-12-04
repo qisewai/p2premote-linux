@@ -102,12 +102,12 @@ int MiniRtcConnection::Init() {
 
 int MiniRtcConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                       const char* stream_id,
-                                      DesktopRefreshSubmission desktop_refresh) {
+                                      bool desktop_repeat) {
   if (!ice_transport_) {
     return -1;
   }
 
-  return ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_refresh);
+  return ice_transport_->SendVideoFrame(video_frame, stream_id, desktop_repeat);
 }
 
 int MiniRtcConnection::RequestVideoKeyFrame(const char* stream_id) {
@@ -353,9 +353,7 @@ void MiniRtcConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       }
       FlushRemoteIceCandidates();
 
-      if (info_.trickle_ice) {
-        ice_transport_->SendAnswer();
-      }
+      if (info_.trickle_ice && ice_transport_->SendAnswer() != 0) break;
       ice_transport_->GatherCandidates();
 
       break;

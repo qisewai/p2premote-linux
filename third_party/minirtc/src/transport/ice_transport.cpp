@@ -1101,7 +1101,10 @@ int IceTransport::SendOffer() {
 int IceTransport::SendAnswer() {
   local_sdp_ = ice_agent_->GenerateLocalSdp();
   local_ice_username_ = GetIceUsername(local_sdp_);
-  AppendLocalCapabilitiesToAnswer();
+  if (AppendLocalCapabilitiesToAnswer() != 0) {
+    if (on_ice_status_change_) on_ice_status_change_("failed", remote_user_id_);
+    return -1;
+  }
 
   if (enable_srtp_) {
     local_sdp_ = ice_agent_->AppendFingerprintLine(local_sdp_);
@@ -1274,13 +1277,14 @@ int IceTransport::AppendLocalCapabilitiesToAnswer() {
                                   data_ssrc_lines);
 
   if (ice_transport_controller_) {
-    ice_transport_controller_->Create(
+    if (!ice_transport_controller_->Create(
         offer_peer_, remote_user_id_, negotiated_video_pt_,
         remote_video_capabilities.rtx, hardware_acceleration_,
         native_video_output_, video_abs_send_time_ext_id_,
         video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
         audio_abs_recv_time_ext_id_,
-        on_receive_video_, on_receive_audio_, on_receive_data_, user_data_, windows_d3d11_device_);
+        on_receive_video_, on_receive_audio_, on_receive_data_, user_data_, windows_d3d11_device_))
+      return -1;
     ice_transport_controller_->Start();
   }
 
@@ -1567,13 +1571,16 @@ std::string IceTransport::GetRemoteCapabilities(const std::string& remote_sdp) {
       const VideoTransportCapabilities remote_video_capabilities =
           ParseVideoTransportCapabilities(
               GetMediaSection(remote_sdp, "video"), negotiated_video_pt_);
-      ice_transport_controller_->Create(
+      if (!ice_transport_controller_->Create(
           offer_peer_, remote_user_id_, negotiated_video_pt_,
           remote_video_capabilities.rtx, hardware_acceleration_,
           native_video_output_, video_abs_send_time_ext_id_,
           video_abs_recv_time_ext_id_, audio_abs_send_time_ext_id_,
           audio_abs_recv_time_ext_id_,
-          on_receive_video_, on_receive_audio_, on_receive_data_, user_data_, windows_d3d11_device_);
+          on_receive_video_, on_receive_audio_, on_receive_data_, user_data_, windows_d3d11_device_)) {
+        if (on_ice_status_change_) on_ice_status_change_("failed", remote_user_id_);
+        return {};
+      }
       ice_transport_controller_->Start();
     }
 
@@ -1781,7 +1788,7 @@ std::vector<rtp::PAYLOAD_TYPE> IceTransport::GetNegotiatedCapabilities() {
 
 int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                  const std::string& stream_name,
-                                 DesktopRefreshSubmission desktop_refresh) {
+                                 bool desktop_repeat) {
   if (!component_state_tracker_.IsUsable()) {
     const NiceComponentState state = state_.load();
     LOG_ERROR("Ice is not connected, state = [{}]",
@@ -1790,7 +1797,7 @@ int IceTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   }
 
   if (ice_transport_controller_) {
-    return ice_transport_controller_->SendVideo(video_frame, stream_name, desktop_refresh);
+    return ice_transport_controller_->SendVideo(video_frame, stream_name, desktop_repeat);
   }
 
   return -1;

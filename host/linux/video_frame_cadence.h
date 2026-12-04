@@ -15,9 +15,9 @@ enum class FrameSubmission { skip, convert, repeat };
 class VideoFrameCadence {
 public:
     using Clock = DesktopRepeatCadence::Clock;
-    explicit VideoFrameCadence(bool static_refresh = desktop_static_refresh_enabled,
+    explicit VideoFrameCadence(bool desktop_repeat = true,
         std::chrono::microseconds minimum_interval = DesktopRepeatCadence::burst_interval) noexcept
-        : refresh_cadence_(static_refresh, minimum_interval) {}
+        : repeat_cadence_(desktop_repeat, minimum_interval) {}
 
     FrameSubmission Next(const VideoFrameView& frame, int width, int height, Clock::time_point now) {
         if (!ValidFrame(frame)) return FrameSubmission::skip;
@@ -35,7 +35,7 @@ public:
             EqualPlane(frame.plane0, frame.stride0, pixels_.data(), row_bytes, frame.height, ignore_alpha) &&
             (!planar || EqualPlane(frame.plane1, frame.stride1, pixels_.data() + luma_size, row_bytes, frame.height / 2)));
         if (!same_content) {
-            refresh_cadence_.Reset();
+            repeat_cadence_.Reset();
             if (tracks_changes) {
                 pixels_.clear();
             } else {
@@ -55,28 +55,28 @@ public:
             return FrameSubmission::convert;
         }
 
-        return pending_ || refresh_cadence_.Due(now) ? FrameSubmission::repeat : FrameSubmission::skip;
+        return pending_ || repeat_cadence_.Due(now) ? FrameSubmission::repeat : FrameSubmission::skip;
     }
 
     void Submitted(Clock::time_point now) noexcept {
         pending_ = false;
-        refresh_cadence_.Captured(now);
+        repeat_cadence_.Captured(now);
     }
     bool HasPendingCapture() const noexcept { return pending_; }
 
-    std::optional<Clock::time_point> NextWake() const noexcept { return refresh_cadence_.NextWake(); }
+    std::optional<Clock::time_point> NextWake() const noexcept { return repeat_cadence_.NextWake(); }
 
-    bool RepeatDue(Clock::time_point now) const noexcept { return !pending_ && refresh_cadence_.Due(now); }
+    bool RepeatDue(Clock::time_point now) const noexcept { return !pending_ && repeat_cadence_.Due(now); }
 
     void Repeated(Clock::time_point now, bool queued) noexcept {
-        refresh_cadence_.Complete(now, queued);
+        repeat_cadence_.Complete(now, queued);
     }
 
     void Reset() noexcept {
         pixels_.clear();
         sequence_ = 0;
         pending_ = false;
-        refresh_cadence_.Reset();
+        repeat_cadence_.Reset();
     }
 
 private:
@@ -114,7 +114,7 @@ private:
     int source_width_{}, source_height_{};
     int output_width_{}, output_height_{};
     bool local_cursor_{};
-    DesktopRepeatCadence refresh_cadence_;
+    DesktopRepeatCadence repeat_cadence_;
     bool pending_{};
 };
 

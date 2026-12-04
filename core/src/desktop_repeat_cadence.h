@@ -1,6 +1,8 @@
 #pragma once
 
-#include "desktop_refresh_cadence.h"
+#include <algorithm>
+#include <chrono>
+#include <optional>
 
 namespace p2premote {
 
@@ -12,7 +14,7 @@ public:
     static constexpr auto burst_interval = std::chrono::microseconds(55'000);
     static constexpr auto idle_interval = std::chrono::seconds(1);
 
-    explicit DesktopRepeatCadence(bool enabled = desktop_static_refresh_enabled,
+    explicit DesktopRepeatCadence(bool enabled = true,
         std::chrono::microseconds minimum_interval = burst_interval) noexcept
         : repeat_interval_(std::max(minimum_interval, burst_interval)), enabled_(enabled) {}
 
