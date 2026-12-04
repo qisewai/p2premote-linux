@@ -262,6 +262,14 @@ class IceTransportController
     int64_t last_keyframe_bitrate_bps = 0;
     int64_t desktop_refresh_capacity_bps = 0;
     int64_t latest_desktop_capture_us = 0;
+    struct DesktopMotionQuality {
+      int64_t start_us = 0;
+      uint64_t generation = 0;
+      float peak_qp = -1.0f;
+      int64_t last_high_qp_us = 0;
+    } desktop_motion;
+    int64_t desktop_repeat_idr_attempted_us = 0;
+    int64_t desktop_send_timestamp_floor_us = 0;
     int64_t latest_desktop_output_capture_us = 0;
     uint64_t latest_desktop_output_generation = 0;
     float latest_desktop_output_qp = -1.0f;
@@ -495,6 +503,8 @@ class IceTransportController
   float DesktopRefreshSourceQp(const StreamContext& context, DesktopRefreshSubmission refresh) const;
   size_t DesktopSettledReferenceBudget(const StreamContext& context, DesktopRefreshSubmission refresh,
                                       int64_t deadline_us = 0) const;
+  bool TryDesktopRepeatIdr(const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
+                          const StreamContext::VideoEncodeJob& job);
   bool TryDesktopSettledReference(const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
                                   DesktopRefreshSubmission refresh, RawFrame& frame, uint64_t generation,
                                   int64_t source_us, int64_t deadline_us);

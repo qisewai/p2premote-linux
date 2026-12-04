@@ -109,6 +109,8 @@ public:
         auto& rc = fixed_quality.rcParams;
         rc.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
         rc.constQP = {kDesktopReferenceQps.front(), kDesktopReferenceQps.front(), kDesktopReferenceQps.front()};
+        rc.enableMinQP = rc.enableMaxQP = rc.enableAQ = rc.enableTemporalAQ = 0;
+        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         if (!Reconfigure(fixed_quality)) return -1;
 
         // An uncommitted candidate cannot change the decoder's reference chain.
@@ -194,6 +196,20 @@ private:
         rc.vbvBufferSize = bitrate >= DesktopVideoProfile::kHighBitrateThresholdBps
             ? bitrate : initial_buffer_bits;
         rc.vbvInitialDelay = initial_buffer_bits;
+        rc.enableMinQP = 1;
+        rc.minQP = {12, 14, 12};
+        if (bitrate >= 16'000'000) {
+            rc.enableMaxQP = 1;
+            rc.maxQP = {30, 32, 30};
+        } else if (bitrate >= 8'000'000) {
+            rc.enableMaxQP = 1;
+            rc.maxQP = {34, 36, 34};
+        } else if (bitrate >= 4'000'000) {
+            rc.enableMaxQP = 1;
+            rc.maxQP = {38, 40, 38};
+        } else {
+            rc.enableMaxQP = 0;
+        }
     }
 
     bool Open(uint32_t width, uint32_t height) {
@@ -212,12 +228,10 @@ private:
         preset.presetCfg.version = NV_ENC_CONFIG_VER;
         const auto tuning = NV_ENC_TUNING_INFO_LOW_LATENCY;
         if (!Check(api_.nvEncGetEncodePresetConfigEx(session_, NV_ENC_CODEC_H264_GUID,
-            NV_ENC_PRESET_P4_GUID, tuning, &preset), "get H.264 preset")) return false;
+            NV_ENC_PRESET_P5_GUID, tuning, &preset), "get H.264 preset")) return false;
 
         encoder_config_ = preset.presetCfg;
-        // OpenH264 holds the last picture of Main and High streams for reorder,
-        // including low-latency streams without B-frames.
-        encoder_config_.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+        encoder_config_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
         encoder_config_.gopLength = config_.key_frame_interval > 0
             ? static_cast<uint32_t>(config_.key_frame_interval) : NVENC_INFINITE_GOPLENGTH;
         encoder_config_.frameIntervalP = 1;
@@ -226,7 +240,8 @@ private:
         h264.repeatSPSPPS = 1;
         h264.enableIntraRefresh = 0;
         h264.enableVFR = 1;
-        h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+        h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+        h264.adaptiveTransformMode = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
         h264.maxNumRefFrames = 1;
         h264.enableFillerDataInsertion = 0;
         auto& vui = h264.h264VUIParameters;
@@ -242,15 +257,18 @@ private:
         auto& rc = encoder_config_.rcParams;
         SetMotionRate(rc, bitrate_);
         rc.targetQuality = 0;
-        rc.enableLookahead = rc.enableAQ = rc.enableTemporalAQ = rc.enableNonRefP = 0;
-        rc.enableMinQP = rc.enableMaxQP = rc.enableInitialRCQP = 0;
-        rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        rc.enableLookahead = rc.enableTemporalAQ = rc.enableNonRefP = 0;
+        rc.enableInitialRCQP = 0;
+        rc.zeroReorderDelay = 1;
+        rc.enableAQ = 1;
+        rc.aqStrength = 8;
+        rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
         rc.qpMapMode = NV_ENC_QP_MAP_DELTA;
 
         init_ = {};
         init_.version = NV_ENC_INITIALIZE_PARAMS_VER;
         init_.encodeGUID = NV_ENC_CODEC_H264_GUID;
-        init_.presetGUID = NV_ENC_PRESET_P4_GUID;
+        init_.presetGUID = NV_ENC_PRESET_P5_GUID;
         init_.tuningInfo = tuning;
         init_.encodeWidth = init_.darWidth = width;
         init_.encodeHeight = init_.darHeight = height;

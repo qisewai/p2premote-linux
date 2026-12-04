@@ -42,6 +42,19 @@ constexpr std::size_t DesktopReferenceBytes(unsigned attempt, int64_t media_bps)
   return static_cast<std::size_t>(bytes < 384'000 ? bytes : 384'000);
 }
 
+inline constexpr float kDesktopRepeatIdrMotionQp = 30.0f / 51.0f;
+inline constexpr int64_t kDesktopRepeatIdrMotionQpMaxAgeUs = 250'000;
+
+constexpr std::size_t DesktopRepeatIdrBudget(std::size_t loss_tier, int64_t queue_us,
+                                            int64_t media_bps, float motion_peak_qp,
+                                            int64_t high_qp_age_us) {
+  if (loss_tier != 0 || queue_us != 0 || media_bps < 8'000'000 ||
+      !(motion_peak_qp >= kDesktopRepeatIdrMotionQp) ||
+      high_qp_age_us > kDesktopRepeatIdrMotionQpMaxAgeUs)
+    return 0;
+  return DesktopReferenceBytes(2, media_bps);
+}
+
 constexpr std::size_t ControlledDesktopReferenceBudget(DesktopRefreshSubmission refresh,
                                                       std::size_t loss_tier, int64_t queue_ms,
                                                       int64_t media_bps, float source_qp) {

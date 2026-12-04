@@ -7,8 +7,9 @@ namespace p2premote {
 class DesktopRepeatCadence {
 public:
     using Clock = std::chrono::steady_clock;
-    static constexpr unsigned burst_frames = 10;
-    static constexpr auto burst_interval = std::chrono::microseconds(33'334);
+    static constexpr unsigned burst_frames = 3;
+    // Give short pauses two ordinary repeats before the IDR can be attempted.
+    static constexpr auto burst_interval = std::chrono::microseconds(55'000);
     static constexpr auto idle_interval = std::chrono::seconds(1);
 
     explicit DesktopRepeatCadence(bool enabled = desktop_static_refresh_enabled,

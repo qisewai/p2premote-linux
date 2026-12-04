@@ -45,6 +45,11 @@ constexpr int64_t kDesktopReferenceSendWindowMs = 40;
 constexpr int64_t kDesktopSlowReferenceSendWindowMs = 120;
 constexpr int64_t kDesktopSecondRefreshMinMediaBps = 4'000'000;
 constexpr int kDesktopReferenceMaxQp = 30;
+constexpr int64_t kDesktopRepeatIdrQuietUs = 150'000;
+constexpr int64_t kDesktopRepeatIdrLastStartUs = 200'000;
+constexpr int64_t kDesktopRepeatIdrDeadlineUs = 300'000;
+constexpr int64_t kDesktopRepeatIdrStopBurstUs = 500'000;
+constexpr int64_t kVideoRtpTickUs = 12;  // Round up one tick of the 90 kHz clock.
 // Only the initial keyframe may borrow extra queue time (at most 240 ms at
 // normal 2.5x pacing). Admission still pauses following frames as it drains.
 constexpr int64_t kStartupKeyFrameBudgetMs = 600;
@@ -830,9 +835,24 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       now_us - capture_us <= 100'000 ? capture_us : now_us;
   if (!desktop_refresh) {
     context->last_capture_time = clock_->CurrentTimeMs();
-    if (fixed_desktop_size) context->latest_desktop_capture_us = now_us;
+    if (fixed_desktop_size) {
+      if (!context->desktop_motion.start_us ||
+          context->desktop_motion.generation != context->video_settings_generation ||
+          now_us - context->latest_desktop_capture_us >= kDesktopRepeatIdrQuietUs) {
+        context->desktop_motion = {now_us, context->video_settings_generation};
+      }
+      context->latest_desktop_capture_us = now_us;
+    }
   }
   const auto refresh_source_us = context->latest_desktop_capture_us;
+  // A committed IDR replaces the rest of the short repeat burst. The
+  // one-second repeat and a pending decoder resync can still use this source.
+  if (desktop_refresh.ordinary_repeat && refresh_source_us > 0 &&
+      now_us - refresh_source_us < kDesktopRepeatIdrStopBurstUs &&
+      context->desktop_repeat_idr_attempted_us == refresh_source_us &&
+      context->controlled_reference_source_us == refresh_source_us &&
+      context->controlled_reference_generation == context->video_settings_generation &&
+      !context->remote_fir_pending) return skipped;
   if (desktop_refresh.repair_source_us &&
       (desktop_refresh.repair_source_us != refresh_source_us ||
        desktop_refresh.repair_generation != context->video_settings_generation)) return 0;
@@ -1168,11 +1188,14 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           self->TryDesktopSettledReference(channel_name, context, job->desktop_refresh, frame,
                                           settings_generation, job->refresh_source_us, job->refresh_deadline_us)) return;
       if (!job->force_i_frame && job->desktop_refresh.attempt > 4) return;
+      if (!job->force_i_frame && job->desktop_refresh.ordinary_repeat &&
+          self->TryDesktopRepeatIdr(channel_name, context, *job)) return;
       bool refresh_keyframe_only = false;
       if (job->desktop_refresh) {
         std::shared_lock lock(self->stream_senders_mutex_);
         const auto now_us = self->clock_->CurrentTimeUs();
-        if (job->refresh_source_us != context->latest_desktop_capture_us ||
+        if (self->video_send_paused_ || settings_generation != context->video_settings_generation ||
+            job->refresh_source_us != context->latest_desktop_capture_us ||
             now_us >= job->refresh_deadline_us ||
             ((!job->force_i_frame || job->desktop_refresh.ordinary_repeat) &&
              !self->CanEncodeDesktopRefresh(*context, job->desktop_refresh))) {
@@ -1205,7 +1228,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
           std::move(frame),
           [weak_self, weak_context, channel_name, queue_delay_ms,
            settings_generation, input_capture_us, desktop_source_us = job->refresh_source_us,
-           is_first_callback = true](
+           refresh = job->desktop_refresh, is_first_callback = true](
               const EncodedFrame& encoded_frame) mutable -> int {
             auto self = weak_self.lock();
             auto context = weak_context.lock();
@@ -1223,7 +1246,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
             return self->OnVideoEncoded(
                 channel_name, context, static_cast<int>(queue_delay_ms),
                 measure_encode_delay, encoded_frame, settings_generation,
-                encoded_frame.CapturedTimestamp() == input_capture_us ? desktop_source_us : 0, false);
+                encoded_frame.CapturedTimestamp() == input_capture_us ? desktop_source_us : 0,
+                false, {}, refresh);
           });
     });
     return 0;
@@ -1280,10 +1304,22 @@ size_t IceTransportController::DesktopSettledReferenceBudget(
   const auto recent_bps = clock_->CurrentTimeMs() - context.settled_feedback_ms <= 1900
       ? context.settled_link_media_bps : 0;
   const auto still_bps = std::clamp<int64_t>(recent_bps, motion_bps, motion_bps + 3'000'000);
-  const auto qp = DesktopRefreshSourceQp(context, refresh);
   const auto tier = context.desktop_loss_budget.tier();
-  const auto quality_budget = controlled ? ControlledDesktopReferenceBudget(refresh, tier, queue.ms(), still_bps, qp)
-                                         : SettledReferenceBudget(refresh, tier, queue.ms(), still_bps, qp);
+  size_t quality_budget;
+  if (refresh.ordinary_repeat) {
+    const auto& motion = context.desktop_motion;
+    if (!controlled || context.startup_keyframe_pending || !context.last_keyframe_encoded_ms ||
+        context.remote_fir_pending || motion.generation != context.video_settings_generation ||
+        !motion.last_high_qp_us)
+      return 0;
+    // A distant peak can belong to a part of the scroll that was already sharp again.
+    quality_budget = DesktopRepeatIdrBudget(tier, queue.us(), still_bps, motion.peak_qp,
+                                           context.latest_desktop_capture_us - motion.last_high_qp_us);
+  } else {
+    const auto qp = DesktopRefreshSourceQp(context, refresh);
+    quality_budget = controlled ? ControlledDesktopReferenceBudget(refresh, tier, queue.ms(), still_bps, qp)
+                                : SettledReferenceBudget(refresh, tier, queue.ms(), still_bps, qp);
+  }
   if (!quality_budget) return 0;
 
   // Limit the time a new animation could have to wait behind this IDR. A
@@ -1293,6 +1329,7 @@ size_t IceTransportController::DesktopSettledReferenceBudget(
       (tier != 0 || still_bps < kDesktopSecondRefreshMinMediaBps || relay_path_state_.load() == 1);
   const auto window_ms = slow_retry ? kDesktopSlowReferenceSendWindowMs : kDesktopReferenceSendWindowMs;
   const auto remaining_us = deadline_us ? deadline_us - now_us : static_cast<int64_t>(refresh.remaining_ms) * 1000;
+  if (remaining_us <= 0) return 0;
   const auto window = TimeDelta::Micros(std::min(window_ms * 1000, remaining_us));
   const auto send_budget = static_cast<size_t>(paced_sender_->MediaSendBudget(window).bytes() * kDefaultMediaPayloadFraction);
   return std::min(quality_budget, send_budget);
@@ -1394,6 +1431,38 @@ void IceTransportController::QueueStagedDesktopReference(
                   job->refresh, job->deadline_us, {}, job->config.init_bitrate);
             });
       });
+}
+
+bool IceTransportController::TryDesktopRepeatIdr(
+    const std::string& channel_name, const std::shared_ptr<StreamContext>& context,
+    const StreamContext::VideoEncodeJob& job) {
+  const auto source_us = job.refresh_source_us;
+  const auto now_us = clock_->CurrentTimeUs();
+  const auto age_us = now_us - source_us;
+  if (source_us <= 0 || age_us < kDesktopRepeatIdrQuietUs || age_us > kDesktopRepeatIdrLastStartUs ||
+      now_us >= job.refresh_deadline_us)
+    return false;
+
+  DesktopRefreshSubmission refresh;
+  refresh.attempt = 2;
+  refresh.ordinary_repeat = true;
+  const auto deadline_us = source_us + kDesktopRepeatIdrDeadlineUs;
+  {
+    std::unique_lock lock(stream_senders_mutex_);
+    if (video_send_paused_ || context->latest_desktop_capture_us != source_us ||
+        context->video_settings_generation != job.settings_generation ||
+        context->desktop_repeat_idr_attempted_us == source_us ||
+        !DesktopSettledReferenceBudget(*context, refresh, deadline_us)) return false;
+    context->desktop_repeat_idr_attempted_us = source_us;
+  }
+  // A staged encoder can keep its own reference while we send ordinary
+  // repeats. NVENC can commit the candidate directly on this encode queue.
+  RawFrame candidate = job.frame;
+  TryDesktopSettledReference(channel_name, context, refresh, candidate, job.settings_generation,
+                            source_us, deadline_us);
+  std::shared_lock lock(stream_senders_mutex_);
+  return context->controlled_reference_source_us == source_us &&
+         context->controlled_reference_generation == context->video_settings_generation;
 }
 
 bool IceTransportController::TryDesktopSettledReference(
@@ -2765,7 +2834,22 @@ int IceTransportController::OnVideoEncoded(
     return -1;
   }
 
-  const auto result = context->transceiver->SendVideo(encoded_frame);
+  // Ordinary repeats can be sent while a staged encoder builds its IDR.
+  // Stamp it at promotion and keep later captures ahead on the RTP timeline.
+  const bool promote_repeat_idr = refresh.ordinary_repeat && replacement;
+  const auto timestamp_floor = context->desktop_send_timestamp_floor_us;
+  const auto capture_timestamp_us = encoded_frame.CapturedTimestamp();
+  auto send_timestamp_us = capture_timestamp_us;
+  if (promote_repeat_idr) send_timestamp_us = std::max(clock_->CurrentTimeUs(), timestamp_floor);
+  else if (timestamp_floor > 0) send_timestamp_us = std::max(capture_timestamp_us, timestamp_floor);
+  std::optional<EncodedFrame> retimed_frame;
+  if (send_timestamp_us != capture_timestamp_us) {
+    retimed_frame = encoded_frame;
+    retimed_frame->SetCapturedTimestamp(send_timestamp_us);
+  }
+  const auto result = context->transceiver->SendVideo(retimed_frame ? *retimed_frame : encoded_frame);
+  if (result == 0 && (promote_repeat_idr || timestamp_floor > 0))
+    context->desktop_send_timestamp_floor_us = send_timestamp_us + kVideoRtpTickUs;
   if (result == 0 && replacement) {
     context->codec.swap(replacement);
     // A delayed callback from the retired encoder still references the old GOP.
@@ -2782,8 +2866,14 @@ int IceTransportController::OnVideoEncoded(
   if (result == 0 && (commit_reference || replacement_bitrate)) {
     context->controlled_reference_source_us = desktop_source_us;
     context->controlled_reference_generation = settings_generation;
-    LOG_INFO("Desktop controlled reference sent: channel={} attempt={} qp={} bytes={}",
-             channel_name, refresh.attempt, encoded_frame.QualityStats().qp, encoded_frame.Size());
+    if (refresh.ordinary_repeat) {
+      LOG_INFO("Desktop repeat IDR sent: channel={} motion_peak_qp={:.3f} qp={} bytes={}",
+               channel_name, context->desktop_motion.peak_qp, encoded_frame.QualityStats().qp,
+               encoded_frame.Size());
+    } else {
+      LOG_INFO("Desktop controlled reference sent: channel={} attempt={} qp={} bytes={}",
+               channel_name, refresh.attempt, encoded_frame.QualityStats().qp, encoded_frame.Size());
+    }
   }
   if (result == 0 && encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey) {
     // This keyframe also answers a remote request that arrived during encode.
@@ -2791,7 +2881,7 @@ int IceTransportController::OnVideoEncoded(
     if (context->remote_fir_pending) LOG_INFO("Answered pending FIR with in-flight keyframe: channel={}", channel_name);
     context->remote_fir_pending = false;
     const float qp = encoded_frame.QualityStats().NormalizedQp();
-    if (desktop_refresh_keyframe && !refresh.repair_source_us) {
+    if (desktop_refresh_keyframe && !refresh.repair_source_us && !refresh.ordinary_repeat) {
       context->protected_reference_qp = qp;
       context->protected_reference_generation = settings_generation;
       context->last_settled_reference_ms = clock_->CurrentTimeMs();
@@ -2809,11 +2899,28 @@ int IceTransportController::OnVideoEncoded(
     }
   }
   if (context->protected_input_us == desktop_source_us) context->protected_input.reset();
-  if (result == 0 && desktop_source_us != 0 &&
-      desktop_source_us == context->latest_desktop_capture_us) {
-    context->latest_desktop_output_capture_us = desktop_source_us;
-    context->latest_desktop_output_generation = settings_generation;
-    context->latest_desktop_output_qp = encoded_frame.QualityStats().NormalizedQp();
+  if (result == 0 && desktop_source_us != 0) {
+    const auto qp = encoded_frame.QualityStats().NormalizedQp();
+    auto& motion = context->desktop_motion;
+    if (motion.start_us > 0 && desktop_source_us >= motion.start_us &&
+        motion.generation == settings_generation) {
+      // Low-QP tails and ordinary repeats can keep blur from earlier motion.
+      // A delivered keyframe replaces those references.
+      if (encoded_frame.FrameType() == VideoFrameType::kVideoFrameKey) {
+        motion.peak_qp = -1.0f;
+        motion.last_high_qp_us = 0;
+      }
+      if (!refresh) {
+        motion.peak_qp = std::max(motion.peak_qp, qp);
+        if (qp >= kDesktopRepeatIdrMotionQp)
+          motion.last_high_qp_us = std::max(motion.last_high_qp_us, desktop_source_us);
+      }
+    }
+    if (desktop_source_us == context->latest_desktop_capture_us) {
+      context->latest_desktop_output_capture_us = desktop_source_us;
+      context->latest_desktop_output_generation = settings_generation;
+      context->latest_desktop_output_qp = qp;
+    }
   }
   return result;
 }

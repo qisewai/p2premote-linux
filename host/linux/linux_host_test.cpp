@@ -272,14 +272,14 @@ void CheckVideoCadence() {
     Check(cadence.Next(frame, 2, 2, now) == FrameSubmission::repeat);
     cadence.Submitted(now);
     const auto interval = p2premote::DesktopRepeatCadence::burst_interval;
-    for (int count = 1; count <= 10; ++count) {
+    for (unsigned count = 1; count <= 3; ++count) {
         const auto due = now + count * interval;
         Check(cadence.Next(frame, 2, 2, due - 1us) == FrameSubmission::skip);
         Check(cadence.Next(frame, 2, 2, due) == FrameSubmission::repeat);
         Check(cadence.RepeatDue(due));
         cadence.Repeated(due, true);
     }
-    const auto idle = now + 10 * interval + 1s;
+    const auto idle = now + 3 * interval + 1s;
     Check(cadence.Next(frame, 2, 2, idle - 1us) == FrameSubmission::skip);
     Check(cadence.Next(frame, 2, 2, idle) == FrameSubmission::repeat);
     cadence.Repeated(idle, true);

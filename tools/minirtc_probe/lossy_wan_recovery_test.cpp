@@ -162,6 +162,15 @@ void TestDesktopRecoveryUnderLoss() {
     static_assert(!DesktopKeyframeLostDetail(-1.0f, 0.71f));
     static_assert(SettledReferenceBudget({6, true, 250}, 1, 0, 3'000'000, 0.72f) == 217'500);
     static_assert(!SettledReferenceBudget({5, false, 250, true}, 0, 0, 6'000'000, 0.88f));
+    static_assert(DesktopRepeatIdrBudget(0, 0, 8'000'000, 30.0f / 51.0f, 0) == 200'000);
+    static_assert(DesktopRepeatIdrBudget(0, 0, 12'000'000, 0.62f, 250'000) == 300'000);
+    static_assert(DesktopRepeatIdrBudget(0, 0, 16'000'000, 0.70f, 0) == 384'000);
+    static_assert(!DesktopRepeatIdrBudget(0, 0, 12'000'000, 0.80f, 250'001));
+    static_assert(!DesktopRepeatIdrBudget(0, 0, 7'999'999, 0.80f, 0));
+    static_assert(!DesktopRepeatIdrBudget(1, 0, 20'000'000, 0.80f, 0));
+    static_assert(!DesktopRepeatIdrBudget(0, 500, 20'000'000, 0.80f, 0));
+    static_assert(!DesktopRepeatIdrBudget(0, 0, 20'000'000, 29.0f / 51.0f, 0));
+    static_assert(!DesktopRepeatIdrBudget(0, 0, 20'000'000, -1.0f, 0));
 }
 
 void TestBweRandomLossVsCongestion() {

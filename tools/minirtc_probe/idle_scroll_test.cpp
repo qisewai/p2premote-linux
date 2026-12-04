@@ -348,8 +348,8 @@ int CheckDesktopRepeats(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& vi
         host.Submit(changed);
         if (!wait_for(220, resumed + 500ms)) throw std::runtime_error("Ordinary repeat delayed the first changed frame");
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - resumed).count();
-        std::printf("Desktop repeats input=%s: 10 burst frames, one-second idle frame, first changed frame %.2f ms\n",
-            input_device ? "D3D11 NV12" : "CPU NV12", ms);
+        std::printf("Desktop repeats input=%s: %u burst frames, one-second idle frame, first changed frame %.2f ms\n",
+            input_device ? "D3D11 NV12" : "CPU NV12", DesktopRepeatCadence::burst_frames, ms);
     }
     return 0;
 }

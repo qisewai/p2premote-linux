@@ -214,7 +214,7 @@ Viewer 状态栏显示「直写上屏」时，GPU 在一次视频处理操作里
 
 Windows Host 使用 DXGI Desktop Duplication 采集桌面。视频会话启动时会请求唤醒显示器，并在共享期间保持亮屏。会话关闭后，显示器恢复按系统电源计划运行。若 Windows 被控服务等待 DXGI 首帧超过一秒，会在普通桌面上用 GDI 以最高 60 fps 采样，静止时复用已转换的画面，DXGI 恢复出帧后自动切回。若主控端仍未收到首帧，会显示提示并继续等待画面。
 
-Windows 和 Linux 被控端共用停稳策略。源画面保持相同时，以最高 30 fps 复用最后一张源画面提交普通帧，最多追加 10 张，然后按每秒一帧发送。编码或发送积压会提前结束这一轮补帧。画面重新变化时立即清零并优先提交新采集帧，排队的旧画面会在编码前失效。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧对照版。
+Windows 和 Linux 被控端共用停稳策略。源画面保持相同时，最快每 55 ms 复用最后一张源画面提交一次补帧，短时最多提交 3 次，然后按每秒一帧发送。源画面停稳至少 150 ms 后，如果停稳前 250 ms 内运动帧的 QP 达到过 30、可用视频码率至少 8 Mbps、发送队列为空且未进入丢包降档，支持可控参考帧的 H.264 硬件编码器可尝试发送一张高质量 IDR。IDR 通过实际大小和发送预算检查后才替换编码参考帧，成功则提前结束普通补帧。编码或发送积压也会提前结束这一轮补帧。画面重新变化时优先提交新采集帧，尚未发送的旧 IDR 候选失效。配置 `-DP2PREMOTE_DESKTOP_STATIC_REFRESH=OFF` 可构建无补帧对照版。
 
 Windows 被控服务会尝试创建 D3D11 编码设备，编码控制台工作进程通过共享内存送来的 NV12 画面。根据编码设备的显卡和驱动，选用 Intel Quick Sync（oneVPL）、AMD AMF 或 NVIDIA NVENC 编码 H.264 Baseline。专用编码器不可用时，先尝试 Media Foundation，再回退到 OpenH264。运动时按链路预算使用可变码率。
 
@@ -243,7 +243,7 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 运行 `idle_scroll_test.exe --static-detail` 可检查编码器在低码率下的静止画质。测试在 1080p、2 Mbps 视频预算下滚动合成文字页面，对比停稳首帧和连续提交 36 张静止源帧后的解码画面，输出文字区域相对原图的亮度 PSNR（越高越接近原图）。
 
-`idle_scroll_test.exe --ordinary-desktop-repeat` 验证停稳后的 10 张普通补帧、每秒一帧的静止节拍，以及补帧排队时出现第一张新画面后的解码延迟。测试覆盖 CPU NV12 和 D3D11 纹理输入。`--settled-recovery`、`--settled-keyframe-retry` 和 `--settled-overwrite` 用于验证 MiniRTC 的按需关键帧恢复接口。
+`idle_scroll_test.exe --ordinary-desktop-repeat` 验证最多 3 次短时补帧、每秒一帧的静止节拍，以及补帧排队时出现第一张新画面后的解码延迟。测试覆盖 CPU NV12 和 D3D11 纹理输入。`--settled-recovery`、`--settled-keyframe-retry` 和 `--settled-overwrite` 用于验证 MiniRTC 的按需关键帧恢复接口。
 
 ## 公网连接测试
 
