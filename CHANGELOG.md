@@ -2,6 +2,10 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.5.1
+
+- Add a Windows x64 installer with per-user installation, a Start menu shortcut, an optional desktop shortcut, and uninstall from Windows Settings.
+
 ## 0.5.0
 
 - Automatically select X11 or Wayland DRM/KMS for the Linux host service. Supported Wayland sessions include remote keyboard and mouse, file transfer, bidirectional clipboard, and TCP forwarding.

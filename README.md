@@ -356,12 +356,21 @@ Qt Widgets 客户端使用 `p2premote_core.dll` 的 [C ABI](core/include/p2premo
 
 在 x64 Visual Studio 开发终端中设置 `VCPKG_ROOT`，指向已完成 `bootstrap-vcpkg.bat` 的 vcpkg 仓库。以下预设通过 vcpkg 的 `qt-ui` 特性安装 Qt 6，再构建和安装 Qt 客户端。当前验证使用 Qt 6.11.3 和 vcpkg 提交 `277978ad2eddc3b05ecf288dcd33071968cd2f79`。
 
-Windows 发布产物统一放在仓库根目录的 `dist/` 下。
+在 [GitHub Releases](https://github.com/qisewai/p2premote-linux/releases/latest) 下载 `p2premote-<版本>-windows-x64-setup.exe`，双击安装。默认安装到 `%LOCALAPPDATA%\Programs\P2P Remote`，从开始菜单启动，可选创建桌面快捷方式。客户端可在 Windows 设置的「已安装的应用」中卸载。如果在客户端内启用了系统被控服务，请先关闭「允许远程控制本机」，再卸载客户端。
+
+Windows 本地打包产物放在仓库根目录的 `dist/` 下。
 
 - `dist/app/` 存放最新 Release 程序、运行库和插件。直接运行其中的 `p2premote_qt.exe`。
 - `dist/packages/` 存放带时间戳的便携 ZIP。把 ZIP 拷到目标电脑，完整解压后运行 `p2premote_qt.exe`。
 
 准备好构建依赖后，双击仓库根目录的 [Package-Windows.cmd](Package-Windows.cmd) 即可更新程序并生成 ZIP。依赖放在自定义目录时，可用 `.\Package-Windows.cmd -VcpkgRoot <路径> -MiniRtcDir <路径>`，也可加 `-OutputDirectory <路径>` 指定 ZIP 输出位置。
+
+如需本地生成 EXE 安装包，完整构建 Qt 客户端并安装 Inno Setup 6.3 或更新版本，再从仓库根目录运行。请使用空的 `dist/installer-stage` 目录。
+
+```powershell
+cmake --install out/build/windows-x64-qt --config Release --prefix dist/installer-stage
+.\tools\p2prelease\Package-WindowsInstaller.ps1 -StageDir dist/installer-stage -OutputDirectory dist/packages
+```
 
 也可以手动配置、编译和部署：
 
@@ -386,6 +395,8 @@ Windows 和 Linux 的设置中心共用两级导航，搜索框可以按页面�
 ## GitHub 发版与客户端更新
 
 [发版工作流](.github/workflows/release.yml) 在推送与 `VERSION` 一致的 `vX.Y.Z` 标签时构建 Windows 和 Linux x64。两端测试通过后，发布任务签名并校验清单、整包和可用的增量包，随后把完整的草稿 Release 发布为最新版本。在 Actions 手动运行工作流可验证构建、签名和草稿上传。临时草稿会自动清理，签名后的验证产物可在对应运行中下载。
+
+Windows 构建从同一批程序、运行库和插件生成 EXE 安装包及便携整包。安装和卸载测试通过后，发布任务将 EXE 和 SHA-256 校验文件一并上传。客户端自动更新使用签名的整包或增量包。
 
 工作流缓存 Windows 的 vcpkg 二进制包以及两端的 MiniRTC 库、头文件和许可文件。MiniRTC 缓存随独立库源码和工具链变动更新。发版配置或依赖文件推送到 `main` 时会运行构建和测试，为后续版本标签预热缓存。也可以在 `main` 手动运行来预热。
 

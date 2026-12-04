@@ -10,6 +10,8 @@ on:
       - CMakePresets.json
       - vcpkg.json
       - tools/minirtc_probe/**
+      - tools/p2prelease/Package-WindowsInstaller.ps1
+      - tools/p2prelease/WindowsInstaller.iss
       - third_party/minirtc/**
   workflow_dispatch:
 
@@ -128,10 +130,63 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           tar.exe -cf "$env:RUNNER_TEMP/windows-x64.tar" -C $stage .
           exit $LASTEXITCODE
+      - name: Build and test the Windows installer
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
+          ./tools/p2prelease/Package-WindowsInstaller.ps1 -StageDir $stage -OutputDirectory $env:RUNNER_TEMP
+          $installer = Join-Path $env:RUNNER_TEMP "p2premote-$env:RELEASE_VERSION-windows-x64-setup.exe"
+          $installed = Join-Path $env:RUNNER_TEMP 'P2P Remote Installer Smoke Test'
+          $installLog = Join-Path $env:RUNNER_TEMP 'installer.log'
+          $quiet = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+
+          $setup = Start-Process -FilePath $installer -ArgumentList ($quiet + "/DIR=`"$installed`"" + "/LOG=`"$installLog`"") -PassThru -Wait
+          if ($setup.ExitCode -ne 0) {
+            Get-Content -LiteralPath $installLog -Tail 50 -ErrorAction SilentlyContinue
+            throw "Installer returned $($setup.ExitCode)"
+          }
+          foreach ($source in Get-ChildItem -LiteralPath $stage -File -Recurse -Force) {
+            $relative = [IO.Path]::GetRelativePath($stage, $source.FullName)
+            $destination = Join-Path $installed $relative
+            if ((Get-FileHash -LiteralPath $destination).Hash -ne (Get-FileHash -LiteralPath $source.FullName).Hash) {
+              throw "Installed file differs from release payload: $relative"
+            }
+          }
+          $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'P2P Remote/P2P Remote.lnk'
+          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)
+          $clientPath = Join-Path $installed 'p2premote_qt.exe'
+          if ($shortcut.TargetPath -ne $clientPath) {
+            throw 'The Start menu shortcut does not point to the installed client.'
+          }
+          $env:QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES = '1'
+          $versionLog = Join-Path $env:RUNNER_TEMP 'installed-version.txt'
+          $client = Start-Process -FilePath $clientPath -ArgumentList '--version' -WorkingDirectory $installed -RedirectStandardOutput $versionLog -PassThru
+          if (!$client.WaitForExit(15000)) {
+            $client.Kill()
+            throw 'The installed client did not exit after reporting its version.'
+          }
+          if ($client.ExitCode -ne 0 -or (Get-Content -LiteralPath $versionLog -Raw) -notmatch "\s$([regex]::Escape($env:RELEASE_VERSION))\s*$") {
+            throw 'The installed client could not start and report the release version.'
+          }
+          if (Get-Service -Name P2PRemoteService -ErrorAction SilentlyContinue) {
+            throw 'The installer unexpectedly registered the host service.'
+          }
+
+          $uninstallLog = Join-Path $env:RUNNER_TEMP 'uninstaller.log'
+          $uninstall = Start-Process -FilePath (Join-Path $installed 'unins000.exe') -ArgumentList ($quiet + "/LOG=`"$uninstallLog`"") -PassThru -Wait
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path -LiteralPath $clientPath) -or (Test-Path -LiteralPath $shortcutPath)) {
+            Get-Content -LiteralPath $uninstallLog -Tail 50 -ErrorAction SilentlyContinue
+            throw "Uninstall verification failed (exit $($uninstall.ExitCode))."
+          }
+          Write-Host 'Windows installation, client startup, Start menu shortcut, and uninstall verified.'
       - uses: actions/upload-artifact@v4
         with:
           name: stage-windows-x64
-          path: ${{ runner.temp }}/windows-x64.tar
+          path: |
+            ${{ runner.temp }}/windows-x64.tar
+            ${{ runner.temp }}/p2premote-${{ needs.version.outputs.version }}-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 3
 
@@ -286,6 +341,16 @@ jobs:
         run: |
           bash tools/p2prelease/Prepare-Release.sh "$RUNNER_TEMP/packager/p2prelease" \
             "$RUNNER_TEMP/staged" "$RUNNER_TEMP/previous" "$RUNNER_TEMP/release-assets"
+      - name: Add the Windows installer to the release assets
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          installer="p2premote-$RELEASE_VERSION-windows-x64-setup.exe"
+          test -s "$RUNNER_TEMP/staged/$installer"
+          cd "$RUNNER_TEMP/release-assets"
+          cp "$RUNNER_TEMP/staged/$installer" .
+          sha256sum "$installer" > "$installer.sha256"
       - name: Upload and verify the release draft
         id: draft
         shell: bash
