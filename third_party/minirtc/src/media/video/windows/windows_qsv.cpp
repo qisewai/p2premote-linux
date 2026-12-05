@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -42,12 +43,9 @@ public:
         ProtectEncoderDevice(device_.get());
 
         for (mfxU32 index = 0; index < 16; ++index) {
-            const auto status = MFXCreateSession(loader_, index, &session_);
+            const auto status = OpenSession(index, config.init_width, config.init_height);
+            if (status == MFX_ERR_NONE) return 0;
             if (status == MFX_ERR_NOT_FOUND) break;
-            if (status >= MFX_ERR_NONE && session_ &&
-                MFXVideoCORE_SetHandle(session_, MFX_HANDLE_D3D11_DEVICE, device_.get()) == MFX_ERR_NONE &&
-                Open(config.init_width, config.init_height)) return 0;
-            CloseSession();
         }
         return -1;
     }
@@ -71,30 +69,35 @@ public:
         if (bitrate <= 0) return -1;
         bitrate = std::min(bitrate, config_.max_bitrate > 0 ? config_.max_bitrate : kDefaultMaxEncoderBitrateBps);
         if (Kbps(bitrate_) == Kbps(bitrate)) return 0;
+        const auto previous = bitrate_;
         bitrate_ = bitrate;
 
+        if (!opened_) return 0;
         if (captures_.empty()) {
             auto parameters = parameters_;
             ApplyRate(parameters);
-            mfxExtEncoderResetOption reset{};
-            reset.Header = {MFX_EXTBUFF_ENCODER_RESET_OPTION, sizeof(reset)};
-            reset.StartNewSequence = MFX_CODINGOPTION_OFF;
-            std::array<mfxExtBuffer*, 4> extensions{&coding_.Header, &coding2_.Header, &color_.Header, &reset.Header};
-            parameters.ExtParam = extensions.data();
-            parameters.NumExtParam = static_cast<mfxU16>(extensions.size());
-            const auto status = MFXVideoENCODE_Reset(session_, &parameters);
-            if (status >= MFX_ERR_NONE && status != MFX_WRN_PARTIAL_ACCELERATION) {
-                ApplyRate(parameters_);
-                return 0;
-            }
+            if (ResetBitrate(parameters)) return 0;
+            // Some drivers allow a live target change with their existing CPB.
+            auto live = parameters_;
+            live.mfx.TargetKbps = parameters.mfx.TargetKbps;
+            if (live.mfx.RateControlMethod != MFX_RATECONTROL_CBR) live.mfx.MaxKbps = parameters.mfx.MaxKbps;
+            if (ResetBitrate(live)) return 0;
         }
-        return Open(parameters_.mfx.FrameInfo.CropW, parameters_.mfx.FrameInfo.CropH) ? 0 : -1;
+
+        const auto width = parameters_.mfx.FrameInfo.CropW;
+        const auto height = parameters_.mfx.FrameInfo.CropH;
+        // The legacy AVC driver can retain the old BRC state across Close/Init
+        // on the same session, even when GetVideoParam reports the new target.
+        if (OpenSession(implementation_, width, height) == MFX_ERR_NONE) return 0;
+        bitrate_ = previous;
+        OpenSession(implementation_, width, height);
+        return -1;
     }
 
     int Encode(const RawFrame& frame, std::function<int(const EncodedFrame&)> output) override {
         if ((!opened_ || frame.Width() != parameters_.mfx.FrameInfo.CropW ||
             frame.Height() != parameters_.mfx.FrameInfo.CropH) &&
-            !Open(frame.Width(), frame.Height())) return -1;
+            OpenSession(implementation_, frame.Width(), frame.Height()) != MFX_ERR_NONE) return -1;
         size_t bytes{};
         if (!frame.Buffer() || !GetNv12FrameSize(frame.Width(), frame.Height(), &bytes) || frame.Size() < bytes) return -1;
         auto slot = std::find_if(surfaces_.begin(), surfaces_.end(),
@@ -146,8 +149,9 @@ private:
         std::vector<mfxU8> data;
     };
 
-    static mfxU16 Kbps(int bitrate) {
-        return static_cast<mfxU16>(std::min<int64_t>((static_cast<int64_t>(bitrate) + 999) / 1000, 65535));
+    static mfxU16 Kbps(int bitrate, int multiplier = 1) {
+        const int64_t unit = 1000 * multiplier;
+        return static_cast<mfxU16>(std::min<int64_t>((bitrate + unit - 1) / unit, 65535));
     }
 
     bool Filter(const char* property, mfxU32 value) {
@@ -162,28 +166,73 @@ private:
     void ApplyRate(mfxVideoParam& parameters) const {
         auto& rate = parameters.mfx;
         const auto max_bitrate = config_.max_bitrate > 0 ? config_.max_bitrate : kDefaultMaxEncoderBitrateBps;
-        rate.TargetKbps = Kbps(bitrate_);
-        rate.MaxKbps = Kbps(DesktopVideoProfile::PeakBitrateBps(bitrate_, max_bitrate));
-        rate.BufferSizeInKB = static_cast<mfxU16>(std::max(1, DesktopVideoProfile::VbvBufferBits(bitrate_) / 8000));
+        const int multiplier = std::max<int>(rate.BRCParamMultiplier, 1);
+        const bool cbr = rate.RateControlMethod == MFX_RATECONTROL_CBR;
+        rate.TargetKbps = Kbps(bitrate_, multiplier);
+        rate.MaxKbps = cbr ? rate.TargetKbps :
+            Kbps(DesktopVideoProfile::PeakBitrateBps(bitrate_, max_bitrate), multiplier);
+        const int buffer_unit_bits = 8000 * multiplier;
+        if (cbr) {
+            // VPL specifies VBV in decimal KB. Round one frame's budget up.
+            const int frame_rate = std::clamp(config_.max_frame_rate, 1, 60);
+            const int64_t frame_kb_unit = static_cast<int64_t>(frame_rate) * buffer_unit_bits;
+            rate.BufferSizeInKB = static_cast<mfxU16>((bitrate_ + frame_kb_unit - 1) / frame_kb_unit);
+        } else {
+            rate.BufferSizeInKB = static_cast<mfxU16>(
+                std::max(1, DesktopVideoProfile::VbvBufferBits(bitrate_) / buffer_unit_bits));
+        }
         rate.InitialDelayInKB = rate.BufferSizeInKB / 2;
     }
 
-    bool Open(uint32_t width, uint32_t height) {
+    bool ResetBitrate(mfxVideoParam parameters) {
+        mfxExtEncoderResetOption reset{};
+        reset.Header = {MFX_EXTBUFF_ENCODER_RESET_OPTION, sizeof(reset)};
+        reset.StartNewSequence = MFX_CODINGOPTION_OFF;
+        std::array<mfxExtBuffer*, 4> extensions{&coding_.Header, &coding2_.Header, &color_.Header, &reset.Header};
+        parameters.ExtParam = extensions.data();
+        parameters.NumExtParam = static_cast<mfxU16>(extensions.size());
+        const auto status = MFXVideoENCODE_Reset(session_, &parameters);
+        if (status < MFX_ERR_NONE || status == MFX_WRN_PARTIAL_ACCELERATION) return false;
+        parameters_.mfx = parameters.mfx;
+        mfxVideoParam active{};
+        if (MFXVideoENCODE_GetVideoParam(session_, &active) == MFX_ERR_NONE) parameters_.mfx = active.mfx;
+        EnsureOutputBuffer();
+        return true;
+    }
+
+    mfxStatus OpenSession(mfxU32 implementation, uint32_t width, uint32_t height) {
         size_t bytes{};
-        if (!GetNv12FrameSize(width, height, &bytes) || width > 4096 || height > 4096) return false;
-        CloseEncoder();
+        if (!GetNv12FrameSize(width, height, &bytes) || width > 4096 || height > 4096) return MFX_ERR_INVALID_VIDEO_PARAM;
+        CloseSession();
+        const auto status = MFXCreateSession(loader_, implementation, &session_);
+        if (status < MFX_ERR_NONE) {
+            CloseSession();
+            return status;
+        }
+        const bool desktop = config_.video_content_type == VideoContentType::ScreenContent;
+        if (session_ && MFXVideoCORE_SetHandle(session_, MFX_HANDLE_D3D11_DEVICE, device_.get()) == MFX_ERR_NONE &&
+            ((desktop && OpenWithRateControl(width, height, true)) || OpenWithRateControl(width, height, false))) {
+            implementation_ = implementation;
+            return MFX_ERR_NONE;
+        }
+        CloseSession();
+        return MFX_ERR_UNSUPPORTED;
+    }
+
+    bool OpenWithRateControl(uint32_t width, uint32_t height, bool cbr) {
         parameters_ = {};
         parameters_.AsyncDepth = 1;
         parameters_.IOPattern = MFX_IOPATTERN_IN_SYSTEM_MEMORY;
         auto& codec = parameters_.mfx;
         codec.CodecId = MFX_CODEC_AVC;
-        codec.CodecProfile = MFX_PROFILE_AVC_BASELINE;
+        codec.CodecProfile = cbr ? MFX_PROFILE_AVC_HIGH : MFX_PROFILE_AVC_BASELINE;
         codec.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
-        codec.GopPicSize = static_cast<mfxU16>(std::clamp(config_.key_frame_interval, 1, 65535));
+        codec.GopPicSize = cbr ? std::numeric_limits<mfxU16>::max() :
+            static_cast<mfxU16>(std::clamp(config_.key_frame_interval, 1, 65535));
         codec.GopRefDist = 1;
         codec.IdrInterval = 0;
         codec.NumRefFrame = 1;
-        codec.RateControlMethod = MFX_RATECONTROL_VBR;
+        codec.RateControlMethod = cbr ? MFX_RATECONTROL_CBR : MFX_RATECONTROL_VBR;
         ApplyRate(parameters_);
         auto& info = codec.FrameInfo;
         info.FourCC = MFX_FOURCC_NV12;
@@ -196,11 +245,20 @@ private:
         info.CropW = static_cast<mfxU16>(width);
         info.CropH = static_cast<mfxU16>(height);
 
+        coding_ = {};
         coding_.Header = {MFX_EXTBUFF_CODING_OPTION, sizeof(coding_)};
-        coding_.CAVLC = MFX_CODINGOPTION_ON;
+        coding_.CAVLC = cbr ? MFX_CODINGOPTION_OFF : MFX_CODINGOPTION_ON;
         coding_.MaxDecFrameBuffering = 1;
+        coding2_ = {};
         coding2_.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof(coding2_)};
         coding2_.RepeatPPS = MFX_CODINGOPTION_ON;
+        if (cbr) {
+            // Keep bitrate changes out of the H.264 sequence headers.
+            coding_.NalHrdConformance = MFX_CODINGOPTION_OFF;
+            coding_.VuiNalHrdParameters = MFX_CODINGOPTION_OFF;
+            coding2_.AdaptiveI = MFX_CODINGOPTION_OFF;
+        }
+        color_ = {};
         color_.Header = {MFX_EXTBUFF_VIDEO_SIGNAL_INFO, sizeof(color_)};
         color_.VideoFormat = 5;
         color_.ColourDescriptionPresent = 1;
@@ -212,13 +270,19 @@ private:
         mfxFrameAllocRequest request{};
         const auto status = MFXVideoENCODE_QueryIOSurf(session_, &parameters_, &request);
         if (status < MFX_ERR_NONE || status == MFX_WRN_PARTIAL_ACCELERATION || request.NumFrameSuggested > 16) return false;
+        const auto requested_buffer_kb = codec.BufferSizeInKB;
         const auto opened = MFXVideoENCODE_Init(session_, &parameters_);
         if (opened < MFX_ERR_NONE) return false;
         opened_ = true;
-        if (opened == MFX_WRN_PARTIAL_ACCELERATION) {
+        mfxVideoParam active{};
+        if (opened == MFX_WRN_PARTIAL_ACCELERATION || MFXVideoENCODE_GetVideoParam(session_, &active) != MFX_ERR_NONE ||
+            active.mfx.RateControlMethod != codec.RateControlMethod || active.mfx.GopRefDist != 1 ||
+            active.mfx.FrameInfo.CropW != width || active.mfx.FrameInfo.CropH != height ||
+            active.mfx.FrameInfo.Width < width || active.mfx.FrameInfo.Height < height) {
             CloseEncoder();
             return false;
         }
+        parameters_.mfx = active.mfx;
         surfaces_.resize(std::max<mfxU16>(request.NumFrameSuggested, 2));
         const auto luma = static_cast<size_t>(info.Width) * info.Height;
         for (auto& input : surfaces_) {
@@ -228,12 +292,24 @@ private:
             input.surface.Data.Y = input.data.data();
             input.surface.Data.UV = input.data.data() + luma;
         }
-        output_buffer_.resize(std::max(bytes, static_cast<size_t>(codec.BufferSizeInKB) * 1000) + 64 * 1024);
+        EnsureOutputBuffer();
         parser_.Reset();
         force_idr_ = true;
         resolution_.store((static_cast<uint64_t>(width) << 32) | height, std::memory_order_relaxed);
-        LOG_INFO("Intel Quick Sync desktop encoder opened: {}x{} {} fps", width, height, info.FrameRateExtN);
+        const auto multiplier = std::max<int>(codec.BRCParamMultiplier, 1);
+        LOG_INFO("Intel Quick Sync H.264 opened: {}x{} {}/{} fps, profile {}, {} at {} kbps,"
+                 " VBV {} KB ({} KB requested)",
+            width, height, info.FrameRateExtN, info.FrameRateExtD, codec.CodecProfile, cbr ? "CBR" : "VBR",
+            codec.TargetKbps * multiplier, codec.BufferSizeInKB * multiplier, requested_buffer_kb);
         return true;
+    }
+
+    void EnsureOutputBuffer() {
+        const auto& codec = parameters_.mfx;
+        const auto raw_bytes = static_cast<size_t>(codec.FrameInfo.CropW) * codec.FrameInfo.CropH * 3 / 2;
+        const auto vbv_bytes = static_cast<size_t>(codec.BufferSizeInKB) * std::max<int>(codec.BRCParamMultiplier, 1) * 1000;
+        const auto required = std::max(raw_bytes, vbv_bytes) + 64 * 1024;
+        if (output_buffer_.size() < required) output_buffer_.resize(required);
     }
 
     static void Fill(Input& input, const RawFrame& frame) {
@@ -268,6 +344,7 @@ private:
     MediaCodecConfig config_{};
     mfxLoader loader_{};
     mfxSession session_{};
+    mfxU32 implementation_{};
     mfxVideoParam parameters_{};
     mfxExtCodingOption coding_{};
     mfxExtCodingOption2 coding2_{};

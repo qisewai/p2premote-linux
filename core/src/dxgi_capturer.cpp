@@ -40,21 +40,32 @@ struct FrameLease {
     winrt::com_ptr<IDXGIOutputDuplication> duplication;
 };
 
+winrt::handle CreateCaptureTimer() {
+    LARGE_INTEGER first_poll{};
+    first_poll.QuadPart = -10'000;
+    constexpr DWORD access = TIMER_MODIFY_STATE | SYNCHRONIZE;
+    winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, access)};
+    if (timer && SetWaitableTimer(timer.get(), &first_poll, 1, nullptr, nullptr, FALSE)) return timer;
+
+    // Windows 10 1809 accepts a high-resolution timer, but rejects a period on it.
+    timer.attach(CreateWaitableTimerExW(nullptr, nullptr, 0, access));
+    winrt::check_pointer(timer.get());
+    winrt::check_bool(SetWaitableTimer(timer.get(), &first_poll, 1, nullptr, nullptr, FALSE));
+    return timer;
+}
+
 class DuplicationCapturer final : public IVideoCapturer {
 public:
     DuplicationCapturer(HMONITOR monitor, ID3D11Device* device, bool capture_cursor)
         : monitor_(monitor),
           duplication_(DuplicateOutput(monitor, device)),
+          timer_(CreateCaptureTimer()),
           capture_cursor_(capture_cursor) {
         device_.copy_from(device);
         device_->GetImmediateContext(context_.put());
         DXGI_OUTDUPL_DESC desc{};
         duplication_->GetDesc(&desc);
         rotation_ = desc.Rotation;
-        winrt::check_pointer(timer_.get());
-        LARGE_INTEGER first_poll{};
-        first_poll.QuadPart = -10'000;
-        winrt::check_bool(SetWaitableTimer(timer_.get(), &first_poll, 1, nullptr, nullptr, FALSE));
     }
 
     HANDLE ReadyEvent() const noexcept override { return timer_.get(); }
@@ -437,8 +448,7 @@ float4 ps_main(float4 position : SV_Position) : SV_Target {
     winrt::com_ptr<ID3D11Texture2D> rotation_input_, rotation_output_;
     winrt::com_ptr<ID3D11ShaderResourceView> rotation_srv_;
     winrt::com_ptr<ID3D11RenderTargetView> rotation_rtv_;
-    winrt::handle timer_{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_MODIFY_STATE | SYNCHRONIZE)};
+    winrt::handle timer_;
     winrt::com_ptr<ID3D11Texture2D> desktop_copy_;
     winrt::com_ptr<ID3D11Texture2D> composed_;
     winrt::com_ptr<ID3D11Texture2D> patch_staging_;

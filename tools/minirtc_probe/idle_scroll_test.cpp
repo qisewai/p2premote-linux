@@ -151,9 +151,9 @@ int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer
     if (!host.SetVideoBitrate(measure_headroom ? 30'000'000 : 8'000'000))
         throw std::runtime_error("Cannot set test bitrate");
     winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
-    LARGE_INTEGER first{};
-    first.QuadPart = -10'000;
-    winrt::check_bool(SetWaitableTimer(timer.get(), &first, 1, nullptr, nullptr, FALSE));
+    winrt::check_pointer(timer.get());
+    LARGE_INTEGER tick{};
+    tick.QuadPart = -10'000;
     const auto start = QpcNow(), hz = QpcFrequency();
     const auto begin = start + (measure_headroom ? 12 : 1) * hz, end = begin + 8 * hz;
     auto next = start, last_send = start, last_decode = begin;
@@ -162,6 +162,7 @@ int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer
     size_t sent = 0, decoded = 0, phase = 0;
     double worst_send = 0, worst_decode = 0;
     while (QpcNow() < end) {
+        winrt::check_bool(SetWaitableTimer(timer.get(), &tick, 0, nullptr, nullptr, FALSE));
         winrt::check_bool(WaitForSingleObject(timer.get(), 100) == WAIT_OBJECT_0);
         pump();
         const auto now = QpcNow();
@@ -501,6 +502,10 @@ int main(int argc, char** argv) {
         if (mode == "--native-raster") return CheckLanVideo(true);
         if (mode == "--media-settings") return CheckMediaSettings();
         return mode == "--diagnostics-only" ? CheckDiagnosticsConnection() : Run(mode);
+    } catch (const winrt::hresult_error& error) {
+        std::fprintf(stderr, "Idle scroll test failed (0x%08x): %ls\n",
+            static_cast<unsigned>(error.code()), error.message().c_str());
+        return 1;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Idle scroll test failed: %s\n", error.what());
         return 1;
