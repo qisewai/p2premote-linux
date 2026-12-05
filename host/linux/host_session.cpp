@@ -452,6 +452,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
     std::uint64_t frames_sent = 0;
     std::uint64_t previous_generation = 0;
     bool submitted_frame = false;
+    bool video_paused = false;
     bool logged_first_frame = false;
     std::string_view published_status = "display";
 
@@ -460,6 +461,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         if (previous_generation != generation) {
             previous_generation = generation;
             submitted_frame = false;
+            video_paused = false;
             logged_first_frame = false;
             published_status = "display";
             frames_sent = 0;
@@ -470,6 +472,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         }
 
         const auto tick_start = std::chrono::steady_clock::now();
+        bool desktop_lost = false;
 
         const auto recheck_desktop = [&] {
             const auto state = desktop_->State();
@@ -478,6 +481,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load()) return false;
             const bool display_lost = desktop_access_.Recheck(state, desktop_->Target(), MonotonicMs());
             if (display_lost) {
+                desktop_lost = true;
                 submitted_frame = false;
                 force_cursor_.store(true, std::memory_order_release);
             }
@@ -498,6 +502,12 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         const bool can_capture = recheck_desktop();
         const auto frame = can_capture ? desktop_->AcquireLatestFrame() : std::nullopt;
         const bool desktop_allowed = can_capture && recheck_desktop();
+        if ((!desktop_allowed || desktop_lost) && !video_paused) {
+            const std::lock_guard lock(peer_mutex_);
+            if (peer_ && generation == peer_generation_.load()) {
+                video_paused = SetVideoSendPaused(peer_, "viewer", 6, true) == 0;
+            }
+        }
         if (frame && desktop_allowed && (!frame->local_cursor || cursor_ready_.load(std::memory_order_acquire)) &&
             ValidFrame(*frame)) {
             const int cap_h = max_height_.load(std::memory_order_acquire);
@@ -517,8 +527,12 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                 vf.width = static_cast<std::uint32_t>(dst_w);
                 vf.height = static_cast<std::uint32_t>(dst_h);
                 const std::lock_guard lock(peer_mutex_);
-                if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load() &&
-                    desktop_->IsFrameCurrent(*frame) && api_->send_video(peer_, &vf, kVideoStream) == 0) {
+                const bool current = peer_ && connected_.load(std::memory_order_acquire) &&
+                    generation == peer_generation_.load() && desktop_->IsFrameCurrent(*frame);
+                if (current && video_paused) {
+                    video_paused = SetVideoSendPaused(peer_, "viewer", 6, false) != 0;
+                }
+                if (current && !video_paused && api_->send_video(peer_, &vf, kVideoStream) == 0) {
                     desktop_->MarkFrameSent(*frame);
                     submitted_frame = true;
                     {

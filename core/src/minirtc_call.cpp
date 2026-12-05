@@ -114,6 +114,7 @@ struct AudioApi {
 
 struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
+    decltype(&SetVideoSendPaused) set_video_paused{};
     AudioApi audio;
 };
 
@@ -131,6 +132,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
             if (const auto* result = get_api(native_minirtc::abi_version)) {
                 LoadedMiniRtc out;
                 out.api = result;
+                out.set_video_paused = reinterpret_cast<decltype(&SetVideoSendPaused)>(
+                    GetProcAddress(module, "SetVideoSendPaused"));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -524,6 +527,10 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::int64_t capture_qpc) {
     if (!host_ || !connected_) return;
     const int width = frame.width, height = frame.height;
     if (width <= 0 || height <= 0 || ((width | height) & 1)) return;
+    if (video_paused_) {
+        if (LoadMiniRtc().set_video_paused(peer_, "viewer", 6, false) != 0) return;
+        video_paused_ = false;
+    }
     const auto luma = static_cast<std::size_t>(width) * height;
     MiniRtcVideoFrame input{};
     input.size = luma * 3 / 2;
@@ -559,6 +566,13 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::int64_t capture_qpc) {
     }
     input.data = payload;
     api_->send_video(peer_, &input, video_name);
+}
+
+bool MiniRtcCall::PauseVideo() {
+    const auto pause = LoadMiniRtc().set_video_paused;
+    if (!host_ || !connected_ || !pause) return false;
+    if (!video_paused_) video_paused_ = pause(peer_, "viewer", 6, true) == 0;
+    return video_paused_;
 }
 
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {

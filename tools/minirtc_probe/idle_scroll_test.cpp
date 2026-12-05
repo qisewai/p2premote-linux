@@ -194,6 +194,46 @@ int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer
     return decoded >= 440 && worst_decode < 100 ? 0 : 1;
 }
 
+int CheckStaticRepeat(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer,
+    const std::function<void()>& pump) {
+    const auto wait_for_marker = [&](int marker) {
+        const auto deadline = Clock::now() + 1s;
+        do {
+            pump();
+            if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, marker)) return;
+            std::this_thread::sleep_for(1ms);
+        } while (Clock::now() < deadline);
+        throw std::runtime_error("The desktop marker was not decoded");
+    };
+    const auto still = MakeFrame(device, 48);
+    host.Submit(still);
+    wait_for_marker(48);
+    const auto end = Clock::now() + 900ms;
+    int repeats = 0;
+    while (Clock::now() < end) {
+        pump();
+        if (const auto frame = viewer.TakeFrame(); frame && Matches(*frame, 48)) ++repeats;
+        std::this_thread::sleep_for(1ms);
+    }
+    // At 60 fps the viewer should keep receiving a roughly 30 fps idle picture.
+    std::printf("static repeats=%d in 900 ms\n", repeats);
+    if (repeats < 20 || repeats > 32) throw std::runtime_error("Unexpected static repeat cadence");
+
+    if (!host.PauseVideo()) throw std::runtime_error("Could not pause desktop video");
+    const auto drain = Clock::now() + 100ms;
+    const auto quiet = drain + 180ms;
+    while (Clock::now() < quiet) {
+        pump();
+        const auto frame = viewer.TakeFrame();
+        if (frame && Clock::now() >= drain) throw std::runtime_error("Received a frame after the pause");
+        std::this_thread::sleep_for(1ms);
+    }
+    host.Submit(MakeFrame(device, 214));
+    wait_for_marker(214);
+    std::puts("Static repeat stopped on pause and resumed on the new capture");
+    return 0;
+}
+
 int Run(std::string_view mode) {
     winrt::com_ptr<ID3D11Device> device;
     try {
@@ -222,6 +262,7 @@ int Run(std::string_view mode) {
     }
 
     if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
+    if (mode == "--static-repeat") return CheckStaticRepeat(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
     int misses = 0;
@@ -240,7 +281,7 @@ int Run(std::string_view mode) {
         } while (true);
         std::this_thread::sleep_for(1s);
         const auto changed = QpcNow();
-        host.Submit(scroll); // Exactly one change. A later frame must never rescue this trial.
+        host.Submit(scroll); // One changed capture, which the encoder can repeat while the source is idle.
         const auto timeout = changed + QpcFrequency() / 2;
         double latency = -1;
         while (QpcNow() <= timeout) {
@@ -353,8 +394,10 @@ int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
-        if (argc != 1 && mode != "--continuous" && mode != "--diagnostics-only" && mode != "--lan-video") {
-            throw std::runtime_error("Usage: idle_scroll_test [--capture-pacing | --continuous | --diagnostics-only | --lan-video]");
+        if (argc != 1 && mode != "--continuous" && mode != "--static-repeat" &&
+            mode != "--diagnostics-only" && mode != "--lan-video") {
+            throw std::runtime_error(
+                "Usage: idle_scroll_test [--capture-pacing | --continuous | --static-repeat | --diagnostics-only | --lan-video]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();

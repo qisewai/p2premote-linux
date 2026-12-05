@@ -69,6 +69,7 @@ public:
     std::optional<std::pair<int, int>> CaptureSize() const noexcept;
     bool Publish(const Nv12Frame& frame, std::int64_t capture_qpc) noexcept;
     void ClearFrame() noexcept;
+    bool IsFrameCleared() const noexcept;
     std::optional<Frame> TakeLatest();
     bool SetOptions(Options value) noexcept;
     std::optional<ConsoleCommands> TakeCommands();

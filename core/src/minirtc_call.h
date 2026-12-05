@@ -36,6 +36,7 @@ public:
     void ReceiveSignal(const std::string& payload);
     static bool IsSessionSignal(const std::string& payload);
     void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
+    bool PauseVideo();
     bool SetVideoBitrate(int max_bitrate_bps);
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
@@ -79,6 +80,7 @@ private:
     PeerPtr* peer_{};
     std::vector<IceServerOptions> ice_;
     std::vector<std::uint8_t> nv12_;
+    bool video_paused_{};
     std::atomic_bool connected_{};
     InputSendState input_send_;
     mutable std::mutex mutex_;

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -235,6 +236,13 @@ class IceTransportController
     int source_height = 0;  // aspect-ratio anchor for further adaptation
     std::optional<int64_t> last_active_time;
     std::optional<int64_t> last_capture_time;
+    struct DesktopRepeat {
+      RawFrame frame;
+      std::chrono::steady_clock::time_point arrival;
+      std::chrono::steady_clock::time_point next_encode;
+    };
+    std::optional<DesktopRepeat> desktop_repeat;
+    int64_t last_desktop_encode_us = 0;
     std::optional<int> desired_target_bitrate;
     std::optional<int> applied_target_bitrate;
     bool bitrate_update_queued = false;
@@ -444,6 +452,19 @@ class IceTransportController
 
   bool CheckSteamContext(const std::string& channel_name,
                          const std::shared_ptr<StreamContext>& context);
+  struct VideoEncodeSettings {
+    bool force_keyframe;
+    int width;
+    int height;
+    uint64_t generation;
+  };
+  bool DesktopPacerBackedUp() const;
+  VideoEncodeSettings PrepareVideoEncode(
+      const std::shared_ptr<StreamContext>& context, const RawFrame& frame);
+  void EncodeVideoFrame(const std::shared_ptr<StreamContext>& context,
+                        RawFrame frame, VideoEncodeSettings settings,
+                        int queue_delay_ms, bool repeat);
+  std::optional<std::chrono::steady_clock::time_point> EncodeIdleDesktop();
   bool PrepareStartupKeyframe(const std::shared_ptr<StreamContext>& context,
                               int64_t frame_bitrate, bool* force_keyframe);
   void NoteKeyframeBudgetFailure(const std::shared_ptr<StreamContext>& context,

@@ -242,6 +242,7 @@ struct StreamSession::Impl {
             stream.monitor = resolved;
         }
         // DXGI allows only one duplication per output in this process.
+        if (stream.capture && stream.rtc) stream.rtc->PauseVideo();
         stream.capture.reset();
         try {
             stream.capture = StartDesktopDuplication(stream.monitor, stream.device.get(), capture_cursor);
@@ -354,6 +355,7 @@ void StreamSession::DetachConsoleCapture() {
         active->events->SetDesktopInput(nullptr);
         active->console_frames->Stop();
         if (active->rtc) {
+            active->rtc->PauseVideo();
             active->rtc->SetAudioReceiver({});
             active->rtc->SetAudioSendPaused(true);
         }
@@ -1180,6 +1182,10 @@ void StreamSession::Capture() {
             stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.submitted);
             active.rtc->Submit(*frame->pixels, frame->capture_qpc);
             active.console_frame_submitted = true;
+            impl_->detail = active.SharingStatus();
+        } else if (active.console_frame_submitted && active.console_frames->IsFrameCleared()) {
+            active.rtc->PauseVideo();
+            active.console_frame_submitted = false;
             impl_->detail = active.SharingStatus();
         }
         const auto updates = active.console_frames->TakeUpdates();

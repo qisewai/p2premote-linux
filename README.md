@@ -233,7 +233,9 @@ cmake --build --preset windows-x64-qt-release --target idle_scroll_test
 ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 ```
 
-测试在 1080p、60 fps 下先确认接收端看到静止图，等待一秒后只提交一次带新标记的画面。共运行 10 次，输出从提交到解码的毫秒数。500 ms 内未解码出新标记会输出 `MISS` 并返回非零退出码。把 `idle_scroll_test.exe` 复制到另一份解压的 Windows 发布包中运行，即可检验那一份 DLL。
+测试在 1080p、60 fps 下先确认接收端看到静止图，等待一秒后只提交一次带新标记的画面。共运行 10 次，输出从提交到首次解码出新标记的毫秒数。500 ms 内未解码出新标记会输出 `MISS` 并返回非零退出码。把 `idle_scroll_test.exe` 复制到另一份解压的 Windows 发布包中运行，即可检验那一份 DLL。
+
+桌面没有新画面时，MiniRTC 在编码队列空闲且发包队列有余量的情况下，按目标帧率的一半重新编码最近一张画面。可用 `ctest --preset windows-x64-qt-release -R '^static_repeat_video_test$'` 验证静止补帧，以及暂停和恢复时的行为。
 
 持续滚动的回归测试可运行 `out\build\windows-x64-qt\idle_scroll_test.exe --continuous`。它以 1080p、60 fps 和 8 Mbps 视频预算在本机传输滚动的文字与图像，预热后记录 8 秒。输出中的 `max_submit_gap_ms` 是发送端最长提交间隔，`max_update_gap_ms` 是主控端取得的相邻解码画面之间的最长间隔。该测试要求至少取得 440 帧且最长更新间隔小于 100 ms，同时比对两端的 RTP 码率统计。若发送机自身未能按时提交，会单独报告计时无效。
 

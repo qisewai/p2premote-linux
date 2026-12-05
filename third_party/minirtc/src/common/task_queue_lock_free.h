@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,10 +27,14 @@ namespace minirtc {
 
 class TaskQueueLockFree {
  public:
+  using Clock = std::chrono::steady_clock;
+  using IdleTask = std::function<std::optional<Clock::time_point>()>;
+
   TaskQueueLockFree(std::string task_name, bool log_enabled = false,
-                    size_t numThreads = 1)
+                    size_t numThreads = 1, IdleTask idle_task = {})
       : task_name_(std::move(task_name)),
         log_enabled_(log_enabled),
+        idle_task_(numThreads == 1 ? std::move(idle_task) : IdleTask{}),
         stop_flag_(false) {
     workers_.reserve(numThreads);
     for (size_t i = 0; i < numThreads; ++i) {
@@ -66,13 +71,12 @@ class TaskQueueLockFree {
       return;
     }
 
-    cond_var_.notify_all();
-
     std::vector<std::thread> workers_to_join;
     {
       std::lock_guard<std::mutex> lock(mutex_);
       workers_to_join.swap(workers_);
     }
+    cond_var_.notify_all();
 
     for (std::thread& worker : workers_to_join) {
       if (worker.joinable()) {
@@ -162,11 +166,30 @@ class TaskQueueLockFree {
         }
       }
 
+      std::optional<Clock::time_point> wake;
+      if (idle_task_ && !stop_flag_.load(std::memory_order_acquire) &&
+          PendingTasks() == 0) {
+        try {
+          wake = idle_task_();
+        } catch (const std::exception& e) {
+          LOG_ERROR("[TaskQueue: {}] Idle task threw exception: {}",
+                    task_name_, e.what());
+        } catch (...) {
+          LOG_ERROR("[TaskQueue: {}] Idle task threw unknown exception",
+                    task_name_);
+        }
+      }
+
       std::unique_lock<std::mutex> lock(mutex_);
-      cond_var_.wait(lock, [this] {
+      const auto ready = [this] {
         return stop_flag_.load(std::memory_order_relaxed) ||
                pending_tasks_.load(std::memory_order_acquire) > 0;
-      });
+      };
+      if (wake) {
+        cond_var_.wait_until(lock, *wake, ready);
+      } else {
+        cond_var_.wait(lock, ready);
+      }
 
       if (stop_flag_.load(std::memory_order_relaxed)) {
         break;
@@ -177,6 +200,7 @@ class TaskQueueLockFree {
  private:
   std::string task_name_;
   bool log_enabled_;
+  IdleTask idle_task_;
 
   std::atomic<bool> stop_flag_{false};
   std::atomic<int> pending_tasks_{0};

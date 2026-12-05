@@ -4,5 +4,6 @@
         AddAudioStream;
         SendAudioFrame;
         SetAudioSendPaused;
+        SetVideoSendPaused;
     local: *;
 };
