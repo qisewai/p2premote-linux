@@ -6,7 +6,8 @@
 
 namespace minirtc {
 
-inline constexpr int kDefaultMaxNetworkBitrateBps = 20'000'000;
+// Leave room for audio and data while allowing a 30 Mbps video budget.
+inline constexpr int kDefaultMaxNetworkBitrateBps = 34'000'000;
 inline constexpr int kDefaultMaxEncoderBitrateBps = 30'000'000;
 inline constexpr int kMaxEncoderOvershootPercent = 50;
 

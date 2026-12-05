@@ -197,6 +197,7 @@ void runDialogChecks(const QString& overlay_source) {
     QCoreApplication::setOrganizationName(QStringLiteral("P2PRemoteTest"));
     QCoreApplication::setApplicationName(QStringLiteral("SettingsDialogTest"));
     QSettings().setValue(QStringLiteral("lastServer"), QStringLiteral("https://old.invalid"));
+    QSettings().setValue(QStringLiteral("stream/defaultBitrate"), 2);
     const auto destination = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plugins/connection-status"));
     CHECK(QDir().mkpath(destination));
     for (const auto& name : {QStringLiteral("plugin.json"), QStringLiteral("main.lua")}) {
@@ -248,6 +249,8 @@ void runDialogChecks(const QString& overlay_source) {
 
     SettingsDialog dialog;
     dialog.show();
+    CHECK(AppSettings::instance().data().default_bitrate_mode == VideoBitrateMode::custom);
+    CHECK(AppSettings::instance().data().custom_bitrate_mbps == 24);
     auto* tree = dialog.findChild<QTreeWidget*>(QStringLiteral("settingsNav"));
     auto* search = dialog.findChild<QLineEdit*>(QStringLiteral("settingsSearch"));
     auto* stack = dialog.findChild<QStackedWidget*>();
@@ -265,7 +268,7 @@ void runDialogChecks(const QString& overlay_source) {
         search->setText(query);
         CHECK(tree->currentItem() == expected);
     };
-    expectSearch(QStringLiteral("1080p"), findItem(findItem(root, QStringLiteral("远控与媒体")), QStringLiteral("画面与画质")));
+    expectSearch(QStringLiteral("30 Mbps"), findItem(findItem(root, QStringLiteral("远控与媒体")), QStringLiteral("画面与画质")));
     expectSearch(QStringLiteral("镜像前缀"), findItem(findItem(root, QStringLiteral("常规")), QStringLiteral("软件更新")));
     expectSearch(QStringLiteral("自定义下拉选项"), extensions);
     expectSearch(QStringLiteral("标记占位提示"), extensions);

@@ -10,6 +10,7 @@
 
 #include "managed_api.h"
 #include <p2premote/input_protocol.h>
+#include <p2premote/media_settings.h>
 
 #include <atomic>
 #include <cstdint>
@@ -70,6 +71,7 @@ private:
     void StopPeer();
     void PublishState(std::string_view state);
     void CaptureLoop(std::stop_token stop);
+    bool SendMedia(const MediaMessage& message);
     std::optional<DesktopAudioState> AudioState();
     void SendDesktopAudio(DesktopAudioState state, const char* data, std::size_t size);
     void HandleData(const char* data, std::size_t size, const char* remote_peer_id, std::size_t remote_peer_id_size,
@@ -94,12 +96,15 @@ private:
     bool DesktopCurrentLocked() const;
     std::mutex peer_mutex_;
     PeerPtr* peer_{};
+    MediaSettingsExchange media_;
+    MediaCapabilities media_caps_;
     int console_lock_{-1};
     std::atomic_bool peer_active_{false};
     std::atomic_bool connected_{false};
     std::atomic_bool cursor_ready_{false};
     std::atomic_bool force_cursor_{false};
     std::atomic<int> max_height_{1080};
+    std::atomic<unsigned> capture_fps_{kDefaultHostFps};
     std::atomic<std::uint64_t> peer_generation_{};
 
     std::mutex input_mutex_;

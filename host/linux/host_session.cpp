@@ -152,6 +152,11 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
     StopPeer();
     const std::lock_guard lock(peer_mutex_);
     if (!api_) return false;
+    media_.Reset();
+    media_caps_ = StandardVideoCapabilities(2560, static_cast<std::uint16_t>(config_.max_height),
+        2560u * static_cast<unsigned>(config_.max_height), static_cast<std::uint8_t>(config_.fps));
+    max_height_.store(config_.max_height);
+    capture_fps_.store(config_.fps);
     const auto lock_path = config_.log_dir + "/console.lock";
     console_lock_ = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (console_lock_ < 0) return false;
@@ -355,6 +360,36 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     if (label != kControlStream && label != kPointerStream) return;
 
     const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data), size);
+    if (label == kControlStream) {
+        if (auto message = DecodeMediaMessage(bytes)) {
+            const std::lock_guard lock(peer_mutex_);
+            if (!peer_ || !connected_.load(std::memory_order_acquire)) return;
+            if (auto* caps = std::get_if<MediaCapabilities>(&*message)) {
+                media_.Receive(std::move(*caps));
+            } else if (const auto* request = std::get_if<MediaSettingsRequest>(&*message)) {
+                media_.ApplyRequest(*request, [&](MediaSettings settings) {
+                    const auto colors = CommonVideoColors(media_caps_, media_.Remote(),
+                        media_caps_.source_width, media_caps_.source_height, settings.fps);
+                    const auto old_fps = static_cast<int>(capture_fps_.load());
+                    const auto set_fps = [&](int fps) {
+                        return UpdateVideoSettings(peer_, "viewer", 6, QualityHigh, fps,
+                            VideoDegradationPreference::MaintainResolution) == 0;
+                    };
+                    if (!(colors & ColorMask(settings.color)) || (settings.fps != old_fps && !set_fps(settings.fps))) {
+                        return MediaSettings{0, settings.fps, settings.color};
+                    }
+                    if (api_->set_bitrate(peer_, "viewer", 6, static_cast<int>(settings.bitrate)) != 0) {
+                        if (settings.fps != old_fps) set_fps(old_fps);
+                        return MediaSettings{0, settings.fps, settings.color};
+                    }
+                    capture_fps_.store(settings.fps);
+                    max_height_.store(config_.max_height);
+                    return settings;
+                }, [&](const MediaMessage& reply) { return SendMedia(reply); });
+            }
+            return;
+        }
+    }
     const auto packet = DecodeInput(bytes);
     if (!packet) {
         if (label == kControlStream) {
@@ -370,22 +405,17 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
 
     const auto now = MonotonicMs();
     if (packet->kind == InputKind::set_video_settings && label == kControlStream) {
+        const std::lock_guard lock(peer_mutex_);
+        if (!peer_ || media_.Applied()) return;
         const auto quality = static_cast<StreamQuality>(packet->code);
         const auto bitrate = VideoSettingsBitrate(*packet);
         max_height_.store(std::min(config_.max_height, QualityMaxHeight(quality)), std::memory_order_release);
-        bool applied = true;
-        if (bitrate >= 500'000 && bitrate <= 32'000'000) {
-            const char* peer_id = (remote_peer_id && remote_peer_id_size > 0) ? remote_peer_id : "viewer";
-            const std::size_t peer_id_len = (remote_peer_id && remote_peer_id_size > 0) ? remote_peer_id_size : 6u;
-            const std::lock_guard lock(peer_mutex_);
-            if (peer_) applied = api_->set_bitrate(peer_, peer_id, peer_id_len, static_cast<int>(bitrate)) == 0;
-        }
+        const char* peer_id = (remote_peer_id && remote_peer_id_size > 0) ? remote_peer_id : "viewer";
+        const std::size_t peer_id_len = (remote_peer_id && remote_peer_id_size > 0) ? remote_peer_id_size : 6u;
+        const auto applied = api_->set_bitrate(peer_, peer_id, peer_id_len, static_cast<int>(bitrate)) == 0;
         const auto reply = EncodeInput(VideoSettingsPacket(
             InputKind::video_settings_reply, quality, applied ? bitrate : 0, packet->sequence, now));
-        const std::lock_guard lock(peer_mutex_);
-        if (peer_) {
-            api_->send_reliable(peer_, reinterpret_cast<const char*>(reply.data()), reply.size(), kControlStream);
-        }
+        api_->send_reliable(peer_, reinterpret_cast<const char*>(reply.data()), reply.size(), kControlStream);
         return;
     }
 
@@ -445,8 +475,13 @@ void LinuxHostSession::SendDesktopAudio(DesktopAudioState state, const char* dat
     SendAudioFrame(peer_, &frame, kAudioStream);
 }
 
+bool LinuxHostSession::SendMedia(const MediaMessage& message) {
+    const auto bytes = EncodeMediaMessage(message);
+    return !bytes.empty() &&
+        api_->send_reliable(peer_, reinterpret_cast<const char*>(bytes.data()), bytes.size(), kControlStream) == 0;
+}
+
 void LinuxHostSession::CaptureLoop(std::stop_token stop) {
-    const auto frame_interval = std::chrono::microseconds(1'000'000 / std::clamp(config_.fps, 5u, 60u));
     auto last_cursor_poll = std::chrono::steady_clock::now();
     auto last_stats_log = std::chrono::steady_clock::now();
     std::uint64_t frames_sent = 0;
@@ -506,6 +541,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             const std::lock_guard lock(peer_mutex_);
             if (peer_ && generation == peer_generation_.load()) {
                 video_paused = SetVideoSendPaused(peer_, "viewer", 6, true) == 0;
+                media_caps_.source_width = media_caps_.source_height = 0;
             }
         }
         if (frame && desktop_allowed && (!frame->local_cursor || cursor_ready_.load(std::memory_order_acquire)) &&
@@ -516,6 +552,10 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (cap_h > 0 && dst_h > cap_h) {
                 dst_w = static_cast<int>(static_cast<std::int64_t>(dst_w) * cap_h / dst_h);
                 dst_h = cap_h;
+            }
+            if (dst_w > 2560) {
+                dst_h = static_cast<int>(static_cast<std::int64_t>(dst_h) * 2560 / dst_w);
+                dst_w = 2560;
             }
             dst_w &= ~1;
             dst_h &= ~1;
@@ -533,6 +573,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                     video_paused = SetVideoSendPaused(peer_, "viewer", 6, false) != 0;
                 }
                 if (current && !video_paused && api_->send_video(peer_, &vf, kVideoStream) == 0) {
+                    media_caps_.source_width = static_cast<std::uint16_t>(dst_w);
+                    media_caps_.source_height = static_cast<std::uint16_t>(dst_h);
                     desktop_->MarkFrameSent(*frame);
                     submitted_frame = true;
                     {
@@ -573,6 +615,15 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             }
         }
 
+        {
+            const std::lock_guard lock(peer_mutex_);
+            if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load()) {
+                media_.Publish(media_caps_, MonotonicMs(), [&](const MediaMessage& message) {
+                    return SendMedia(message);
+                });
+            }
+        }
+        const auto frame_interval = std::chrono::microseconds(1'000'000 / std::clamp(capture_fps_.load(), 5u, 60u));
         const auto wake = tick_start + frame_interval;
         const auto now = std::chrono::steady_clock::now();
         if (wake > now) {

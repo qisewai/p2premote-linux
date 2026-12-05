@@ -52,6 +52,7 @@ constexpr qsizetype frame_prefix_bytes = sizeof(quint32);
 constexpr int ws_ping_interval_ms = 15'000;
 constexpr char video_stream[] = "desktop";
 constexpr char control_stream[] = "control-v3";
+const auto viewer_media_caps = p2premote::StandardVideoCapabilities(2560, 1440, 2560 * 1440, 60);
 constexpr char pointer_stream[] = "pointer";
 constexpr char cursor_stream[] = "cursor";
 constexpr char plugin_stream[] = "plugin";
@@ -356,6 +357,7 @@ void ViewerSession::teardownTransport() {
     sequence_ = 0;
     confirmed_bitrate_ = 0;
     video_settings_.Reset();
+    media_.Reset();
     cursor_separate_ = false;
     cursor_retry_.invalidate();
     active_bitrate_ = requested_bitrate_;
@@ -910,6 +912,15 @@ void ViewerSession::processData(QByteArray data, const QByteArray& label) {
     if (state_ != State::streaming) return;
     if (label == control_stream && !diagnostics_) {
         const auto bytes = std::span(reinterpret_cast<const std::uint8_t*>(data.constData()), data.size());
+        if (auto message = p2premote::DecodeMediaMessage(bytes)) {
+            if (auto* caps = std::get_if<p2premote::MediaCapabilities>(&*message)) {
+                media_.Receive(std::move(*caps));
+                sendVideoSettings();
+            } else if (const auto* reply = std::get_if<p2premote::MediaSettingsReply>(&*message)) {
+                if (media_.Acknowledge(*reply)) confirmed_bitrate_ = reply->settings.bitrate;
+            }
+            return;
+        }
         if (const auto packet = DecodeInput(bytes)) {
             if (const auto reply = video_settings_.Acknowledge(*packet)) {
                 confirmed_bitrate_ = reply->applied_bitrate;
@@ -970,12 +981,26 @@ void ViewerSession::reportTraffic(const char*, size_t, TraversalMode route, cons
 }
 
 void ViewerSession::setQuality(int resolution, int bitrate) {
-    if (resolution == requested_quality_ && bitrate == requested_bitrate_) return;
+    if (!requested_media_ && resolution == requested_quality_ && bitrate == requested_bitrate_) return;
+    requested_media_.reset();
     requested_quality_ = resolution;
     requested_bitrate_ = bitrate;
     active_bitrate_ = bitrate;
     video_settings_.Reset();
     if (isViewable()) sendVideoSettings();
+}
+
+void ViewerSession::setMediaSettings(p2premote::MediaSettings settings) {
+    if (requested_media_ == settings) return;
+    requested_media_ = settings;
+    media_.RequestAgain();
+    if (isViewable()) sendVideoSettings();
+}
+
+p2premote::MediaState ViewerSession::mediaState() const {
+    if (!isViewable()) return {};
+    return p2premote::ViewerMediaState(media_.Remote(), viewer_media_caps,
+        metrics_.presented ? media_.Applied() : std::nullopt);
 }
 
 void ViewerSession::setAudio(p2p_audio_options_v1 options) {
@@ -996,8 +1021,19 @@ void ViewerSession::sendCursorReady() {
 
 void ViewerSession::sendVideoSettings() {
     using namespace p2premote;
+    const auto now = monotonicMilliseconds();
+    const auto send = [this](const MediaMessage& message) {
+        const auto bytes = EncodeMediaMessage(message);
+        return !bytes.empty() &&
+            sendReliable({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, control_stream);
+    };
+    media_.Publish(viewer_media_caps, now, send);
+    if (requested_media_) {
+        if (const auto selected = SelectMediaSettings(*requested_media_, mediaState())) media_.Request(*selected, now, send);
+        return;
+    }
     video_settings_.Update({static_cast<StreamQuality>(requested_quality_),
-            VideoBitrateLimit(static_cast<VideoBitratePreset>(active_bitrate_))}, monotonicMilliseconds(), sequence_,
+            VideoBitrateLimit(static_cast<VideoBitratePreset>(active_bitrate_))}, now, sequence_,
         [this](const InputPacket& packet) {
             const auto bytes = EncodeInput(packet);
             return sendReliable({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, control_stream);

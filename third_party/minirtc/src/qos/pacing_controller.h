@@ -182,6 +182,7 @@ class PacingController {
 
   void SetQueueTimeLimit(TimeDelta limit);
   void SetDrainLargeQueues(bool drain) { drain_large_queues_ = drain; }
+  void SetMediaRateLimit(DataRate limit);
 
   // Enable bitrate probing. Enabled by default, mostly here to simplify
   // testing. Must be called before any packets are being sent to have an
@@ -258,6 +259,7 @@ class PacingController {
 
   // The target pacing rate, signaled via SetPacingRates().
   DataRate pacing_rate_;
+  DataRate media_rate_limit_ = DataRate::PlusInfinity();
   // The media send rate, which might adjusted from pacing_rate_, e.g. if the
   // pacing queue is growing too long.
   DataRate adjusted_media_rate_;

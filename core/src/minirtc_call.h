@@ -38,6 +38,8 @@ public:
     void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
     bool PauseVideo();
     bool SetVideoBitrate(int max_bitrate_bps);
+    bool SetVideoFrameRate(unsigned fps);
+    bool SupportsVideoFrameRateChange() const;
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
     bool SendInput(const InputPacket& input);
@@ -46,6 +48,7 @@ public:
     using AudioReceiver = std::function<void(std::string_view source, const char* data, std::size_t size)>;
 
     bool SendVideoSettings(const InputPacket& settings);
+    bool SendMedia(const MediaMessage& message);
     bool SendAudioSettings(const InputPacket& settings);
     bool SendAudio(const char* data, std::size_t size, const char* stream_id);
     bool SetAudioSendPaused(bool paused);

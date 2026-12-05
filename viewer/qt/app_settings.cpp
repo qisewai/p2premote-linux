@@ -158,6 +158,28 @@ void readSettingsEntries(const QJsonObject& manifest, PluginSettingSpec& spec) {
 
 } // namespace
 
+QString videoBitrateLabel(VideoBitrateMode mode) {
+    switch (mode) {
+    case VideoBitrateMode::automatic: return QStringLiteral("自动");
+    case VideoBitrateMode::original: return QStringLiteral("原画 30 Mbps");
+    case VideoBitrateMode::ultra: return QStringLiteral("超清 14 Mbps");
+    case VideoBitrateMode::high: return QStringLiteral("高清 8 Mbps");
+    case VideoBitrateMode::custom: return QStringLiteral("自定义");
+    }
+    return {};
+}
+
+int videoBitrateMbps(VideoBitrateMode mode, int custom_mbps) {
+    switch (mode) {
+    case VideoBitrateMode::high: return 8;
+    case VideoBitrateMode::ultra: return 14;
+    case VideoBitrateMode::custom: return std::clamp(custom_mbps, 2, 30);
+    case VideoBitrateMode::automatic:
+    case VideoBitrateMode::original: return 30;
+    }
+    return 30;
+}
+
 AppSettings& AppSettings::instance() {
     static AppSettings s;
     return s;
@@ -190,8 +212,19 @@ void AppSettings::reload() {
     next.auto_download_updates = s.value(QStringLiteral("updater/autoDownload"), true).toBool();
     next.update_mirror_url = s.value(QStringLiteral("updater/mirrorUrl"), QString{}).toString();
 
-    next.default_quality = std::clamp(s.value(QStringLiteral("stream/defaultQuality"), 1).toInt(), 0, 2);
-    next.default_bitrate = std::clamp(s.value(QStringLiteral("stream/defaultBitrate"), 1).toInt(), 0, 2);
+    const auto mode_key = QStringLiteral("stream/defaultBitrateMode");
+    if (s.contains(mode_key)) {
+        next.default_bitrate_mode = static_cast<VideoBitrateMode>(
+            std::clamp(s.value(mode_key).toInt(), 0, static_cast<int>(VideoBitrateMode::custom)));
+        next.custom_bitrate_mbps = std::clamp(s.value(QStringLiteral("stream/customBitrateMbps"), 14).toInt(), 2, 30);
+    } else {
+        const auto previous = s.value(QStringLiteral("stream/defaultBitrate"), 1).toInt();
+        if (previous == 0 || previous == 2) {
+            next.default_bitrate_mode = VideoBitrateMode::custom;
+            next.custom_bitrate_mbps = previous == 0 ? 2 : 24;
+        }
+    }
+    next.default_fps = s.value(QStringLiteral("stream/defaultFps"), 60).toInt() == 30 ? 30 : 60;
     next.show_diagnostics = s.value(QStringLiteral("stream/showDiagnostics"), true).toBool();
     next.speaker_enabled = s.value(QStringLiteral("audio/speakerEnabled"), true).toBool();
     next.speaker_volume = std::clamp(s.value(QStringLiteral("audio/speakerVolume"), 100).toInt(), 25, 100);
@@ -217,8 +250,9 @@ void AppSettings::save(const AppSettingsData& next, bool update_server) {
     s.setValue(QStringLiteral("updater/autoDownload"), next.auto_download_updates);
     s.setValue(QStringLiteral("updater/mirrorUrl"), next.update_mirror_url.trimmed());
 
-    s.setValue(QStringLiteral("stream/defaultQuality"), std::clamp(next.default_quality, 0, 2));
-    s.setValue(QStringLiteral("stream/defaultBitrate"), std::clamp(next.default_bitrate, 0, 2));
+    s.setValue(QStringLiteral("stream/defaultBitrateMode"), static_cast<int>(next.default_bitrate_mode));
+    s.setValue(QStringLiteral("stream/customBitrateMbps"), std::clamp(next.custom_bitrate_mbps, 2, 30));
+    s.setValue(QStringLiteral("stream/defaultFps"), next.default_fps);
     s.setValue(QStringLiteral("stream/showDiagnostics"), next.show_diagnostics);
     s.setValue(QStringLiteral("audio/speakerEnabled"), next.speaker_enabled);
     s.setValue(QStringLiteral("audio/speakerVolume"), std::clamp(next.speaker_volume, 25, 100));

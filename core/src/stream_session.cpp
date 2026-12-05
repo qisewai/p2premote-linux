@@ -45,6 +45,7 @@ struct VideoLimits {
 
 constexpr VideoLimits LimitsFor(StreamQuality quality) {
     switch (quality) {
+    case StreamQuality::source: return {desktop_video_max_dimension, desktop_video_max_dimension};
     case StreamQuality::p1440: return {2560, 1440};
     case StreamQuality::p1080: return {1920, 1080};
     case StreamQuality::p720: return {1280, 720};
@@ -134,8 +135,9 @@ struct ActiveStream {
     bool redraw{};
     bool host_registered{};
     ULONGLONG transport_close_deadline{};
-    StreamQuality quality{StreamQuality::p1080};
+    StreamQuality quality{StreamQuality::source};
     VideoSettingsNegotiation video_settings{{1'500, 3'000, 2}};
+    MediaSettingsExchange media;
     VideoBitratePreset plugin_bitrate{VideoBitratePreset::automatic};
     std::wstring plugin_notice;
     ULONGLONG plugin_notice_until{};
@@ -273,6 +275,41 @@ struct StreamSession::Impl {
         return true;
     }
 
+    MediaCapabilities MediaCapabilitiesFor(const ActiveStream& stream) const {
+        auto caps = StandardVideoCapabilities(desktop_video_max_dimension, desktop_video_max_dimension,
+            desktop_video_max_pixels, !host || stream.rtc->SupportsVideoFrameRateChange()
+                ? 60 : static_cast<std::uint8_t>(stream.requested_frame_rate));
+        if (host && ValidDesktopVideoSize(stats.width, stats.height)) {
+            caps.source_width = static_cast<std::uint16_t>(stats.width);
+            caps.source_height = static_cast<std::uint16_t>(stats.height);
+        }
+        return caps;
+    }
+
+    MediaSettings ApplyMediaSettings(ActiveStream& stream, MediaSettings requested) {
+        const auto local = MediaCapabilitiesFor(stream);
+        const auto colors = CommonVideoColors(local, stream.media.Remote(),
+            local.source_width, local.source_height, requested.fps);
+        const auto previous_fps = stream.requested_frame_rate;
+        const auto fps = static_cast<StreamFrameRate>(requested.fps);
+        if (!(colors & ColorMask(requested.color)) ||
+            (fps != previous_fps && !stream.rtc->SetVideoFrameRate(requested.fps))) {
+            return {0, requested.fps, requested.color};
+        }
+        if (!ApplyVideoSettings(stream, StreamQuality::source, static_cast<int>(requested.bitrate))) {
+            if (fps != previous_fps) stream.rtc->SetVideoFrameRate(static_cast<unsigned>(previous_fps));
+            return {0, requested.fps, requested.color};
+        }
+        if (fps != previous_fps) {
+            stream.requested_frame_rate = fps;
+            stats.target_fps = requested.fps;
+            if (!stream.console_capture)
+                stream.capture_pacing = DesktopCapturePacing::ForDisplay(stream.monitor, requested.fps);
+            if (stream.console_frames) stream.console_frames->SetFrameRate(requested.fps);
+        }
+        return requested;
+    }
+
     bool host;
     bool console_capture{};
     ConnectionOptions connection;
@@ -292,6 +329,7 @@ struct StreamSession::Impl {
     StreamStatistics stats;
     StreamQuality requested_quality{StreamQuality::p1080};
     VideoBitratePreset requested_bitrate{VideoBitratePreset::automatic};
+    std::optional<MediaSettings> requested_media;
     StreamAudioOptions audio_options{};
     std::int64_t start{};
     double capture_to_submit_total{};
@@ -337,6 +375,7 @@ const wchar_t* StreamSession::AttachConsoleCapture() {
     auto frames = WinDesktopChannel::Create();
     if (!frames) throw std::runtime_error("无法创建控制台桌面采集通道");
     const auto limits = LimitsFor(active->quality);
+    frames->SetFrameRate(static_cast<unsigned>(active->requested_frame_rate));
     if (!frames->SetCaptureSize(limits.width, limits.height)) throw std::runtime_error("无法设置控制台采集分辨率");
     active->console_frames = std::move(frames);
     active->rtc->SetAudioReceiver([weak = std::weak_ptr(active->console_frames)](
@@ -457,15 +496,32 @@ void StreamSession::Approve(StreamInputMode input) {
 }
 
 void StreamSession::SetQuality(StreamQuality quality) {
+    impl_->requested_media.reset();
     impl_->requested_quality = quality;
     if (impl_->active) impl_->active->video_settings.RequestAgain();
     UpdateVideoSettings();
 }
 
 void StreamSession::SetVideoBitratePreset(VideoBitratePreset preset) {
+    impl_->requested_media.reset();
     impl_->requested_bitrate = preset;
     if (impl_->active) impl_->active->video_settings.RequestAgain();
     UpdateVideoSettings();
+}
+
+void StreamSession::SetMediaSettings(MediaSettings settings) {
+    if (!ValidMediaSettings(settings)) throw std::invalid_argument("Invalid media settings");
+    if (impl_->requested_media == settings) return;
+    impl_->requested_media = settings;
+    if (impl_->active) impl_->active->media.RequestAgain();
+    UpdateVideoSettings();
+}
+
+MediaState StreamSession::CurrentMediaState() const {
+    if (impl_->host || impl_->state != StreamState::streaming || !impl_->active || !impl_->active->rtc) return {};
+    const auto& active = *impl_->active;
+    return ViewerMediaState(active.media.Remote(), impl_->MediaCapabilitiesFor(active),
+        impl_->stats.presented ? active.media.Applied() : std::nullopt);
 }
 
 void StreamSession::SetAudioOptions(StreamAudioOptions options) {
@@ -516,10 +572,20 @@ void StreamSession::ApplyAudioOptions() {
 }
 
 void StreamSession::UpdateVideoSettings() {
-    if (impl_->host || impl_->state != StreamState::streaming) return;
+    if (impl_->state != StreamState::streaming) return;
     auto& active = *impl_->active;
-    if (active.diagnostics || active.transport_close_deadline) return;
+    if (!active.rtc || active.diagnostics || active.transport_close_deadline) return;
     const auto now = GetTickCount64();
+    const auto local = impl_->MediaCapabilitiesFor(active);
+    const auto send = [&](const MediaMessage& message) { return active.rtc->SendMedia(message); };
+    active.media.Publish(local, now, send);
+    if (impl_->host) return;
+    if (impl_->requested_media) {
+        const auto settings = SelectMediaSettings(*impl_->requested_media,
+            ViewerMediaState(active.media.Remote(), local, active.media.Applied()));
+        if (settings) active.media.Request(*settings, now, send);
+        return;
+    }
     const auto resolution = impl_->requested_quality;
     const auto preset = impl_->requested_bitrate == VideoBitratePreset::automatic ? active.plugin_bitrate : impl_->requested_bitrate;
     const auto bitrate = VideoBitrateLimit(preset);
@@ -871,7 +937,7 @@ void StreamSession::ProcessEvents() {
             const auto resolution = static_cast<StreamQuality>(settings.code);
             const auto bitrate = VideoSettingsBitrate(settings);
             if (impl_->host) {
-                if (settings.kind != InputKind::set_video_settings) break;
+                if (active.media.Applied() || settings.kind != InputKind::set_video_settings) break;
                 const auto applied = impl_->ApplyVideoSettings(active, resolution, static_cast<int>(bitrate))
                     ? impl_->stats.video_bitrate_limit_bps.value_or(0) : 0;
                 active.rtc->SendVideoSettings(VideoSettingsPacket(InputKind::video_settings_reply, resolution,
@@ -885,6 +951,36 @@ void StreamSession::ProcessEvents() {
                     impl_->detail = L"正在接收视频";
                 } else {
                     impl_->detail = L"画质设置未生效";
+                }
+            }
+            break;
+        }
+        case StreamEventType::media_settings: {
+            if (!event.media || impl_->state != StreamState::streaming || active.transport_close_deadline) break;
+            if (auto* capabilities = std::get_if<MediaCapabilities>(&*event.media)) {
+                if (const auto& trace = active.events->Trace(); trace && *capabilities != active.media.Remote()) {
+                    trace->Record("media_peer_source", capabilities->source_width, capabilities->source_height);
+                    for (const auto& capability : capabilities->video) {
+                        trace->Record("media_peer_format", static_cast<unsigned>(capability.format),
+                            (static_cast<std::uint32_t>(capability.max_width) << 16) | capability.max_height,
+                            capability.max_pixels, capability.max_fps);
+                    }
+                }
+                active.media.Receive(std::move(*capabilities));
+            } else if (impl_->host) {
+                if (const auto* request = std::get_if<MediaSettingsRequest>(&*event.media)) {
+                    active.media.ApplyRequest(*request,
+                        [&](MediaSettings requested) { return impl_->ApplyMediaSettings(active, requested); },
+                        [&](const MediaMessage& reply) { return active.rtc->SendMedia(reply); });
+                }
+            } else if (const auto* reply = std::get_if<MediaSettingsReply>(&*event.media)) {
+                if (active.media.Acknowledge(*reply)) {
+                    impl_->stats.video_bitrate_limit_bps = static_cast<int>(reply->settings.bitrate);
+                    impl_->stats.target_fps = reply->settings.fps;
+                    if (const auto& trace = active.events->Trace()) {
+                        trace->Record("media_settings_applied", reply->sequence, reply->settings.fps,
+                            reply->settings.bitrate, static_cast<unsigned>(reply->settings.color));
+                    }
                 }
             }
             break;
@@ -1253,8 +1349,7 @@ void StreamSession::Present() {
     const auto begin = QpcNow();
     active.renderer->ResizeToWindow();
     if (frame) {
-        const auto limits = LimitsFor(StreamQuality::p1440);
-        if (frame->width <= 0 || frame->height <= 0 || frame->width > limits.width || frame->height > limits.height) {
+        if (!ValidDesktopVideoSize(frame->width, frame->height)) {
             throw std::runtime_error("收到超出尺寸上限的视频帧");
         }
         const bool native_uploaded = frame->texture && active.renderer->UploadNv12Texture(frame->texture,

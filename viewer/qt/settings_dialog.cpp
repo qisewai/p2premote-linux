@@ -603,17 +603,32 @@ QScrollArea* SettingsDialog::buildPicturePage() {
     vform->setVerticalSpacing(12);
     vform->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
 
-    quality_combo_ = new QComboBox(video_card);
-    quality_combo_->addItem(QStringLiteral("720p"), 0);
-    quality_combo_->addItem(QStringLiteral("1080p（推荐）"), 1);
-    quality_combo_->addItem(QStringLiteral("1440p"), 2);
-    vform->addRow(QStringLiteral("默认分辨率"), quality_combo_);
-
     bitrate_combo_ = new QComboBox(video_card);
-    bitrate_combo_->addItem(QStringLiteral("省流 · 2 Mbps"), 0);
-    bitrate_combo_->addItem(QStringLiteral("自动 · 12 Mbps"), 1);
-    bitrate_combo_->addItem(QStringLiteral("清晰 · 24 Mbps"), 2);
+    for (const auto mode : video_bitrate_modes)
+        bitrate_combo_->addItem(videoBitrateLabel(mode), static_cast<int>(mode));
     vform->addRow(QStringLiteral("默认画质码率"), bitrate_combo_);
+
+    auto* custom = new QHBoxLayout;
+    custom_bitrate_ = new QSlider(Qt::Horizontal, video_card);
+    custom_bitrate_->setRange(2, 30);
+    auto* bitrate_value = new QLabel(QStringLiteral("%1 Mbps").arg(custom_bitrate_->value()), video_card);
+    connect(custom_bitrate_, &QSlider::valueChanged, bitrate_value, [bitrate_value](int value) {
+        bitrate_value->setText(QStringLiteral("%1 Mbps").arg(value));
+    });
+    connect(bitrate_combo_, &QComboBox::currentIndexChanged, custom_bitrate_, [this] {
+        custom_bitrate_->setEnabled(bitrate_combo_->currentData().toInt() == static_cast<int>(VideoBitrateMode::custom));
+    });
+    custom->addWidget(custom_bitrate_, 1);
+    custom->addWidget(bitrate_value);
+    auto* custom_row = new QWidget(video_card);
+    custom->setContentsMargins(0, 0, 0, 0);
+    custom_row->setLayout(custom);
+    vform->addRow(QStringLiteral("自定义码率上限"), custom_row);
+
+    fps_combo_ = new QComboBox(video_card);
+    fps_combo_->addItem(QStringLiteral("30 帧"), 30);
+    fps_combo_->addItem(QStringLiteral("60 帧"), 60);
+    vform->addRow(QStringLiteral("默认帧率"), fps_combo_);
 
     video_layout->addLayout(vform);
     return page;
@@ -959,8 +974,10 @@ void SettingsDialog::loadAppControls(const AppSettingsData& d) {
     if (auto_download_updates_) auto_download_updates_->setChecked(d.auto_download_updates);
     if (update_mirror_url_) update_mirror_url_->setText(d.update_mirror_url);
 
-    setComboData(quality_combo_, d.default_quality);
-    setComboData(bitrate_combo_, d.default_bitrate);
+    setComboData(fps_combo_, d.default_fps);
+    setComboData(bitrate_combo_, static_cast<int>(d.default_bitrate_mode));
+    custom_bitrate_->setValue(d.custom_bitrate_mbps);
+    custom_bitrate_->setEnabled(d.default_bitrate_mode == VideoBitrateMode::custom);
     show_diagnostics_->setChecked(d.show_diagnostics);
     speaker_enabled_->setChecked(d.speaker_enabled);
     setComboData(volume_combo_, d.speaker_volume);
@@ -979,8 +996,9 @@ AppSettingsData SettingsDialog::collectAppSettings() const {
     if (auto_check_updates_) d.auto_check_updates = auto_check_updates_->isChecked();
     if (auto_download_updates_) d.auto_download_updates = auto_download_updates_->isChecked();
     if (update_mirror_url_) d.update_mirror_url = update_mirror_url_->text().trimmed();
-    d.default_quality = quality_combo_->currentData().toInt();
-    d.default_bitrate = bitrate_combo_->currentData().toInt();
+    d.default_fps = fps_combo_->currentData().toInt();
+    d.default_bitrate_mode = static_cast<VideoBitrateMode>(bitrate_combo_->currentData().toInt());
+    d.custom_bitrate_mbps = custom_bitrate_->value();
     d.show_diagnostics = show_diagnostics_->isChecked();
     d.speaker_enabled = speaker_enabled_->isChecked();
     d.speaker_volume = volume_combo_->currentData().toInt();

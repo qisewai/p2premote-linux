@@ -14,11 +14,11 @@ enum class InputKind : std::uint8_t {
 };
 
 enum class InputButton : std::uint16_t { left = 1, right, middle };
-enum class StreamQuality : std::uint16_t { p720 = 1, p1080, p1440 };
+enum class StreamQuality : std::uint16_t { p720 = 1, p1080, p1440, source };
 enum class VideoBitratePreset : std::uint16_t { economy = 1, automatic, detail };
 
 inline constexpr std::uint32_t legacy_max_video_bitrate_bps = 16'000'000;
-inline constexpr std::uint32_t max_video_bitrate_bps = 32'000'000;
+inline constexpr std::uint32_t max_video_bitrate_bps = 30'000'000;
 
 constexpr std::uint32_t VideoBitrateLimit(VideoBitratePreset preset) noexcept {
     switch (preset) {

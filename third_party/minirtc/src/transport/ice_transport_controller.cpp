@@ -180,6 +180,11 @@ bool IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   paced_sender_ = std::make_shared<PacedSender>(
       ice_agent_, webrtc_clock_, task_queue_pacer_,
       UsesBoundedVideoQueue(media_config_));
+  // Match the video bitrate reported by the transport, including RTP headers
+  // and, when enabled, the SRTP tag on every paced packet.
+  paced_sender_->SetIncludeOverhead();
+  paced_sender_->SetTransportOverhead(
+      DataSize::Bytes(enable_srtp_ ? SrtpEngine::kRtpAuthTagBytes : 0));
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
   paced_sender_->SetSendBurstInterval(TimeDelta::Millis(40));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
@@ -2760,7 +2765,7 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
     if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
     self->video_bitrate_limit_bps_ = max_bitrate_bps;
     if (self->paced_sender_)
-      self->paced_sender_->SetProbeBitrateLimit(max_bitrate_bps);
+      self->paced_sender_->SetVideoBitrateLimit(max_bitrate_bps);
     self->UpdateFecProtection();
     self->UpdateVideoBitrateAllocation();
   }) ? 0 : -1;

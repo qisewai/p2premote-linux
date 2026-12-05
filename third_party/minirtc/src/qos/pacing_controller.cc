@@ -701,8 +701,13 @@ void PacingController::SetQueueTimeLimit(TimeDelta limit) {
   queue_time_limit_ = limit;
 }
 
+void PacingController::SetMediaRateLimit(DataRate limit) {
+  media_rate_limit_ = limit;
+  MaybeUpdateMediaRateDueToLongQueue(CurrentTime());
+}
+
 void PacingController::MaybeUpdateMediaRateDueToLongQueue(Timestamp now) {
-  adjusted_media_rate_ = pacing_rate_;
+  adjusted_media_rate_ = std::min(pacing_rate_, media_rate_limit_);
   if (!drain_large_queues_) {
     return;
   }
@@ -718,7 +723,7 @@ void PacingController::MaybeUpdateMediaRateDueToLongQueue(Timestamp now) {
                  queue_time_limit_ - packet_queue_.AverageQueueTime());
     DataRate min_rate_needed = queue_size_data / avg_time_left;
     if (min_rate_needed > pacing_rate_) {
-      adjusted_media_rate_ = min_rate_needed;
+      adjusted_media_rate_ = std::min(min_rate_needed, media_rate_limit_);
       // LOG_INFO("bwe:large_pacing_queue pacing_rate_kbps={}",
       //           pacing_rate_.kbps());
     }

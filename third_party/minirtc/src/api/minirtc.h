@@ -532,8 +532,8 @@ MINIRTC_API int UpdateVideoSettings(PeerPtr* peer_ptr, const char* remote_id,
 
 /** Set the combined video bandwidth budget for one peer, including FEC/RTX.
  * 0 removes the limit; otherwise accepts [1, 100000000] bits per second.
- * Congestion control may allocate less. This is a sustained video target,
- * not a packet shaper; audio and data are independent. Returns 0 when queued,
+ * Congestion control may allocate less. The video pacer also uses this
+ * as its sustained rate ceiling. Audio and data are independent. Returns 0 when queued,
  * -1 for invalid input, an unknown peer or an unsupported transport.
  */
 MINIRTC_API int UpdateVideoBitrateLimit(PeerPtr* peer_ptr, const char* remote_id,

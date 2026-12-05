@@ -185,7 +185,7 @@ ResolutionAdapter::~ResolutionAdapter() {}
 int ResolutionAdapter::GetMaxPixelsForQuality() const {
   switch (video_quality_) {
     case QualityHigh:
-      return 3840 * 2160;  // up to 4K
+      return (video_content_type_ == VideoContentType::ScreenContent ? 4096 : 3840) * 2160;
     case QualityMedium:
       return 1920 * 1080;  // up to 1080p
     default:

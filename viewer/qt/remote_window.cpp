@@ -32,16 +32,19 @@
 #include <QShortcut>
 #include <QShowEvent>
 #include <QSignalBlocker>
+#include <QSlider>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTabBar>
 #include <QToolButton>
 #include <QVBoxLayout>
+#include <QWidgetAction>
 #include <QWindow>
 
 #include <map>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -492,8 +495,9 @@ public:
             return;
         }
         const auto& defaults = AppSettings::instance().data();
-        quality_index_ = defaults.default_quality;
-        bitrate_index_ = defaults.default_bitrate;
+        bitrate_mode_ = defaults.default_bitrate_mode;
+        custom_bitrate_mbps_ = defaults.custom_bitrate_mbps;
+        frame_rate_ = defaults.default_fps;
         speaker_enabled_ = defaults.speaker_enabled;
         speaker_volume_ = static_cast<float>(defaults.speaker_volume) / 100.0f;
         mic_fallback_ = defaults.mic_fallback;
@@ -541,9 +545,14 @@ public:
     bool waitingForVideo() const { return playing() && !width_; }
     bool hasPluginMenu() const { return has_plugin_menu_; }
     bool canExport() const { return !active() && seconds_ > 0; }
-    int qualityIndex() const { return quality_index_; }
-    int bitrateIndex() const { return bitrate_index_; }
-    std::uint32_t confirmedBitrate() const { return confirmed_bitrate_; }
+    int customBitrateMbps() const { return custom_bitrate_mbps_; }
+    VideoBitrateMode appliedBitrateMode() const { return applied_bitrate_mode_; }
+    p2p_stream_media_state_v1 mediaState() {
+        p2p_stream_media_state_v1 state{};
+        if (auto* stream = handle()) p2p_stream_read_media(stream, &state);
+        if (state.applied_bitrate_bps == bitrateLimit()) applied_bitrate_mode_ = bitrate_mode_;
+        return state;
+    }
     bool speakerEnabled() const { return speaker_enabled_; }
     bool micEnabled() const { return mic_enabled_; }
     float speakerVolume() const { return speaker_volume_; }
@@ -597,8 +606,7 @@ public:
             }
             syncVideo();
             connection_->start();
-            setQuality(quality_index_);
-            setBitrate(bitrate_index_);
+            pushMediaSettings();
             pushAudioOptions();
         }
     }
@@ -609,16 +617,21 @@ public:
         }
     }
 
-    void setQuality(int index) {
-        if (!driver_ || !driver_->handle()) return;
-        quality_index_ = std::clamp(index, 0, 2);
-        driver_->update(p2p_stream_quality(driver_->handle(), P2P_720P + quality_index_));
+    void setBitrate(VideoBitrateMode mode, int custom_mbps = 0) {
+        mediaState();
+        bitrate_mode_ = mode;
+        if (mode == VideoBitrateMode::custom) custom_bitrate_mbps_ = std::clamp(custom_mbps, 2, 30);
+        pushMediaSettings();
     }
 
-    void setBitrate(int index) {
-        if (!driver_ || !driver_->handle()) return;
-        bitrate_index_ = std::clamp(index, 0, 2);
-        driver_->update(p2p_stream_bitrate(driver_->handle(), P2P_ECONOMY + bitrate_index_));
+    void setFrameRate(int fps) {
+        frame_rate_ = fps;
+        pushMediaSettings();
+    }
+
+    void setColor(p2p_video_color color) {
+        color_ = color;
+        pushMediaSettings();
     }
 
     void setSpeakerEnabled(bool enabled) {
@@ -781,6 +794,14 @@ private:
         if (stage_overlay_) stage_overlay_->setDisconnectToastOpacity(0);
     }
 
+    std::uint32_t bitrateLimit() const {
+        return static_cast<std::uint32_t>(videoBitrateMbps(bitrate_mode_, custom_bitrate_mbps_)) * 1'000'000;
+    }
+
+    void pushMediaSettings() {
+        if (auto* stream = handle()) driver_->update(p2p_stream_set_media(stream, bitrateLimit(), frame_rate_, color_));
+    }
+
     void onSnapshot(const p2p_stream_snapshot_v2& snapshot) {
         const bool interrupted = (playing() || state_ == P2P_RECONNECTING) && snapshot.state == P2P_STOPPED
             && !connection_->stopping();
@@ -790,7 +811,6 @@ private:
         seconds_ = snapshot.seconds;
         width_ = snapshot.width;
         height_ = snapshot.height;
-        confirmed_bitrate_ = snapshot.bitrate_limit_bps;
         has_plugin_menu_ = snapshot.has_plugin_menu != 0;
 
         raw_status_text_ = snapshot.status ? QString::fromUtf8(snapshot.status) : QString{};
@@ -815,9 +835,11 @@ private:
     double seconds_{};
     uint32_t width_{}, height_{};
     bool has_plugin_menu_{};
-    int quality_index_{1};
-    int bitrate_index_{1};
-    std::uint32_t confirmed_bitrate_{};
+    VideoBitrateMode bitrate_mode_{VideoBitrateMode::automatic};
+    VideoBitrateMode applied_bitrate_mode_{VideoBitrateMode::automatic};
+    int custom_bitrate_mbps_{14};
+    int frame_rate_{60};
+    p2p_video_color color_{P2P_COLOR_STANDARD};
     bool speaker_enabled_{true};
     bool mic_enabled_{false};
     float speaker_volume_{1.0f};
@@ -1251,7 +1273,7 @@ void RemoteWindow::showControlCenterMenu() {
     menu->addSeparator();
 
     // 1. 画面设置
-    auto* display_sub = menu->addMenu(QStringLiteral("画面设置"));
+    auto* display_sub = menu->addMenu(QStringLiteral("画质"));
     display_sub->setEnabled(has_handle);
     if (has_handle) populateDisplayMenu(*display_sub, session);
 
@@ -1312,42 +1334,98 @@ void RemoteWindow::showControlCenterMenu() {
 void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
     const auto invoke = pluginMenuInvoker(session);
 
-    addMenuSection(menu, QStringLiteral("分辨率"));
-    auto* res_group = new QActionGroup(&menu);
-    res_group->setExclusive(true);
-    const QStringList resolutions = {QStringLiteral("720p"), QStringLiteral("1080p"), QStringLiteral("1440p")};
-    for (int i = 0; i < resolutions.size(); ++i) {
-        auto* action = menu.addAction(resolutions[i]);
+    std::vector<std::pair<VideoBitrateMode, QAction*>> bitrates;
+    const auto guarded = QPointer<RemoteSessionTab>(session);
+    for (const auto mode : video_bitrate_modes) {
+        QAction* action{};
+        if (mode != VideoBitrateMode::custom) {
+            action = menu.addAction(videoBitrateLabel(mode));
+            connect(action, &QAction::triggered, &menu, [guarded, mode] {
+                if (guarded) guarded->setBitrate(mode);
+            });
+        } else {
+            auto* custom = menu.addMenu(videoBitrateLabel(mode));
+            action = custom->menuAction();
+            auto* slider_action = new QWidgetAction(custom);
+            auto* row = new QWidget(custom);
+            auto* layout = new QHBoxLayout(row);
+            auto* slider = new QSlider(Qt::Horizontal, row);
+            slider->setAccessibleName(QStringLiteral("自定义码率上限"));
+            slider->setRange(2, 30);
+            slider->setMinimumWidth(152);
+            slider->setValue(session->customBitrateMbps());
+            slider->setTracking(false);
+            auto* value = new QLabel(row);
+            const auto render_value = [value](int mbps) { value->setText(QStringLiteral("%1 Mbps").arg(mbps)); };
+            render_value(slider->value());
+            connect(slider, &QSlider::sliderMoved, value, render_value);
+            connect(slider, &QSlider::valueChanged, value, render_value);
+            const auto apply = [guarded, slider] {
+                if (guarded) guarded->setBitrate(VideoBitrateMode::custom, slider->value());
+            };
+            connect(slider, &QSlider::valueChanged, custom, apply);
+            layout->addWidget(slider);
+            layout->addWidget(value);
+            slider_action->setDefaultWidget(row);
+            custom->addAction(slider_action);
+            connect(custom->addAction(QStringLiteral("应用自定义码率")), &QAction::triggered, custom, apply);
+        }
         action->setCheckable(true);
-        action->setChecked(session->qualityIndex() == i);
-        res_group->addAction(action);
-        connect(action, &QAction::triggered, this, [this, session, i] {
-            if (currentSession() == session) session->setQuality(i);
+        bitrates.emplace_back(mode, action);
+    }
+
+    menu.addSeparator();
+    std::array<QAction*, 2> frame_rates{};
+    const std::array fps_values{30, 60};
+    for (std::size_t i = 0; i < fps_values.size(); ++i) {
+        const auto fps = fps_values[i];
+        auto* action = frame_rates[i] = menu.addAction(QStringLiteral("%1 帧").arg(fps));
+        action->setCheckable(true);
+        connect(action, &QAction::triggered, &menu, [guarded, fps] {
+            if (guarded) guarded->setFrameRate(fps);
         });
     }
 
-    plugin_menu_.append(menu, QStringLiteral("display"), invoke, QStringLiteral("resolution"));
-    addMenuSection(menu, session->playing() && session->confirmedBitrate()
-        ? QStringLiteral("画质码率 · 被控端上限 %1 Mbps").arg(session->confirmedBitrate() / 1'000'000.0, 0, 'g', 4)
-        : QStringLiteral("画质码率"));
-    auto* br_group = new QActionGroup(&menu);
-    br_group->setExclusive(true);
-    const QStringList bitrates = {
-        QStringLiteral("省流 · 2 Mbps"),
-        QStringLiteral("自动 · 12 Mbps"),
-        QStringLiteral("清晰 · 24 Mbps")
+    menu.addSeparator();
+    std::array<QAction*, 3> colors{
+        menu.addAction(QStringLiteral("常规色彩")), menu.addAction(QStringLiteral("真彩")),
+        menu.addAction(QStringLiteral("HDR"))
     };
-    for (int i = 0; i < bitrates.size(); ++i) {
-        auto* action = menu.addAction(bitrates[i]);
-        action->setCheckable(true);
-        action->setChecked(session->bitrateIndex() == i);
-        br_group->addAction(action);
-        connect(action, &QAction::triggered, this, [this, session, i] {
-            if (currentSession() == session) session->setBitrate(i);
+    for (std::size_t i = 0; i < colors.size(); ++i) {
+        colors[i]->setCheckable(true);
+        connect(colors[i], &QAction::triggered, &menu, [guarded, i] {
+            if (guarded) guarded->setColor(static_cast<p2p_video_color>(P2P_COLOR_STANDARD + i));
         });
     }
 
-    plugin_menu_.append(menu, QStringLiteral("display"), invoke, QStringLiteral("bitrate"));
+    const auto refresh = [guarded, bitrates, frame_rates, colors] {
+        const auto state = guarded ? guarded->mediaState() : p2p_stream_media_state_v1{};
+        const auto supported = state.colors_at_30_fps | state.colors_at_60_fps;
+        const auto current_color = state.applied_color ? 1u << (state.applied_color - 1) : 1u;
+        for (const auto& [mode, action] : bitrates) {
+            action->setEnabled(supported != 0);
+            action->setChecked(state.applied_bitrate_bps && guarded && guarded->appliedBitrateMode() == mode);
+        }
+        frame_rates[0]->setEnabled((state.colors_at_30_fps & current_color) != 0);
+        frame_rates[1]->setEnabled((state.colors_at_60_fps & current_color) != 0);
+        frame_rates[0]->setChecked(state.applied_fps == 30);
+        frame_rates[1]->setChecked(state.applied_fps == 60);
+        const auto current_colors = state.applied_fps == 30 ? state.colors_at_30_fps : state.colors_at_60_fps;
+        for (std::size_t i = 0; i < colors.size(); ++i) {
+            colors[i]->setEnabled(((state.applied_fps ? current_colors : supported) & (1u << i)) != 0);
+            colors[i]->setChecked(state.applied_color == P2P_COLOR_STANDARD + i);
+        }
+    };
+    refresh();
+    auto* refresh_timer = new QTimer(&menu);
+    refresh_timer->setInterval(200);
+    connect(refresh_timer, &QTimer::timeout, &menu, refresh);
+    connect(&menu, &QMenu::aboutToShow, &menu, [refresh, refresh_timer] {
+        refresh();
+        refresh_timer->start();
+    });
+    connect(&menu, &QMenu::aboutToHide, refresh_timer, &QTimer::stop);
+
     menu.addSeparator();
     auto* overlays = menu.addMenu(QStringLiteral("画面浮层"));
     auto* hide = overlays->addAction(QStringLiteral("隐藏全部浮层"));

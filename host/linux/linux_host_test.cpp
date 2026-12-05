@@ -38,6 +38,7 @@ extern "C" const p2premote::native_minirtc::Api* P2PRemoteMiniRtcApi(unsigned ve
         value.add_data = [](PeerPtr*, const char*, bool) { return 0; };
         value.init = [](PeerPtr*, SendSignal, void*) { return 0; };
         value.send_video = [](PeerPtr*, const MiniRtcVideoFrame*, const char*) { return 0; };
+        value.send_reliable = [](PeerPtr*, const char*, std::size_t, const char*) { return 0; };
         return value;
     }();
     return version == abi_version ? &api : nullptr;

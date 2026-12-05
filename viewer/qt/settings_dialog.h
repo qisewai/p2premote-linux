@@ -14,6 +14,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QScrollArea;
+class QSlider;
 class QStackedWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -101,8 +102,9 @@ private:
     void syncUpdateStatus();
 
     // Stream & Audio controls
-    QComboBox* quality_combo_{};
+    QComboBox* fps_combo_{};
     QComboBox* bitrate_combo_{};
+    QSlider* custom_bitrate_{};
     QCheckBox* show_diagnostics_{};
     QCheckBox* speaker_enabled_{};
     QComboBox* volume_combo_{};

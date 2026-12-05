@@ -115,6 +115,7 @@ struct AudioApi {
 struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
     decltype(&SetVideoSendPaused) set_video_paused{};
+    decltype(&UpdateVideoSettings) update_video_settings{};
     AudioApi audio;
 };
 
@@ -134,6 +135,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
                 out.api = result;
                 out.set_video_paused = reinterpret_cast<decltype(&SetVideoSendPaused)>(
                     GetProcAddress(module, "SetVideoSendPaused"));
+                out.update_video_settings = reinterpret_cast<decltype(&UpdateVideoSettings)>(
+                    GetProcAddress(module, "UpdateVideoSettings"));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -412,6 +415,16 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
     if (self.diagnostics_ && label != plugin_name) return;
     if (label == controls_name || (self.host_ && label == motion_name)) {
         const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data), size);
+        if (label == controls_name) {
+            if (auto message = DecodeMediaMessage(bytes)) {
+                if (std::holds_alternative<MediaCapabilities>(*message) ||
+                    (self.host_ && std::holds_alternative<MediaSettingsRequest>(*message)) ||
+                    (!self.host_ && std::holds_alternative<MediaSettingsReply>(*message))) {
+                    self.events_->Push({.type = StreamEventType::media_settings, .media = std::move(message)});
+                }
+                return;
+            }
+        }
         const auto input = DecodeInput(bytes);
         if (!input) {
             if (label == controls_name && self.host_ && self.allow_input_ && self.WorkspaceInputReady()
@@ -492,8 +505,8 @@ void MiniRtcCall::Video(const MiniRtcVideoFrame* frame, const char*, size_t, con
     void* context) {
     auto& self = *static_cast<MiniRtcCall*>(context);
     if (self.host_ || !source || std::string_view(source, source_size) != video_name || !frame ||
-        !frame->width || !frame->height || ((frame->width | frame->height) & 1u) ||
-        frame->width > 2560 || frame->height > 1440) return;
+        ((frame->width | frame->height) & 1u) ||
+        !ValidDesktopVideoSize(frame->width, frame->height)) return;
     const auto queued = QpcNow();
     auto decoded = RetainNv12(*frame, queued);
     if (!decoded) return;
@@ -579,6 +592,16 @@ bool MiniRtcCall::SetVideoBitrate(int bitrate) {
     return host_ && connected_ && api_->set_bitrate(peer_, "viewer", 6, bitrate) == 0;
 }
 
+bool MiniRtcCall::SetVideoFrameRate(unsigned fps) {
+    const auto update = LoadMiniRtc().update_video_settings;
+    return host_ && connected_ && update && update(peer_, "viewer", 6, QualityHigh,
+        static_cast<int>(fps), VideoDegradationPreference::MaintainResolution) == 0;
+}
+
+bool MiniRtcCall::SupportsVideoFrameRateChange() const {
+    return LoadMiniRtc().update_video_settings != nullptr;
+}
+
 void MiniRtcCall::RequestStats() {
     ProbeWorkspace();
     if (!connected_) return;
@@ -607,6 +630,13 @@ bool MiniRtcCall::SendVideoSettings(const InputPacket& settings) {
     if (!connected_.load() || settings.kind != (host_ ? InputKind::video_settings_reply : InputKind::set_video_settings)) return false;
     const auto bytes = EncodeInput(settings);
     return api_->send_reliable(peer_, reinterpret_cast<const char*>(bytes.data()), bytes.size(), controls_name) == 0;
+}
+
+bool MiniRtcCall::SendMedia(const MediaMessage& message) {
+    if (!connected_ || diagnostics_) return false;
+    const auto bytes = EncodeMediaMessage(message);
+    return !bytes.empty() &&
+        api_->send_reliable(peer_, reinterpret_cast<const char*>(bytes.data()), bytes.size(), controls_name) == 0;
 }
 
 bool MiniRtcCall::SendAudioSettings(const InputPacket& settings) {

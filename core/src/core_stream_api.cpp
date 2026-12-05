@@ -336,6 +336,28 @@ int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate) {
     });
 }
 
+int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color) {
+    return Guard([&] {
+        if ((fps != 30 && fps != 60) || color < P2P_COLOR_STANDARD || color > P2P_COLOR_HDR)
+            throw std::invalid_argument("Invalid media settings");
+        Required(stream).session.SetMediaSettings({bitrate_bps, static_cast<std::uint8_t>(fps),
+            static_cast<VideoColor>(color)});
+    });
+}
+
+int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v1* state) {
+    return Guard([&] {
+        const auto media = Required(stream).session.CurrentMediaState();
+        auto& out = Required(state);
+        out = {media.colors_at_30_fps, media.colors_at_60_fps};
+        if (media.applied) {
+            out.applied_bitrate_bps = media.applied->bitrate;
+            out.applied_fps = media.applied->fps;
+            out.applied_color = static_cast<std::uint32_t>(media.applied->color);
+        }
+    });
+}
+
 int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* options) {
     return Guard([&] {
         auto& state = Required(stream);

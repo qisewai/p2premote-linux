@@ -183,7 +183,7 @@ void PacedSender::CreateProbeClusters(
   });
 }
 
-void PacedSender::SetProbeBitrateLimit(int max_bitrate_bps) {
+void PacedSender::SetVideoBitrateLimit(int max_bitrate_bps) {
   RunOrPost([this, max_bitrate_bps] {
     if (probe_bitrate_limit_bps_ == max_bitrate_bps) return;
     if (max_bitrate_bps > 0 &&
@@ -192,6 +192,10 @@ void PacedSender::SetProbeBitrateLimit(int max_bitrate_bps) {
       pacing_controller_.AbortProbing("video_budget_reduced");
     }
     probe_bitrate_limit_bps_ = max_bitrate_bps;
+    pacing_controller_.SetMediaRateLimit(max_bitrate_bps > 0
+        ? webrtc::DataRate::BitsPerSec(max_bitrate_bps)
+        : webrtc::DataRate::PlusInfinity());
+    MaybeScheduleProcessPackets();
   });
 }
 

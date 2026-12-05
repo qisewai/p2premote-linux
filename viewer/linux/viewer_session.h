@@ -11,6 +11,7 @@
 
 #include <p2premote/core_api.h>
 #include <p2premote/input_protocol.h>
+#include <p2premote/media_settings.h>
 #include <p2premote/plugin_workspace.h>
 
 #include <QByteArray>
@@ -57,6 +58,8 @@ public:
     bool sendInput(p2premote::InputKind kind, std::uint16_t code = 0, std::uint16_t x = 0, std::uint16_t y = 0);
     bool updateKeyboardLocks(bool caps_lock, bool num_lock);
     void setQuality(int resolution, int bitrate);
+    void setMediaSettings(p2premote::MediaSettings settings);
+    p2premote::MediaState mediaState() const;
     void setAudio(p2p_audio_options_v1 options);
     void tick();
     bool takeNextFrame(VideoFrame& frame);
@@ -186,6 +189,8 @@ private:
     int requested_bitrate_{P2P_AUTOMATIC};
     int active_bitrate_{P2P_AUTOMATIC};
     p2premote::VideoSettingsNegotiation video_settings_{{1'000, 13'000, 12}};
+    p2premote::MediaSettingsExchange media_;
+    std::optional<p2premote::MediaSettings> requested_media_;
     std::uint32_t confirmed_bitrate_{};
     p2p_audio_options_v1 audio_{};
     std::mutex sound_mutex_;

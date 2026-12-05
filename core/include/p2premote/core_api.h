@@ -79,6 +79,17 @@ typedef struct p2p_audio_options_v1 {
     int32_t mic_speaker_fallback;
 } p2p_audio_options_v1;
 
+enum p2p_video_color { P2P_COLOR_STANDARD = 1, P2P_COLOR_TRUE, P2P_COLOR_HDR };
+
+typedef struct p2p_stream_media_state_v1 {
+    /* Bit (p2p_video_color - 1) is set for each supported color. */
+    uint32_t colors_at_30_fps;
+    uint32_t colors_at_60_fps;
+    uint32_t applied_bitrate_bps;
+    uint32_t applied_fps;
+    uint32_t applied_color;
+} p2p_stream_media_state_v1;
+
 /*
  * Use the default C calling convention. char strings use UTF-8.
  * Use each handle from its creating thread and release it with its DLL destroy function.
@@ -114,6 +125,8 @@ P2P_CORE_API int32_t p2p_stream_start(p2p_stream* stream, void* monitor, uint32_
 P2P_CORE_API int32_t p2p_stream_approve(p2p_stream* stream, int32_t desktop);
 P2P_CORE_API int32_t p2p_stream_quality(p2p_stream* stream, uint32_t quality);
 P2P_CORE_API int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate);
+P2P_CORE_API int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color);
+P2P_CORE_API int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v1* state);
 P2P_CORE_API int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* options);
 P2P_CORE_API int32_t p2p_stream_resize(p2p_stream* stream, int32_t drawable);
 P2P_CORE_API int32_t p2p_stream_display_changed(p2p_stream* stream);

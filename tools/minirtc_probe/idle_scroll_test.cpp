@@ -7,6 +7,7 @@
 #include <winrt/Windows.Data.Json.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 using namespace p2premote;
 using namespace std::chrono_literals;
@@ -87,7 +89,7 @@ Nv12Frame MakeFrame(ID3D11Device* device, int marker) {
     return std::move(*frame);
 }
 
-std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device) {
+std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device, bool high_motion = false) {
     // A seamless 512-row document with fine text and a shaded image. Prepare
     // textures before timing so generating the workload cannot stall the sender.
     std::vector<std::uint8_t> document(512 * width, 235);
@@ -103,9 +105,20 @@ std::vector<Nv12Frame> ScrollingPage(ID3D11Device* device) {
     }
     std::vector<Nv12Frame> frames;
     std::vector<std::uint8_t> pixels(width * height * 3 / 2, 128);
+    std::uint32_t noise = 0x4f92ef52;
     for (unsigned phase = 0; phase < 32; ++phase) {
-        for (unsigned y = 0; y < height; ++y) {
-            std::copy_n(document.data() + ((y + phase * 16) % 512) * width, width, pixels.data() + y * width);
+        if (high_motion) {
+            // Change the entire raster independently so encoder demand stays high.
+            for (auto& value : pixels) {
+                noise ^= noise << 13;
+                noise ^= noise >> 17;
+                noise ^= noise << 5;
+                value = static_cast<std::uint8_t>(32 + (noise & 127));
+            }
+        } else {
+            for (unsigned y = 0; y < height; ++y) {
+                std::copy_n(document.data() + ((y + phase * 16) % 512) * width, width, pixels.data() + y * width);
+            }
         }
         frames.push_back(Upload(device, pixels));
     }
@@ -133,15 +146,16 @@ bool Matches(const DecodedFrame& frame, int expected) {
 }
 
 int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer, const std::function<void()>& pump,
-    const PeerState& host_state, const PeerState& viewer_state) {
-    const auto frames = ScrollingPage(device);
-    if (!host.SetVideoBitrate(8'000'000)) throw std::runtime_error("Cannot set test bitrate");
+    const PeerState& host_state, const PeerState& viewer_state, bool measure_headroom = false) {
+    const auto frames = ScrollingPage(device, measure_headroom);
+    if (!host.SetVideoBitrate(measure_headroom ? 30'000'000 : 8'000'000))
+        throw std::runtime_error("Cannot set test bitrate");
     winrt::handle timer{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)};
     LARGE_INTEGER first{};
     first.QuadPart = -10'000;
     winrt::check_bool(SetWaitableTimer(timer.get(), &first, 1, nullptr, nullptr, FALSE));
     const auto start = QpcNow(), hz = QpcFrequency();
-    const auto begin = start + hz, end = begin + 8 * hz;
+    const auto begin = start + (measure_headroom ? 12 : 1) * hz, end = begin + 8 * hz;
     auto next = start, last_send = start, last_decode = begin;
     auto next_stats = begin;
     std::vector<std::uint32_t> sent_bps, received_bps;
@@ -191,6 +205,9 @@ int CheckContinuous(ID3D11Device* device, MiniRtcCall& host, MiniRtcCall& viewer
     std::printf("RTP bitrate: host_tx_bps=%u viewer_rx_bps=%u\n", tx, rx);
     // Statistics windows start independently on the two peers.
     if (rx < tx * 0.75 || rx > tx * 1.25) throw std::runtime_error("Loopback RTP byte counts do not agree");
+    if (measure_headroom) {
+        return tx > 20'000'000 && tx <= 30'300'000 && decoded >= 120 && worst_decode < 200 ? 0 : 1;
+    }
     return decoded >= 440 && worst_decode < 100 ? 0 : 1;
 }
 
@@ -261,7 +278,8 @@ int Run(std::string_view mode) {
         std::this_thread::sleep_for(1ms);
     }
 
-    if (mode == "--continuous") return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state);
+    if (mode == "--continuous" || mode == "--bitrate-headroom")
+        return CheckContinuous(device.get(), host, viewer, pump, host_state, viewer_state, mode == "--bitrate-headroom");
     if (mode == "--static-repeat") return CheckStaticRepeat(device.get(), host, viewer, pump);
     const auto still = MakeFrame(device.get(), 32);
     const auto scroll = MakeFrame(device.get(), 220);
@@ -320,7 +338,7 @@ int CheckDiagnosticsConnection() {
     return 0;
 }
 
-int CheckLanVideo() {
+int CheckLanVideo(bool check_native_raster = false) {
     const auto host_events = std::make_shared<StreamEvents>();
     const auto viewer_events = std::make_shared<StreamEvents>();
     ConnectionOptions options;
@@ -333,7 +351,12 @@ int CheckLanVideo() {
     std::unique_ptr<DirectSignalClient> client;
     std::unique_ptr<MiniRtcCall> host, viewer;
     bool host_connected{}, viewer_connected{};
-    const auto first_frame = MakeFrame(device.get(), 118);
+    auto frame_to_send = check_native_raster ? Nv12Frame::Create(3840, 2160)
+                                            : std::make_shared<Nv12Frame>(MakeFrame(device.get(), 118));
+    if (check_native_raster) {
+        std::fill_n(frame_to_send->MutableDataY(), 3840 * 2160, std::uint8_t{118});
+        std::fill_n(frame_to_send->MutableDataUV(), 3840 * 2160 / 2, std::uint8_t{128});
+    }
     auto next_frame = Clock::now();
     const auto deadline = next_frame + 12s;
     const auto relay = [](StreamEvent& event, MiniRtcCall& rtc, ISignalTransport& signal, bool& connected) {
@@ -374,10 +397,19 @@ int CheckLanVideo() {
         if (host_connected && viewer_connected) {
             const auto now = Clock::now();
             if (now >= next_frame) {
-                host->Submit(first_frame);
+                host->Submit(*frame_to_send);
                 next_frame = now + 40ms;
             }
-            if (const auto frame = viewer->TakeFrame(); frame && Matches(*frame, 118)) {
+            if (const auto frame = viewer->TakeFrame(); frame && frame->width == frame_to_send->width &&
+                    frame->height == frame_to_send->height && Matches(*frame, 118)) {
+                if (check_native_raster) {
+                    std::printf("Decoded native %dx%d\n", frame->width, frame->height);
+                    if (frame->width == 3840) {
+                        std::swap(frame_to_send->width, frame_to_send->height);
+                        frame_to_send->stride_uv = frame_to_send->stride_y = frame_to_send->width;
+                        continue;
+                    }
+                }
                 std::puts("LAN viewer decoded the synthetic video frame after direct TCP signaling");
                 return 0;
             }
@@ -388,6 +420,69 @@ int CheckLanVideo() {
         ? "LAN media connected but no video frame was decoded" : "LAN signaling did not establish the media connection");
 }
 
+int CheckMediaSettings() {
+    ConnectionOptions options;
+    options.lan_direct = true;
+    options.lan_host = L"127.0.0.1";
+    options.lan_port = 39890;
+    options.lan_access_code = L"MediaLoopback2026";
+    const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO monitor_info{sizeof(monitor_info)};
+    winrt::check_bool(GetMonitorInfoW(monitor, &monitor_info));
+    const auto source_width = static_cast<unsigned>(monitor_info.rcMonitor.right - monitor_info.rcMonitor.left);
+    const auto source_height = static_cast<unsigned>(monitor_info.rcMonitor.bottom - monitor_info.rcMonitor.top);
+    if (!ValidDesktopVideoSize(source_width, source_height) || ((source_width | source_height) & 1u)) return 77;
+    const auto surface = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"",
+        WS_POPUP, 0, 0, 320, 180, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    winrt::check_pointer(surface);
+    const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(surface, DestroyWindow);
+
+    StreamSession host(true, options), viewer(false, options);
+    const std::array settings{
+        MediaSettings{30'000'000, 60, VideoColor::standard},
+        MediaSettings{19'000'000, 30, VideoColor::standard},
+        MediaSettings{8'000'000, 60, VideoColor::standard}
+    };
+    host.Start(monitor, nullptr, StreamFrameRate::fps60);
+    viewer.SetMediaSettings(settings.front());
+    viewer.Start(nullptr, surface);
+    viewer.SetAudioOptions({.speaker_enabled = false});
+    const auto deadline = Clock::now() + 15s;
+    auto next_status = Clock::now();
+    std::size_t current{};
+    std::uint64_t presented_before{};
+    while (Clock::now() < deadline) {
+        if (host.Event() && WaitForSingleObject(host.Event(), 0) == WAIT_OBJECT_0) host.ProcessEvents();
+        if (viewer.Event() && WaitForSingleObject(viewer.Event(), 0) == WAIT_OBJECT_0) viewer.ProcessEvents();
+        if (host.State() == StreamState::approval) host.Approve();
+        if (host.CaptureEvent() && WaitForSingleObject(host.CaptureEvent(), 0) == WAIT_OBJECT_0) host.Capture();
+        if (viewer.PresentEvent() && WaitForSingleObject(viewer.PresentEvent(), 0) == WAIT_OBJECT_0) viewer.Present();
+        if (Clock::now() >= next_status) {
+            host.Tick();
+            viewer.Tick();
+            next_status = Clock::now() + 100ms;
+        }
+        const auto media = viewer.CurrentMediaState();
+        const auto stats = viewer.Statistics();
+        if (media.applied == settings[current] && stats.presented > presented_before) {
+            if (stats.width != source_width || stats.height != source_height ||
+                host.Statistics().target_fps != settings[current].fps ||
+                media.colors_at_30_fps != ColorMask(VideoColor::standard) ||
+                media.colors_at_60_fps != ColorMask(VideoColor::standard))
+                throw std::runtime_error("Applied media settings or source dimensions do not match");
+            std::printf("Negotiated %ux%u at %u fps with %.1f Mbps cap\n",
+                stats.width, stats.height, static_cast<unsigned>(settings[current].fps),
+                settings[current].bitrate / 1'000'000.0);
+            if (++current == settings.size()) return 0;
+            presented_before = stats.presented;
+            viewer.SetMediaSettings(settings[current]);
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    std::fprintf(stderr, "Host status: %ls\nViewer status: %ls\n", host.Status().c_str(), viewer.Status().c_str());
+    throw std::runtime_error("Video settings were not confirmed and presented");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -395,12 +490,16 @@ int main(int argc, char** argv) {
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
         if (argc != 1 && mode != "--continuous" && mode != "--static-repeat" &&
-            mode != "--diagnostics-only" && mode != "--lan-video") {
+            mode != "--diagnostics-only" && mode != "--lan-video" && mode != "--media-settings" &&
+            mode != "--native-raster" && mode != "--bitrate-headroom") {
             throw std::runtime_error(
-                "Usage: idle_scroll_test [--capture-pacing | --continuous | --static-repeat | --diagnostics-only | --lan-video]");
+                "Usage: idle_scroll_test [--capture-pacing | --continuous | --static-repeat | --diagnostics-only | "
+                "--lan-video | --media-settings | --native-raster | --bitrate-headroom]");
         }
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         if (mode == "--lan-video") return CheckLanVideo();
+        if (mode == "--native-raster") return CheckLanVideo(true);
+        if (mode == "--media-settings") return CheckMediaSettings();
         return mode == "--diagnostics-only" ? CheckDiagnosticsConnection() : Run(mode);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "Idle scroll test failed: %s\n", error.what());

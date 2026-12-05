@@ -20,9 +20,6 @@
 
 namespace p2premote {
 
-inline constexpr int desktop_frame_max_width = 2560;
-inline constexpr int desktop_frame_max_height = 1440;
-
 // Each console attachment has its own SYSTEM-owned desktop channel.
 class WinDesktopChannel final : public DesktopInputSink {
 public:
@@ -67,6 +64,8 @@ public:
     void Stop() noexcept;
     bool SetCaptureSize(int max_width, int max_height) noexcept;
     std::optional<std::pair<int, int>> CaptureSize() const noexcept;
+    void SetFrameRate(unsigned fps) noexcept;
+    unsigned CaptureFrameRate() const noexcept;
     bool Publish(const Nv12Frame& frame, std::int64_t capture_qpc) noexcept;
     void ClearFrame() noexcept;
     bool IsFrameCleared() const noexcept;

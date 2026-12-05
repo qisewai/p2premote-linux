@@ -5,7 +5,10 @@
 #include "dxgi_capturer.h"
 #include "video_frame.h"
 
+#include <p2premote/media_settings.h>
+
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace p2premote {
@@ -19,7 +22,8 @@ void ConvertBgraToNv12Cpu(const std::uint8_t* src, int src_pitch, int src_w, int
 } // namespace
 
 std::pair<int, int> ScaledCaptureSize(int width, int height, int max_width, int max_height) noexcept {
-    const auto scale = std::min({1.0, static_cast<double>(max_width) / width, static_cast<double>(max_height) / height});
+    const auto scale = std::min({1.0, static_cast<double>(max_width) / width, static_cast<double>(max_height) / height,
+        std::sqrt(desktop_video_max_pixels / (static_cast<double>(width) * height))});
     return {std::max(2, static_cast<int>(width * scale) & ~1), std::max(2, static_cast<int>(height * scale) & ~1)};
 }
 

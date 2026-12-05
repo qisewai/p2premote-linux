@@ -36,7 +36,7 @@ struct RtcCounters {
 
 enum class StreamEventType {
     signal, signal_lost, media_lost, error, connected, stats, input_ready, input, cursor, minirtc_signal,
-    video_settings, audio_settings
+    video_settings, audio_settings, media_settings
 };
 
 struct StreamEvent {
@@ -46,6 +46,7 @@ struct StreamEvent {
     RtcCounters counters{};
     InputPacket input{};
     bool retryable{};
+    std::optional<MediaMessage> media;
 };
 
 class StreamEvents {

@@ -1,4 +1,5 @@
 #include <p2premote/input_protocol.h>
+#include <p2premote/media_settings.h>
 
 #include <algorithm>
 #include <limits>
@@ -9,6 +10,11 @@ namespace {
 constexpr std::uint8_t version = 3;
 constexpr std::uint8_t command_version = 4;
 constexpr std::size_t command_header = 12;
+constexpr std::uint8_t media_version = 5;
+constexpr std::size_t media_header = 8;
+constexpr std::size_t capability_bytes = 10;
+constexpr std::size_t settings_bytes = 12;
+enum class MediaKind : std::uint8_t { capabilities = 1, request, reply };
 
 void WriteLittleEndian(std::span<std::uint8_t> bytes, std::uint64_t value) {
     for (auto& byte : bytes) {
@@ -71,7 +77,101 @@ bool ValidCommand(InputCommandKind kind, std::span<const std::uint16_t> units) {
     return !surrogate;
 }
 
+bool ValidCapability(const VideoCapability& c) noexcept {
+    return ColorMask(ColorFor(c.format)) && c.max_width && c.max_height &&
+        c.max_width <= desktop_video_max_dimension && c.max_height <= desktop_video_max_dimension &&
+        c.max_pixels && c.max_pixels <= desktop_video_max_pixels &&
+        c.max_pixels <= std::uint32_t(c.max_width) * c.max_height && c.max_fps && c.max_fps <= 60;
+}
+
+bool ValidSource(std::uint16_t width, std::uint16_t height) noexcept {
+    return (!width && !height) || ValidDesktopVideoSize(width, height);
+}
+
+bool ValidMediaReply(const MediaSettings& value) noexcept {
+    auto settings = value;
+    if (!settings.bitrate) settings.bitrate = min_quality_bitrate;
+    return ValidMediaSettings(settings);
+}
+
 } // namespace
+
+std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
+    if (const auto* caps = std::get_if<MediaCapabilities>(&message)) {
+        if (caps->video.size() > max_media_capabilities || !ValidSource(caps->source_width, caps->source_height) ||
+            !std::ranges::all_of(caps->video, ValidCapability)) return {};
+        std::vector<std::uint8_t> bytes(media_header + caps->video.size() * capability_bytes);
+        std::span wire(bytes);
+        wire[0] = media_version;
+        wire[1] = static_cast<std::uint8_t>(MediaKind::capabilities);
+        wire[2] = static_cast<std::uint8_t>(caps->video.size());
+        WriteLittleEndian(wire.subspan<4, 2>(), caps->source_width);
+        WriteLittleEndian(wire.subspan<6, 2>(), caps->source_height);
+        std::size_t offset = media_header;
+        for (const auto& c : caps->video) {
+            const auto entry = wire.subspan(offset, capability_bytes);
+            entry[0] = static_cast<std::uint8_t>(c.format);
+            entry[1] = c.max_fps;
+            WriteLittleEndian(entry.subspan<2, 2>(), c.max_width);
+            WriteLittleEndian(entry.subspan<4, 2>(), c.max_height);
+            WriteLittleEndian(entry.subspan<6, 4>(), c.max_pixels);
+            offset += capability_bytes;
+        }
+        return bytes;
+    }
+    const auto* request = std::get_if<MediaSettingsRequest>(&message);
+    const auto* reply = std::get_if<MediaSettingsReply>(&message);
+    const auto sequence = request ? request->sequence : reply->sequence;
+    const auto& settings = request ? request->settings : reply->settings;
+    if (!sequence || !(request ? ValidMediaSettings(settings) : ValidMediaReply(settings))) return {};
+    std::array<std::uint8_t, settings_bytes> bytes{};
+    std::span wire(bytes);
+    wire[0] = media_version;
+    wire[1] = static_cast<std::uint8_t>(request ? MediaKind::request : MediaKind::reply);
+    wire[2] = settings.fps;
+    wire[3] = static_cast<std::uint8_t>(settings.color);
+    WriteLittleEndian(wire.subspan<4, 4>(), sequence);
+    WriteLittleEndian(wire.subspan<8, 4>(), settings.bitrate);
+    return {bytes.begin(), bytes.end()};
+}
+
+std::optional<MediaMessage> DecodeMediaMessage(std::span<const std::uint8_t> bytes) {
+    if (bytes.size() < media_header || bytes[0] != media_version) return std::nullopt;
+    const auto kind = static_cast<MediaKind>(bytes[1]);
+    if (kind == MediaKind::capabilities) {
+        const auto count = bytes[2];
+        if (bytes[3] || count > max_media_capabilities || bytes.size() != media_header + count * capability_bytes) {
+            return std::nullopt;
+        }
+        MediaCapabilities caps;
+        caps.source_width = static_cast<std::uint16_t>(ReadLittleEndian(bytes.subspan<4, 2>()));
+        caps.source_height = static_cast<std::uint16_t>(ReadLittleEndian(bytes.subspan<6, 2>()));
+        if (!ValidSource(caps.source_width, caps.source_height)) return std::nullopt;
+        for (std::size_t offset = media_header; offset < bytes.size(); offset += capability_bytes) {
+            const auto entry = bytes.subspan(offset, capability_bytes);
+            const VideoCapability c{static_cast<VideoFormat>(entry[0]),
+                static_cast<std::uint16_t>(ReadLittleEndian(entry.subspan<2, 2>())),
+                static_cast<std::uint16_t>(ReadLittleEndian(entry.subspan<4, 2>())),
+                static_cast<std::uint32_t>(ReadLittleEndian(entry.subspan<6, 4>())), entry[1]};
+            if (!ValidCapability(c)) return std::nullopt;
+            caps.video.push_back(c);
+        }
+        return caps;
+    }
+    if ((kind != MediaKind::request && kind != MediaKind::reply) || bytes.size() != settings_bytes) {
+        return std::nullopt;
+    }
+    const auto sequence = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<4, 4>()));
+    const MediaSettings settings{static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<8, 4>())),
+        bytes[2], static_cast<VideoColor>(bytes[3])};
+    if (!sequence) return std::nullopt;
+    if (kind == MediaKind::request) {
+        if (!ValidMediaSettings(settings)) return std::nullopt;
+        return MediaSettingsRequest{sequence, settings};
+    }
+    if (!ValidMediaReply(settings)) return std::nullopt;
+    return MediaSettingsReply{sequence, settings};
+}
 
 InputBytes EncodeInput(const InputPacket& packet) {
     InputBytes bytes{};

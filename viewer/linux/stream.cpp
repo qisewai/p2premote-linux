@@ -243,6 +243,27 @@ int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate) {
     return P2P_OK;
 }
 
+int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color) {
+    using namespace p2premote;
+    if (!stream || (fps != 30 && fps != 60) || color < P2P_COLOR_STANDARD || color > P2P_COLOR_HDR) return P2P_ERROR;
+    const MediaSettings settings{bitrate_bps, static_cast<std::uint8_t>(fps), static_cast<VideoColor>(color)};
+    if (!ValidMediaSettings(settings)) return P2P_ERROR;
+    stream->session.setMediaSettings(settings);
+    return P2P_OK;
+}
+
+int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v1* state) {
+    if (!stream || !state) return P2P_ERROR;
+    const auto media = stream->session.mediaState();
+    *state = {media.colors_at_30_fps, media.colors_at_60_fps, 0, 0, 0};
+    if (media.applied) {
+        state->applied_bitrate_bps = media.applied->bitrate;
+        state->applied_fps = media.applied->fps;
+        state->applied_color = static_cast<std::uint32_t>(media.applied->color);
+    }
+    return P2P_OK;
+}
+
 int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* values) {
     if (!stream || !values) return P2P_ERROR;
     stream->session.setAudio(*values);

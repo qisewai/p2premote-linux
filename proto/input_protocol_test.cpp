@@ -1,5 +1,6 @@
 #include <p2premote/input_protocol.h>
 #include <p2premote/input_state.h>
+#include <p2premote/media_settings.h>
 #include <p2premote/session_policy.h>
 
 #include <iostream>
@@ -174,6 +175,61 @@ int main() {
         "Legacy bitrate fallback reply did not settle the pending request");
     settings.Update(high, 7900, sequence, send);
     passed &= check(sends.size() == 5, "Legacy-settled high bitrate re-triggered unexpectedly");
+
+    auto sender = StandardVideoCapabilities(4096, 4096, desktop_video_max_pixels, 60);
+    sender.source_width = 2160;
+    sender.source_height = 3840;
+    sender.video.push_back({VideoFormat::hevc_sdr444, 4096, 4096, desktop_video_max_pixels, 30});
+    const auto receiver = StandardVideoCapabilities(4096, 4096, desktop_video_max_pixels, 60);
+    auto capabilities_wire = EncodeMediaMessage(sender);
+    const auto capabilities = DecodeMediaMessage(capabilities_wire);
+    passed &= check(capabilities && std::get<MediaCapabilities>(*capabilities) == sender,
+        "Could not exchange portrait 4K media capabilities");
+    capabilities_wire.back() = 0xff;
+    passed &= check(!DecodeMediaMessage(capabilities_wire) &&
+        !DecodeMediaMessage(std::span(capabilities_wire).first(capabilities_wire.size() - 1)),
+        "Accepted invalid media capabilities");
+    const auto state = ViewerMediaState(sender, receiver, {});
+    passed &= check(state.colors_at_30_fps == ColorMask(VideoColor::standard) &&
+        state.colors_at_60_fps == ColorMask(VideoColor::standard),
+        "Enabled a color format without receiver support");
+    passed &= check(!SelectMediaSettings({}, ViewerMediaState(sender,
+        StandardVideoCapabilities(2560, 1440, 2560 * 1440, 60), {})),
+        "Selected a format outside the negotiated dimensions");
+
+    MediaSettingsExchange viewer_media, host_media;
+    viewer_media.Receive(sender);
+    std::vector<MediaSettingsRequest> media_requests;
+    const auto send_settings = [&](MediaSettingsRequest m) {
+        const auto decoded = DecodeMediaMessage(EncodeMediaMessage(m));
+        if (decoded) media_requests.push_back(std::get<MediaSettingsRequest>(*decoded));
+        return decoded.has_value();
+    };
+    const MediaSettings original{30'000'000, 60, VideoColor::standard};
+    const MediaSettings custom{19'000'000, 30, VideoColor::standard};
+    viewer_media.Request(original, 100, send_settings);
+    viewer_media.Request(custom, 150, send_settings);
+    passed &= check(media_requests.size() == 2 && !viewer_media.Acknowledge({1, original}),
+        "An obsolete media reply changed the requested settings");
+    int applied_count = 0;
+    const auto apply_settings = [&](MediaSettings value) { ++applied_count; return value; };
+    const auto send_reply = [&](MediaSettingsReply m) {
+        const auto decoded = DecodeMediaMessage(EncodeMediaMessage(m));
+        return decoded && viewer_media.Acknowledge(std::get<MediaSettingsReply>(*decoded));
+    };
+    host_media.ApplyRequest(media_requests.back(), apply_settings, send_reply);
+    host_media.ApplyRequest(media_requests.back(), apply_settings, send_reply);
+    passed &= check(viewer_media.Applied() == custom && applied_count == 1,
+        "The exact custom media settings did not settle once");
+    viewer_media.Request(original, 200, send_settings);
+    viewer_media.Request(custom, 250, send_settings);
+    passed &= check(media_requests.size() == 4 && media_requests.back().settings == custom,
+        "Returning to the applied settings did not replace a pending request");
+    const auto latest = media_requests.back().sequence;
+    passed &= check(!viewer_media.Acknowledge({latest, {0, 30, VideoColor::standard}}) &&
+        viewer_media.Applied() == custom &&
+        EncodeMediaMessage(MediaSettingsRequest{latest, {30'000'001, 30, VideoColor::standard}}).empty(),
+        "An invalid or rejected request replaced the applied settings");
 
     InputSendState pointer;
     std::vector<InputPacket> reliable;

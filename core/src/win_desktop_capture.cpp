@@ -17,7 +17,6 @@
 namespace p2premote {
 namespace {
 
-constexpr unsigned console_capture_fps = 60;
 
 class ConsoleDisplayRequest {
 public:
@@ -270,10 +269,11 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                 // DXGI capture can still use CPU conversion on this adapter.
             }
             auto capture = StartDesktopDuplication(monitor, device.get());
-            auto capture_pacing = DesktopCapturePacing::ForDisplay(monitor, console_capture_fps);
+            auto fps = frames->CaptureFrameRate();
+            auto capture_pacing = DesktopCapturePacing::ForDisplay(monitor, fps);
             const auto frequency = QpcFrequency();
             const auto fallback_start = QpcNow() + frequency;
-            DesktopCapturePacing fallback_pacing(frequency / console_capture_fps);
+            DesktopCapturePacing fallback_pacing(frequency / fps);
             std::optional<GdiDesktopCapture> fallback;
             std::shared_ptr<Nv12Frame> last_fallback;
             bool published_dxgi{};
@@ -293,6 +293,12 @@ bool RunConsoleCapture(std::wstring_view channel, int monitor_index) {
                     MONITORINFO info{sizeof(info)};
                     const auto requested = frames->CaptureSize();
                     if (desktop.Sync() || !GetMonitorInfoW(monitor, &info) || (requested && *requested != size)) break;
+                    const auto requested_fps = frames->CaptureFrameRate();
+                    if (requested_fps != fps) {
+                        fps = requested_fps;
+                        capture_pacing = DesktopCapturePacing::ForDisplay(monitor, fps);
+                        fallback_pacing = DesktopCapturePacing(frequency / fps);
+                    }
                 }
                 if (const bool requested = separate_cursor.load(); requested != separate) {
                     if (capture->SetCursorCapture(!requested)) separate = requested;

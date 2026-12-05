@@ -197,6 +197,10 @@ set_tests_properties(static_repeat_video_test PROPERTIES LABELS "gpu;loopback" T
 add_test(NAME diagnostics_transport_test COMMAND idle_scroll_test --diagnostics-only)
 add_test(NAME lan_video_test COMMAND idle_scroll_test --lan-video)
 set_tests_properties(lan_video_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 18)
+add_test(NAME native_raster_video_test COMMAND idle_scroll_test --native-raster)
+set_tests_properties(native_raster_video_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 18)
+add_test(NAME media_settings_test COMMAND idle_scroll_test --media-settings)
+set_tests_properties(media_settings_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 20 SKIP_RETURN_CODE 77)
 set_tests_properties(diagnostics_transport_test PROPERTIES LABELS "loopback" TIMEOUT 12)
 set_tests_properties(idle_scroll_test continuous_scroll_test PROPERTIES LABELS "gpu;loopback" TIMEOUT 60
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)

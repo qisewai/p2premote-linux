@@ -3,6 +3,7 @@
 #include "qpc.h"
 
 #include <dxgi1_2.h>
+#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <cstring>
@@ -25,7 +26,6 @@ winrt::com_ptr<IDXGIOutputDuplication> DuplicateOutput(HMONITOR monitor, ID3D11D
         DXGI_OUTPUT_DESC desc{};
         winrt::check_hresult(output->GetDesc(&desc));
         if (desc.Monitor != monitor || !desc.AttachedToDesktop) continue;
-        if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY) break;
         winrt::com_ptr<IDXGIOutputDuplication> duplication;
         winrt::check_hresult(output.as<IDXGIOutput1>()->DuplicateOutput(device, duplication.put()));
         return duplication;
@@ -48,6 +48,9 @@ public:
           capture_cursor_(capture_cursor) {
         device_.copy_from(device);
         device_->GetImmediateContext(context_.put());
+        DXGI_OUTDUPL_DESC desc{};
+        duplication_->GetDesc(&desc);
+        rotation_ = desc.Rotation;
         winrt::check_pointer(timer_.get());
         LARGE_INTEGER first_poll{};
         first_poll.QuadPart = -10'000;
@@ -111,7 +114,7 @@ public:
             desktop_desc_ = {};
             has_desktop_copy_ = false;
             CapturedFrame frame;
-            frame.texture = resource.as<ID3D11Texture2D>();
+            frame.texture = OrientedDesktop(resource.as<ID3D11Texture2D>());
             D3D11_TEXTURE2D_DESC desc{};
             frame.texture->GetDesc(&desc);
             frame.metadata = {++frame_id_, QpcNow(), desc.Width, desc.Height};
@@ -124,7 +127,7 @@ public:
 
         winrt::com_ptr<ID3D11Texture2D> desktop_tex;
         if (desktop_updated) {
-            desktop_tex = resource.as<ID3D11Texture2D>();
+            desktop_tex = OrientedDesktop(resource.as<ID3D11Texture2D>());
             D3D11_TEXTURE2D_DESC desc{};
             desktop_tex->GetDesc(&desc);
             if (!EnsureDesktopCopy(desc)) {
@@ -168,6 +171,84 @@ public:
     }
 
 private:
+    winrt::com_ptr<ID3D11Texture2D> OrientedDesktop(winrt::com_ptr<ID3D11Texture2D> texture) {
+        if (rotation_ < DXGI_MODE_ROTATION_ROTATE90 || rotation_ > DXGI_MODE_ROTATION_ROTATE270) return texture;
+        if (!rotation_vs_) {
+            constexpr char source[] = R"(
+Texture2D<float4> desktop : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+    return float4((id & 1) * 4.0 - 1.0, 1.0 - (id >> 1) * 4.0, 0.0, 1.0);
+}
+float4 ps_main(float4 position : SV_Position) : SV_Target {
+    uint width, height;
+    desktop.GetDimensions(width, height);
+    uint2 pixel = uint2(position.xy);
+#if ROTATION == 90
+    pixel = uint2(pixel.y, height - 1 - pixel.x);
+#elif ROTATION == 180
+    pixel = uint2(width - 1 - pixel.x, height - 1 - pixel.y);
+#else
+    pixel = uint2(width - 1 - pixel.y, pixel.x);
+#endif
+    return desktop.Load(int3(pixel, 0));
+}
+)";
+            const D3D_SHADER_MACRO macros[]{
+                {"ROTATION", rotation_ == DXGI_MODE_ROTATION_ROTATE90 ? "90" :
+                    rotation_ == DXGI_MODE_ROTATION_ROTATE180 ? "180" : "270"},
+                {nullptr, nullptr}
+            };
+            winrt::com_ptr<ID3DBlob> vertex, pixel;
+            winrt::check_hresult(D3DCompile(source, sizeof(source) - 1, "desktop_rotation.hlsl",
+                macros, nullptr, "vs_main", "vs_4_0", 0, 0, vertex.put(), nullptr));
+            winrt::check_hresult(D3DCompile(source, sizeof(source) - 1, "desktop_rotation.hlsl",
+                macros, nullptr, "ps_main", "ps_4_0", 0, 0, pixel.put(), nullptr));
+            winrt::check_hresult(device_->CreateVertexShader(vertex->GetBufferPointer(), vertex->GetBufferSize(),
+                nullptr, rotation_vs_.put()));
+            winrt::check_hresult(device_->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(),
+                nullptr, rotation_ps_.put()));
+        }
+
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (!rotation_input_ || desc.Width != rotation_width_ || desc.Height != rotation_height_) {
+            rotation_input_ = nullptr;
+            rotation_srv_ = nullptr;
+            rotation_rtv_ = nullptr;
+            rotation_output_ = nullptr;
+            rotation_width_ = desc.Width;
+            rotation_height_ = desc.Height;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.MiscFlags = desc.CPUAccessFlags = 0;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            winrt::check_hresult(device_->CreateTexture2D(&desc, nullptr, rotation_input_.put()));
+            winrt::check_hresult(device_->CreateShaderResourceView(rotation_input_.get(), nullptr, rotation_srv_.put()));
+            if (rotation_ != DXGI_MODE_ROTATION_ROTATE180) std::swap(desc.Width, desc.Height);
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            winrt::check_hresult(device_->CreateTexture2D(&desc, nullptr, rotation_output_.put()));
+            winrt::check_hresult(device_->CreateRenderTargetView(rotation_output_.get(), nullptr, rotation_rtv_.put()));
+        }
+
+        const bool swap = rotation_ != DXGI_MODE_ROTATION_ROTATE180;
+        const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(swap ? rotation_height_ : rotation_width_),
+            static_cast<float>(swap ? rotation_width_ : rotation_height_), 0, 1};
+        context_->CopyResource(rotation_input_.get(), texture.get());
+        auto* srv = rotation_srv_.get();
+        auto* target = rotation_rtv_.get();
+        context_->IASetInputLayout(nullptr);
+        context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context_->RSSetViewports(1, &viewport);
+        context_->VSSetShader(rotation_vs_.get(), nullptr, 0);
+        context_->PSSetShader(rotation_ps_.get(), nullptr, 0);
+        context_->PSSetShaderResources(0, 1, &srv);
+        context_->OMSetRenderTargets(1, &target, nullptr);
+        context_->Draw(3, 0);
+        srv = nullptr;
+        context_->PSSetShaderResources(0, 1, &srv);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        return rotation_output_;
+    }
+
     CaptureProgress TakeCleanDesktopCopy() noexcept {
         if (!std::exchange(refresh_desktop_, false)) return {};
         CapturedFrame frame;
@@ -349,6 +430,13 @@ private:
     winrt::com_ptr<ID3D11Device> device_;
     winrt::com_ptr<ID3D11DeviceContext> context_;
     winrt::com_ptr<IDXGIOutputDuplication> duplication_;
+    DXGI_MODE_ROTATION rotation_{DXGI_MODE_ROTATION_UNSPECIFIED};
+    UINT rotation_width_{}, rotation_height_{};
+    winrt::com_ptr<ID3D11VertexShader> rotation_vs_;
+    winrt::com_ptr<ID3D11PixelShader> rotation_ps_;
+    winrt::com_ptr<ID3D11Texture2D> rotation_input_, rotation_output_;
+    winrt::com_ptr<ID3D11ShaderResourceView> rotation_srv_;
+    winrt::com_ptr<ID3D11RenderTargetView> rotation_rtv_;
     winrt::handle timer_{CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
         TIMER_MODIFY_STATE | SYNCHRONIZE)};
     winrt::com_ptr<ID3D11Texture2D> desktop_copy_;

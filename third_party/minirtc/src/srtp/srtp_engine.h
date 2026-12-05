@@ -21,6 +21,8 @@ namespace minirtc {
 
 class SrtpEngine {
  public:
+  static constexpr int kRtpAuthTagBytes = 16;
+
   struct Params {
     // 16-byte AES key + 12-byte salt for AES-128-GCM.
     uint8_t key[16]{};

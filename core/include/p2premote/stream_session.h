@@ -2,6 +2,7 @@
 
 #include <p2premote/connection_options.h>
 #include <p2premote/input_protocol.h>
+#include <p2premote/media_settings.h>
 #include <p2premote/plugin_workspace.h>
 
 #include <windows.h>
@@ -68,6 +69,8 @@ public:
     void Approve(StreamInputMode input = StreamInputMode::view_only);
     void SetQuality(StreamQuality quality);
     void SetVideoBitratePreset(VideoBitratePreset preset);
+    void SetMediaSettings(MediaSettings settings);
+    MediaState CurrentMediaState() const;
     void SetAudioOptions(StreamAudioOptions options);
     StreamAudioOptions AudioOptions() const noexcept;
     void Stop(std::wstring status);

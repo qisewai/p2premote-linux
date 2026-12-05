@@ -1,4 +1,5 @@
 #include "win_desktop_channel.h"
+#include <p2premote/media_settings.h>
 
 #include "cursor_shape.h"
 
@@ -14,7 +15,7 @@ namespace p2premote {
 namespace {
 
 constexpr std::wstring_view frame_prefix = L"Global\\P2PRemote.DesktopFrames-";
-constexpr auto max_frame_size = std::size_t{desktop_frame_max_width} * desktop_frame_max_height * 3 / 2;
+constexpr auto max_frame_size = std::size_t{desktop_video_max_pixels} * 3 / 2;
 constexpr wchar_t hex[] = L"0123456789abcdef";
 
 bool ValidName(std::wstring_view name) noexcept {
@@ -44,8 +45,12 @@ bool SystemOwned(HANDLE handle) {
 }
 
 bool ValidSize(int width, int height) noexcept {
-    return width > 0 && height > 0 && width <= desktop_frame_max_width && height <= desktop_frame_max_height &&
-        ((width | height) & 1) == 0;
+    return ((width | height) & 1) == 0 && ValidDesktopVideoSize(width, height);
+}
+
+bool ValidLimits(int width, int height) noexcept {
+    return width > 0 && height > 0 && width <= static_cast<int>(desktop_video_max_dimension) &&
+        height <= static_cast<int>(desktop_video_max_dimension) && ((width | height) & 1) == 0;
 }
 
 class SectionLock {
@@ -116,6 +121,7 @@ struct WinDesktopChannel::SharedFrame {
     int height;
     int max_width;
     int max_height;
+    volatile LONG fps;
     std::array<std::uint8_t, max_frame_size> pixels;
     ConsoleControl control;
 };
@@ -190,7 +196,7 @@ bool WinDesktopChannel::Running() const noexcept {
 }
 
 bool WinDesktopChannel::SetCaptureSize(int max_width, int max_height) noexcept {
-    if (publisher_ || !ValidSize(max_width, max_height) || !Running()) return false;
+    if (publisher_ || !ValidLimits(max_width, max_height) || !Running()) return false;
     const SectionLock lock(mutex_.get());
     if (!lock) {
         if (lock.Abandoned()) frame_->number = 0;
@@ -208,8 +214,16 @@ std::optional<std::pair<int, int>> WinDesktopChannel::CaptureSize() const noexce
         if (lock.Abandoned()) frame_->number = 0;
         return {};
     }
-    if (!ValidSize(frame_->max_width, frame_->max_height)) return {};
+    if (!ValidLimits(frame_->max_width, frame_->max_height)) return {};
     return std::pair{frame_->max_width, frame_->max_height};
+}
+
+void WinDesktopChannel::SetFrameRate(unsigned fps) noexcept {
+    if (!publisher_ && (fps == 30 || fps == 60)) InterlockedExchange(&frame_->fps, static_cast<LONG>(fps));
+}
+
+unsigned WinDesktopChannel::CaptureFrameRate() const noexcept {
+    return InterlockedCompareExchange(&frame_->fps, 0, 0) == 30 ? 30 : 60;
 }
 
 bool WinDesktopChannel::Publish(const Nv12Frame& frame, std::int64_t capture_qpc) noexcept {
