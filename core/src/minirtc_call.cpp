@@ -35,7 +35,7 @@ constexpr char cursor_name[] = "cursor";
 constexpr char plugin_name[] = "plugin";
 
 struct SdpChannels {
-    bool control{}, data_srtp{}, fingerprint{}, plugin{}, tunnel{}, other_sender{};
+    bool control{}, data_srtp{}, fingerprint{}, plugin{}, tunnel{}, other_sender{}, sctp{};
 };
 
 SdpChannels ReadSdpChannels(std::wstring_view sdp) noexcept {
@@ -46,6 +46,8 @@ SdpChannels ReadSdpChannels(std::wstring_view sdp) noexcept {
         if (line.ends_with(L'\r')) line.remove_suffix(1);
         channels.data_srtp |= line == L"a=x-minirtc-audio-data-srtp:1";
         channels.fingerprint |= line.starts_with(L"a=fingerprint:sha-256 ");
+        channels.sctp |= line.starts_with(L"m=application ") && !line.starts_with(L"m=application 0 ") &&
+            line.ends_with(L" UDP/DTLS/SCTP webrtc-datachannel");
         if (line.starts_with(L"a=ssrc:")) {
             channels.control |= line.ends_with(L" name:control-v3");
             channels.plugin |= line.ends_with(L" name:plugin");
@@ -202,8 +204,10 @@ bool MiniRtcCall::Available(const ConnectionOptions& options) {
 }
 
 MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const ConnectionOptions& options,
-    bool allow_input, unsigned frame_rate, ID3D11Device* device, std::shared_ptr<PluginOverlays> overlays, bool diagnostics)
-    : host_(host), allow_input_(allow_input && !diagnostics), diagnostics_(diagnostics), events_(std::move(events)),
+    bool allow_input, unsigned frame_rate, ID3D11Device* device, std::shared_ptr<PluginOverlays> overlays,
+    bool diagnostics, bool browser)
+    : host_(host), allow_input_(allow_input && !diagnostics), diagnostics_(diagnostics), browser_(browser),
+      events_(std::move(events)),
       api_(NativeApi()), ice_(options.ice_servers) {
     device_.copy_from(device);
     if (!api_) throw std::runtime_error("MiniRTC 模块缺失或版本不匹配，请更新程序目录中的 p2premote_minirtc.dll");
@@ -231,7 +235,7 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     }
     params.on_receive_data_buffer = Data;
     params.on_net_status_report = Network;
-    if (allow_input_ || diagnostics_) {
+    if (!browser_ && (allow_input_ || diagnostics_)) {
         try {
             const auto send_plugin = [this](std::string_view frame) {
                 return connected_.load() && api_->send_reliable(peer_, frame.data(), frame.size(), plugin_name) == 0;
@@ -253,14 +257,14 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
         user_plugin_bridge_.reset();
         OutputDebugStringW(L"P2PRemote: could not register plugin channel\n");
     }
-    if (peer && !diagnostics_ && allow_input_) {
+    if (peer && !browser_ && !diagnostics_ && allow_input_) {
         if (api_->add_data(peer.get(), tunnel_channel_name, true) == 0) {
             tunnel_registered_.store(true);
         } else {
             OutputDebugStringW(L"P2PRemote: could not register tunnel channel\n");
         }
     }
-    if (peer && !diagnostics_ && NativeAudioApi().add_audio) {
+    if (peer && !browser_ && !diagnostics_ && NativeAudioApi().add_audio) {
         const char* outgoing_audio = host_ ? desktop_audio_name : mic_audio_name;
         if (NativeAudioApi().add_audio(peer.get(), outgoing_audio) != 0) {
             OutputDebugStringW(L"P2PRemote: could not register audio stream\n");
@@ -268,11 +272,16 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     }
     if (!peer || (diagnostics_ ? !plugins_ :
         (host_ && api_->add_video(peer.get(), video_name) != 0) || api_->add_data(peer.get(), controls_name, true) != 0 ||
-        api_->add_data(peer.get(), motion_name, false) != 0 || api_->add_data(peer.get(), cursor_name, true) != 0) ||
+        (!browser_ && (api_->add_data(peer.get(), motion_name, false) != 0 ||
+            api_->add_data(peer.get(), cursor_name, true) != 0))) ||
         api_->init(peer.get(), SignalOut, this) != 0 || (!host_ && api_->join(peer.get(), "host") != 0)) {
         throw std::runtime_error("MiniRTC 初始化失败");
     }
     peer_ = peer.release();
+}
+
+std::string_view MiniRtcCall::RemotePeer() const noexcept {
+    return host_ ? (browser_ ? "viewer-web" : "viewer") : "host";
 }
 
 MiniRtcCall::~MiniRtcCall() {
@@ -341,8 +350,9 @@ void MiniRtcCall::ReceiveSignal(const std::string& payload) {
     if (kind == L"offer" || kind == L"answer") {
         const auto sdp = message.GetNamedString(L"sdp", L"");
         const auto channels = ReadSdpChannels(sdp);
-        if (!channels.data_srtp || !channels.fingerprint ||
-                (diagnostics_ ? !channels.plugin || channels.other_sender : !channels.control)) {
+        const bool expected_data = browser_ ? channels.sctp :
+            channels.data_srtp && (diagnostics_ ? channels.plugin && !channels.other_sender : channels.control);
+        if (!channels.fingerprint || !expected_data) {
             throw std::runtime_error("对端会话协议不匹配，请将主控端和被控端更新为同一版本");
         }
         plugin_transport_.store(channels.plugin);
@@ -541,7 +551,8 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::int64_t capture_qpc) {
     const int width = frame.width, height = frame.height;
     if (width <= 0 || height <= 0 || ((width | height) & 1)) return;
     if (video_paused_) {
-        if (LoadMiniRtc().set_video_paused(peer_, "viewer", 6, false) != 0) return;
+        const auto remote = RemotePeer();
+        if (LoadMiniRtc().set_video_paused(peer_, remote.data(), remote.size(), false) != 0) return;
         video_paused_ = false;
     }
     const auto luma = static_cast<std::size_t>(width) * height;
@@ -584,17 +595,20 @@ void MiniRtcCall::Submit(const Nv12Frame& frame, std::int64_t capture_qpc) {
 bool MiniRtcCall::PauseVideo() {
     const auto pause = LoadMiniRtc().set_video_paused;
     if (!host_ || !connected_ || !pause) return false;
-    if (!video_paused_) video_paused_ = pause(peer_, "viewer", 6, true) == 0;
+    const auto remote = RemotePeer();
+    if (!video_paused_) video_paused_ = pause(peer_, remote.data(), remote.size(), true) == 0;
     return video_paused_;
 }
 
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {
-    return host_ && connected_ && api_->set_bitrate(peer_, "viewer", 6, bitrate) == 0;
+    const auto remote = RemotePeer();
+    return host_ && connected_ && api_->set_bitrate(peer_, remote.data(), remote.size(), bitrate) == 0;
 }
 
 bool MiniRtcCall::SetVideoFrameRate(unsigned fps) {
     const auto update = LoadMiniRtc().update_video_settings;
-    return host_ && connected_ && update && update(peer_, "viewer", 6, QualityHigh,
+    const auto remote = RemotePeer();
+    return host_ && connected_ && update && update(peer_, remote.data(), remote.size(), QualityHigh,
         static_cast<int>(fps), VideoDegradationPreference::MaintainResolution) == 0;
 }
 

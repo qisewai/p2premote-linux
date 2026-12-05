@@ -225,7 +225,9 @@ private:
         parameters_.IOPattern = MFX_IOPATTERN_IN_SYSTEM_MEMORY;
         auto& codec = parameters_.mfx;
         codec.CodecId = MFX_CODEC_AVC;
-        codec.CodecProfile = cbr ? MFX_PROFILE_AVC_HIGH : MFX_PROFILE_AVC_BASELINE;
+        const bool high_profile = cbr && !config_.h264_constrained_baseline;
+        codec.CodecProfile = config_.h264_constrained_baseline ? MFX_PROFILE_AVC_CONSTRAINED_BASELINE :
+            (high_profile ? MFX_PROFILE_AVC_HIGH : MFX_PROFILE_AVC_BASELINE);
         codec.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
         codec.GopPicSize = cbr ? std::numeric_limits<mfxU16>::max() :
             static_cast<mfxU16>(std::clamp(config_.key_frame_interval, 1, 65535));
@@ -247,7 +249,7 @@ private:
 
         coding_ = {};
         coding_.Header = {MFX_EXTBUFF_CODING_OPTION, sizeof(coding_)};
-        coding_.CAVLC = cbr ? MFX_CODINGOPTION_OFF : MFX_CODINGOPTION_ON;
+        coding_.CAVLC = high_profile ? MFX_CODINGOPTION_OFF : MFX_CODINGOPTION_ON;
         coding_.MaxDecFrameBuffering = 1;
         coding2_ = {};
         coding2_.Header = {MFX_EXTBUFF_CODING_OPTION2, sizeof(coding2_)};

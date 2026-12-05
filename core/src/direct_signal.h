@@ -32,20 +32,22 @@ struct LanPeer {
 class DirectSignalServer final : public ISignalTransport {
 public:
     DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address, std::uint16_t port,
-        std::wstring access_code, std::uint16_t discovery_port = kLanDiscoveryPort);
+        std::wstring access_code, std::uint16_t discovery_port = kLanDiscoveryPort, bool browser_enabled = false);
     ~DirectSignalServer() override;
 
     void Send(std::string kind, std::string payload = {}) override;
     void EndSession() noexcept override { end_session_.store(true); }
+    std::uint16_t BrowserPort() const noexcept { return browser_port_.load(); }
 
 private:
     void Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port, std::wstring access_code,
-        std::uint16_t discovery_port);
+        std::uint16_t discovery_port, bool browser_enabled);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;
     std::deque<std::pair<std::string, std::string>> pending_;
     std::atomic_bool end_session_{};
+    std::atomic_uint16_t browser_port_{};
     std::jthread worker_;
 };
 

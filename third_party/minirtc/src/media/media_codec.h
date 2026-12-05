@@ -71,6 +71,7 @@ class MediaCodecConfig {
   ~MediaCodecConfig() {}
 
   bool audio_fec_enabled = false;
+  bool h264_constrained_baseline = false;
   int init_width;
   int init_height;
   int init_bitrate;

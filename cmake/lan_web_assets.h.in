@@ -1,0 +1,14 @@
+#pragma once
+
+inline constexpr unsigned char lan_index[] = {
+@lan_index@
+};
+inline constexpr unsigned char lan_css[] = {
+@lan_css@
+};
+inline constexpr unsigned char lan_js[] = {
+@lan_js@
+};
+inline constexpr unsigned char lan_auth_js[] = {
+@lan_auth_js@
+};

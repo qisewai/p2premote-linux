@@ -45,6 +45,9 @@ class Stream {
   std::mutex audio_encode_mutex_;
   std::mutex video_admission_mutex_;
   VideoFrameCadence video_frame_cadence_;
+  int source_width_ = 0;
+  int source_height_ = 0;
+  std::atomic_uint64_t video_generation_{0};
   uint64_t audio_sample_count_ = 0;
 };
 
@@ -95,7 +98,11 @@ class DataChannelTransport
                      std::shared_ptr<::rtc::DataChannel> stream);
 
   int CreateCodecs(std::shared_ptr<SystemClock> clock,
-                   rtp::PAYLOAD_TYPE video_pt, bool hardware_acceleration);
+                   rtp::PAYLOAD_TYPE video_pt, bool hardware_acceleration,
+                   void* windows_d3d11_device = nullptr);
+  int UpdateVideoSettings(VideoQuality quality, int frame_rate,
+                          VideoDegradationPreference preference);
+  int UpdateVideoBitrateLimit(int max_bitrate_bps);
 
  public:
   void setState(State state) { state_ = state; }
@@ -110,6 +117,8 @@ class DataChannelTransport
   int CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
                          bool hardware_acceleration,
                          VideoCodecType codec_type);
+  int ReconfigureVideo(std::optional<int> frame_rate,
+                       std::optional<int> max_bitrate_bps);
 
  private:
   std::unordered_map<std::string, std::shared_ptr<Stream>> video_streams_;
@@ -131,6 +140,8 @@ class DataChannelTransport
   bool video_codec_inited_;
   bool audio_codec_inited_;
   bool hardware_acceleration_;
+  VideoCodecType video_codec_type_ = VideoCodecType::H264;
+  void* windows_d3d11_device_ = nullptr;
 
   uint32_t rtpStartTimestamp = 0;
 

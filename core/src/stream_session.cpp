@@ -111,6 +111,9 @@ struct ActiveStream {
     bool remote_mic_fallback{true};
     std::unique_ptr<DesktopInput> desktop;
     std::shared_ptr<WinDesktopChannel> console_frames;
+    std::shared_ptr<Nv12Frame> browser_frame;
+    ULONGLONG browser_refresh_at{};
+    bool browser_viewer{};
     winrt::com_ptr<ID3D11Device> device;
     std::unique_ptr<IVideoCapturer> capture;
     std::unique_ptr<CapturePixels> pixels;
@@ -247,7 +250,8 @@ struct StreamSession::Impl {
         if (stream.capture && stream.rtc) stream.rtc->PauseVideo();
         stream.capture.reset();
         try {
-            stream.capture = StartDesktopDuplication(stream.monitor, stream.device.get(), capture_cursor);
+            stream.capture = StartDesktopDuplication(stream.monitor, stream.device.get(),
+                capture_cursor && !stream.browser_viewer);
             stream.dxgi_source_error = stream.dxgi_open_error = S_OK;
             stream.capture_pacing = DesktopCapturePacing::ForDisplay(
                 stream.monitor, static_cast<unsigned>(stream.requested_frame_rate));
@@ -367,6 +371,18 @@ void StreamSession::UseConsoleCapture() {
     impl_->console_capture = true;
 }
 
+void StreamSession::EnableLanBrowser(bool enabled) {
+    if (!impl_->host || !impl_->connection.lan_direct || impl_->active) {
+        throw std::logic_error("浏览器访问只能在启动局域网被控前配置");
+    }
+    impl_->connection.lan_browser_enabled = enabled;
+}
+
+std::uint16_t StreamSession::LanBrowserPort() const noexcept {
+    const auto* server = impl_->active ? dynamic_cast<const DirectSignalServer*>(impl_->active->signal.get()) : nullptr;
+    return server ? server->BrowserPort() : 0;
+}
+
 const wchar_t* StreamSession::AttachConsoleCapture() {
     auto* active = impl_->active.get();
     if (!active || !active->console_capture || impl_->state != StreamState::streaming ||
@@ -399,6 +415,7 @@ void StreamSession::DetachConsoleCapture() {
             active->rtc->SetAudioSendPaused(true);
         }
         active->console_frames.reset();
+        active->browser_frame.reset();
         active->console_frame_submitted = false;
         impl_->detail = active->SharingStatus();
     }
@@ -411,7 +428,8 @@ void StreamSession::UpdateConsoleOptions() {
     if (!input) active.events->SetDesktopInput(nullptr);
     const bool available = impl_->state == StreamState::streaming && !active.transport_close_deadline;
     if (active.console_frames->SetOptions({input, available && active.remote_speaker_enabled,
-            input && active.remote_mic_enabled, active.remote_mic_fallback, input && active.cursor_requested}) && input) {
+            input && active.remote_mic_enabled, active.remote_mic_fallback,
+            active.browser_viewer || (input && active.cursor_requested)}) && input) {
         active.events->SetDesktopInput(active.console_frames.get());
     }
 }
@@ -434,7 +452,7 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
     if (connection.lan_direct) {
         if (impl_->host) {
             active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
-                connection.lan_port, connection.lan_access_code);
+                connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled);
         } else {
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
                 connection.lan_port, connection.lan_access_code);
@@ -491,7 +509,7 @@ void StreamSession::Approve(StreamInputMode input) {
         }
     }
     active.rtc = std::make_unique<MiniRtcCall>(true, active.events, impl_->connection, allow_input,
-        impl_->stats.target_fps, active.device.get());
+        impl_->stats.target_fps, active.device.get(), nullptr, false, active.browser_viewer);
     active.signal->Send("accept", allow_input ? "control" : "view");
 }
 
@@ -758,12 +776,15 @@ void StreamSession::ProcessEvents() {
                 }
                 if (impl_->connection.auto_control) impl_->detail += L" · 自动允许整桌面控制";
             } else if (impl_->host && impl_->state == StreamState::waiting &&
-                (event.name == "request" || event.name == "request_diagnostics")) {
+                (event.name == "request" || event.name == "request_diagnostics" ||
+                    (impl_->connection.lan_browser_enabled && event.name == "request_browser"))) {
                 if (event.name == "request_diagnostics") {
                     active.signal->Send("reject", {});
                     break;
                 }
                 active.diagnostics = false;
+                active.browser_viewer = event.name == "request_browser";
+                if (active.browser_viewer) active.remote_speaker_enabled = false;
                 impl_->state = StreamState::approval;
                 if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
                 else impl_->detail = L"收到同账号设备连接请求，请确认授权";
@@ -818,7 +839,7 @@ void StreamSession::ProcessEvents() {
                     // Reset the display idle timer now, then keep the display on for the session.
                     SetThreadExecutionState(ES_DISPLAY_REQUIRED);
                     active.previous_execution_state = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
-                    if (!impl_->StartCapture(active, true)) {
+                    if (!impl_->StartCapture(active, !active.browser_viewer)) {
                         DisplayChanged();
                     }
                 } else if (!impl_->host) {
@@ -1267,6 +1288,8 @@ void StreamSession::Capture() {
     auto& active = *impl_->active;
     if (active.console_frames) {
         if (active.transport_close_deadline) return;
+        const auto refresh_interval = 2000 / std::max(1u, static_cast<unsigned>(active.requested_frame_rate));
+        const auto tick = GetTickCount64();
         if (const auto frame = active.console_frames->TakeLatest()) {
             auto& stats = impl_->stats;
             ++stats.captured;
@@ -1277,16 +1300,24 @@ void StreamSession::Capture() {
             impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
             stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.submitted);
             active.rtc->Submit(*frame->pixels, frame->capture_qpc);
+            if (active.browser_viewer) {
+                active.browser_frame = frame->pixels;
+                active.browser_refresh_at = tick + refresh_interval;
+            }
             active.console_frame_submitted = true;
             impl_->detail = active.SharingStatus();
         } else if (active.console_frame_submitted && active.console_frames->IsFrameCleared()) {
             active.rtc->PauseVideo();
+            active.browser_frame.reset();
             active.console_frame_submitted = false;
             impl_->detail = active.SharingStatus();
+        } else if (active.browser_frame && tick >= active.browser_refresh_at) {
+            active.rtc->Submit(*active.browser_frame, QpcNow());
+            active.browser_refresh_at = tick + refresh_interval;
         }
         const auto updates = active.console_frames->TakeUpdates();
         for (const auto& pcm : updates.speaker) active.rtc->SendAudio(pcm.data(), pcm.size(), "desktop_audio");
-        if (!updates.cursor.empty()) active.rtc->SendCursor(updates.cursor);
+        if (!active.browser_viewer && !updates.cursor.empty()) active.rtc->SendCursor(updates.cursor);
         return;
     }
     if (!active.capture) return;

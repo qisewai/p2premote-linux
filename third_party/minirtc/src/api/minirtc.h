@@ -23,7 +23,9 @@
  * callback duration; copy data or retain a native frame before asynchronous use.
  */
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && defined(MINIRTC_DLL_IMPORT)
+#define MINIRTC_API __declspec(dllimport)
+#elif defined(_MSC_VER)
 #define MINIRTC_API __declspec(dllexport)
 #elif defined(__GNUC__)
 #define MINIRTC_API __attribute__((visibility("default")))

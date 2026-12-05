@@ -93,6 +93,8 @@ public:
 
     bool InputReady() const noexcept;
     bool DesktopControl() const noexcept;
+    void EnableLanBrowser(bool enabled);
+    std::uint16_t LanBrowserPort() const noexcept;
     bool SubmitInput(InputPacket input);
     bool HasPluginMenu() const;
     std::vector<PluginMenuItem> PluginMenu() const;

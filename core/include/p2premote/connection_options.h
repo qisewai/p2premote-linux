@@ -26,6 +26,7 @@ struct ConnectionOptions {
     bool auto_control{};
     bool diagnostics{};
     bool lan_direct{};
+    bool lan_browser_enabled{};
     std::wstring lan_host;
     std::uint16_t lan_port{27887};
     std::wstring lan_access_code;

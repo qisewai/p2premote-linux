@@ -1,5 +1,6 @@
 #include "datachannel_transport.h"
 
+#include <algorithm>
 #include <vector>
 
 #include "log.h"
@@ -67,6 +68,8 @@ void DataChannelTransport::SetVideoConfig(
   media_config_.max_frame_rate = video_frame_rate == 30 ? 30 : 60;
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference = video_degradation_preference;
+  // The H.264 WebRTC track advertises Constrained Baseline.
+  media_config_.h264_constrained_baseline = true;
   resolution_adapter_ = std::make_unique<ResolutionAdapter>(
       video_quality, media_config_.max_frame_rate, video_content_type,
       video_degradation_preference);
@@ -80,16 +83,15 @@ void DataChannelTransport::Shutdown() {
 
   if (task_queue_encode_) {
     task_queue_encode_->Stop();
-    task_queue_encode_.reset();
   }
   if (task_queue_decode_) {
     task_queue_decode_->Stop();
-    task_queue_decode_.reset();
   }
 }
 
 int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                          const std::string& stream_id) {
+  if (shutdown_.load()) return -1;
   const MiniRtcNativeVideoFrame* native_frame =
       GetNativeVideoFrameInput(video_frame);
   size_t required_cpu_size = 0;
@@ -106,6 +108,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   std::shared_ptr<Stream> stream;
   std::shared_ptr<MediaCodec> codec;
   std::shared_ptr<::rtc::Track> track;
+  uint64_t generation = 0;
 
   {
     std::shared_lock lock(video_streams_mutex_);
@@ -123,6 +126,13 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     codec = stream->codec_;
     track = stream->track_;
+    generation = stream->video_generation_.load();
+    if (task_queue_encode_->PendingTasks() > 0) return 0;
+    std::lock_guard admission_lock(stream->video_admission_mutex_);
+    if (!stream->video_frame_cadence_.Accept(clock_->CurrentTimeUs(),
+                                             media_config_.max_frame_rate)) return 0;
+    stream->source_width_ = video_frame->width;
+    stream->source_height_ = video_frame->height;
   }
 
   if (!codec) {
@@ -133,23 +143,6 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     LOG_ERROR("[{}] Track not found", stream_id);
     return -1;
   }
-  if (!task_queue_encode_) {
-    LOG_ERROR("Encoder task queue not init");
-    return -1;
-  }
-  // Native capture is shared at 60 fps. Preserve the configured frame rate
-  // for browser connections too, even though they do not expose live settings.
-  {
-    std::lock_guard lock(stream->video_admission_mutex_);
-    if (!stream->video_frame_cadence_.Accept(clock_->CurrentTimeUs(),
-                                            media_config_.max_frame_rate)) {
-      return 0;
-    }
-  }
-  if (task_queue_encode_->PendingTasks() > 0) {
-    return 0;
-  }
-
   RawFrame raw_frame = native_frame
                            ? RawFrame(*native_frame)
                            : RawFrame(reinterpret_cast<const uint8_t*>(
@@ -173,13 +166,16 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
   std::weak_ptr<DataChannelTransport> weak_self = shared_from_this();
   std::weak_ptr<::rtc::Track> weak_track = track;
+  std::weak_ptr<Stream> weak_stream = stream;
   const bool should_force_i_frame = force_i_frame || force_stream_i_frame;
 
-  task_queue_encode_->PostTask([weak_self, weak_track, codec,
+  task_queue_encode_->PostTask([weak_self, weak_track, weak_stream, codec, generation,
                                 raw_frame = std::move(raw_frame),
                                 stream_id, should_force_i_frame]() mutable {
     auto self = weak_self.lock();
-    if (!self) return -1;
+    auto stream = weak_stream.lock();
+    if (!self || self->shutdown_.load() || !stream ||
+        stream->video_generation_.load() != generation) return -1;
 
     auto track_ptr = weak_track.lock();
     if (!track_ptr || track_ptr->isClosed()) {
@@ -209,10 +205,12 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     codec->Encode(
         std::move(raw_frame),
-        [weak_self, track_shared,
+        [weak_self, track_shared, weak_stream, generation,
          stream_id](const EncodedFrame& encoded_frame) -> int {
           auto self_track = weak_self.lock();
-          if (!self_track) return -1;
+          auto stream = weak_stream.lock();
+          if (!self_track || self_track->shutdown_.load() || !stream ||
+              stream->video_generation_.load() != generation) return -1;
 
           if (!track_shared || !track_shared->isOpen()) {
             LOG_WARN("[{}] Track closed, drop encoded frame size {}", stream_id,
@@ -363,12 +361,14 @@ void DataChannelTransport::AddDataStream(
 
 int DataChannelTransport::CreateCodecs(std::shared_ptr<SystemClock> clock,
                                        rtp::PAYLOAD_TYPE video_pt,
-                                       bool hardware_acceleration) {
+                                       bool hardware_acceleration,
+                                       void* windows_d3d11_device) {
   if (video_codec_inited_) {
     return 0;
   }
 
   hardware_acceleration_ = hardware_acceleration;
+  windows_d3d11_device_ = windows_d3d11_device;
 
   int ret = -1;
 
@@ -391,13 +391,16 @@ int DataChannelTransport::CreateCodecs(std::shared_ptr<SystemClock> clock,
           "Hardware accelerated codec not available, use default software "
           "codec");
     }
+    hardware_acceleration_ = use_hardware;
     ret = CreateStreamCodecs(clock, use_hardware, VideoCodecType::H264);
 #else
+    hardware_acceleration_ = false;
     ret = CreateStreamCodecs(clock, false, VideoCodecType::H264);
 #endif
   }
 
   if (ret == 0) {
+    video_codec_type_ = video_pt == rtp::PAYLOAD_TYPE::AV1 ? VideoCodecType::AV1 : VideoCodecType::H264;
     video_codec_inited_ = true;
   }
 
@@ -420,7 +423,8 @@ int DataChannelTransport::CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
 
       if (!stream->codec_) {
         stream->codec_ = VideoEncoderFactory::CreateInitializedVideoEncoder(
-            clock, media_config_, hardware_acceleration, codec_type);
+            clock, media_config_, hardware_acceleration, codec_type,
+            windows_d3d11_device_);
         if (!stream->codec_) {
           LOG_ERROR("Create and initialize encoder for [{}] failed", stream_id);
           return -1;
@@ -458,6 +462,61 @@ int DataChannelTransport::CreateStreamCodecs(std::shared_ptr<SystemClock> clock,
     }
   }
 
+  return 0;
+}
+
+int DataChannelTransport::UpdateVideoSettings(
+    VideoQuality quality, int frame_rate, VideoDegradationPreference preference) {
+  if (quality != QualityHigh || (frame_rate != 30 && frame_rate != 60) ||
+      preference != VideoDegradationPreference::MaintainResolution) return -1;
+  return ReconfigureVideo(frame_rate, std::nullopt);
+}
+
+int DataChannelTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+  if (max_bitrate_bps < 0 || max_bitrate_bps > 100'000'000) return -1;
+  return ReconfigureVideo(std::nullopt, max_bitrate_bps);
+}
+
+int DataChannelTransport::ReconfigureVideo(std::optional<int> frame_rate,
+                                           std::optional<int> max_bitrate_bps) {
+  // Discard queued work from replaced encoders. Release those encoders after
+  // unlocking so an encoder draining its callbacks cannot hold up admission.
+  std::vector<std::pair<std::shared_ptr<Stream>, std::shared_ptr<MediaCodec>>> replacements;
+  std::unique_lock lock(video_streams_mutex_);
+  if (shutdown_.load() || !video_codec_inited_ || video_streams_.empty()) return -1;
+  auto config = media_config_;
+  if (frame_rate) config.max_frame_rate = *frame_rate;
+  if (max_bitrate_bps) {
+    config.max_bitrate = *max_bitrate_bps > 0 ? *max_bitrate_bps : kDefaultMaxEncoderBitrateBps;
+    config.init_bitrate = *max_bitrate_bps > 0 ? config.max_bitrate : MINIRTC_INIT_BITRATE;
+    config.min_bitrate = std::min(MINIRTC_MIN_BITRATE, config.max_bitrate);
+  }
+  if (config.max_frame_rate == media_config_.max_frame_rate &&
+      config.init_bitrate == media_config_.init_bitrate &&
+      config.max_bitrate == media_config_.max_bitrate) return 0;
+
+  for (const auto& [name, stream] : video_streams_) {
+    if (!stream || !stream->codec_) return -1;
+    auto stream_config = config;
+    if (stream->source_width_ > 0 && stream->source_height_ > 0) {
+      stream_config.init_width = stream->source_width_;
+      stream_config.init_height = stream->source_height_;
+    }
+    auto codec = VideoEncoderFactory::CreateInitializedVideoEncoder(
+        clock_, stream_config, hardware_acceleration_, video_codec_type_, windows_d3d11_device_);
+    if (!codec) {
+      LOG_ERROR("Live video settings: encoder creation failed for [{}]", name);
+      return -1;
+    }
+    codec->ForceIdr();
+    replacements.emplace_back(stream, std::move(codec));
+  }
+  for (auto& [stream, codec] : replacements) {
+    ++stream->video_generation_;
+    std::swap(stream->codec_, codec);
+    stream->video_frame_cadence_ = {};
+  }
+  media_config_ = config;
   return 0;
 }
 

@@ -116,6 +116,9 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
             info.lan_port = (port >= 1 && port <= 65535)
                 ? static_cast<std::uint16_t>(port) : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
             info.lan_state = obj.value(QStringLiteral("lan_state")).toInt();
+            info.lan_browser_enabled = obj.value(QStringLiteral("lan_browser_enabled")).toBool();
+            const auto browser_port = obj.value(QStringLiteral("lan_browser_port")).toInt();
+            if (browser_port > 0 && browser_port <= 65535) info.lan_browser_port = static_cast<std::uint16_t>(browser_port);
             info.lan_desktop_control = obj.value(QStringLiteral("lan_desktop_control")).toBool();
             info.unattended = obj.value(QStringLiteral("unattended")).toBool();
             info.monitor_index = obj.value(QStringLiteral("monitor_index")).toInt();
@@ -136,6 +139,7 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     QJsonObject obj;
     switch (update) {
     case HostConfigUpdate::lan: obj.insert(QStringLiteral("update"), QStringLiteral("lan")); break;
+    case HostConfigUpdate::browser: obj.insert(QStringLiteral("update"), QStringLiteral("browser")); break;
     case HostConfigUpdate::cloud: obj.insert(QStringLiteral("update"), QStringLiteral("cloud")); break;
     case HostConfigUpdate::monitor: obj.insert(QStringLiteral("update"), QStringLiteral("monitor")); break;
     case HostConfigUpdate::install:
@@ -156,6 +160,7 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
         obj.insert(QStringLiteral("relay_only"), config.relay_only);
     }
     obj.insert(QStringLiteral("lan_enabled"), config.lan_enabled);
+    obj.insert(QStringLiteral("lan_browser_enabled"), config.lan_browser_enabled);
     obj.insert(QStringLiteral("lan_port"), static_cast<int>(config.lan_port ? config.lan_port : P2P_LAN_DEFAULT_PORT));
     if (config.lan_enabled && !config.lan_access_code.empty()) {
         obj.insert(QStringLiteral("lan_access_code"), QString::fromStdWString(config.lan_access_code));
@@ -206,6 +211,7 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
     case HostConfigUpdate::upgrade:
         return runElevatedAndWait(serviceExePath(), L"--upgrade", error);
     case HostConfigUpdate::lan:
+    case HostConfigUpdate::browser:
     case HostConfigUpdate::monitor:
         return installHostService(config, update, error);
     }

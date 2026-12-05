@@ -2,17 +2,26 @@ target("p2premote_minirtc_probe")
     set_kind("binary")
     set_default(false)
     set_targetdir(os.getenv("P2PREMOTE_MINIRTC_PROBE_OUTPUT") or "$(buildir)/probe")
-    add_deps("minirtc")
+    add_deps("p2premote_minirtc")
     set_languages("c++20")
-    add_defines("NOMINMAX", "UNICODE", "_UNICODE")
+    add_defines("NOMINMAX", "UNICODE", "_UNICODE", "MINIRTC_DLL_IMPORT")
     add_syslinks("winmm", "user32", "gdi32", "d3d11", "dxgi", "dxguid", "mfplat", "mf", "mfuuid", "wmcodecdspuuid", "ole32", "oleaut32", "windowsapp")
     add_packages("libyuv")
     add_files(path.join(os.scriptdir(), "main.cpp"), path.join(os.scriptdir(), "desktop_probe.cpp"))
     local repo = path.absolute(path.join(os.scriptdir(), "../.."))
     add_files(path.join(repo, "core/src/desktop_input.cpp"), path.join(repo, "core/src/latency_trace.cpp"),
               path.join(repo, "proto/input_protocol.cpp"))
+    add_files(path.join(repo, "core/src/dxgi_capturer.cpp"), path.join(repo, "core/src/capture_pixels.cpp"),
+              path.join(repo, "core/src/d3d11_video.cpp"), path.join(repo, "core/src/d3d11_preview.cpp"))
+    add_syslinks("d3dcompiler")
     add_includedirs(path.join(os.projectdir(), "src/api"), path.join(repo, "core/src"),
                     path.join(repo, "core/include"), path.join(repo, "proto/include"))
+    after_build(function (target)
+        local runtime = target:dep("p2premote_minirtc"):targetfile()
+        if path.directory(runtime) ~= target:targetdir() then
+            os.cp(runtime, target:targetdir())
+        end
+    end)
 target_end()
 
 target("p2premote_qsv_probe")

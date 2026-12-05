@@ -299,7 +299,7 @@ int main(int argc, char** argv) {
         if (browser || workload == "desktop" || workload == "desktop-check") {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             desktop = std::make_unique<desktop_probe::DesktopProbe>(host,
-                workload == "desktop-check" || workload == "browser-check");
+                workload == "desktop-check" || workload == "browser-check", browser);
             state.desktop = desktop.get();
         }
         Params params{};
@@ -315,8 +315,12 @@ int main(int argc, char** argv) {
         params.on_receive_data_buffer = Receive;
         const bool video = desktop || state.quality_check;
         if (video) {
-            p2premote::ConfigureMiniRtcDesktopVideo(params, state.quality_check ? 60 : 30);
+            p2premote::ConfigureMiniRtcDesktopVideo(params, state.quality_check || browser ? 60 : 30);
             params.on_receive_video_frame = ReceiveVideo;
+            if (browser) {
+                params.hardware_acceleration = true;
+                params.windows_d3d11_device = desktop->CaptureDevice();
+            }
         }
         const auto destroy = [](PeerPtr* peer) { DestroyPeer(&peer); };
         const std::unique_ptr<PeerPtr, decltype(destroy)> peer(CreatePeer(&params), destroy);

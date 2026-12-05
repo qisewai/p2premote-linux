@@ -13,9 +13,10 @@ inline constexpr char input_stream[] = "probe_input";
 
 class DesktopProbe {
 public:
-    DesktopProbe(bool host, bool check);
+    DesktopProbe(bool host, bool check, bool browser);
     ~DesktopProbe();
 
+    void* CaptureDevice() const noexcept;
     void ReceiveInput(const char* data, size_t size);
     void ReceiveVideo(const MiniRtcVideoFrame& frame);
     bool Run(PeerPtr* peer, std::chrono::seconds duration, const std::function<bool()>& ended);

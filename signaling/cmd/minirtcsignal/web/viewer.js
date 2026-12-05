@@ -8,16 +8,39 @@ const start = document.querySelector("#start");
 const sessionTools = document.querySelector("#session-tools");
 const toolbarControls = document.querySelector("#toolbar-controls");
 const toolbarToggle = document.querySelector("#toolbar-toggle");
+const controlCenter = document.querySelector("#control-center");
+const qualityPanel = document.querySelector("#quality-panel");
+const qualityControls = document.querySelector("#quality-controls");
+const qualityMode = document.querySelector("#quality-mode");
+const customQuality = document.querySelector("#custom-quality");
+const customBitrate = document.querySelector("#custom-bitrate");
+const customValue = document.querySelector("#custom-bitrate-value");
+const frameRate = document.querySelector("#frame-rate");
+const videoColor = document.querySelector("#video-color");
+const qualityStatus = document.querySelector("#quality-status");
 const fullscreen = document.querySelector("#fullscreen");
 const disconnect = document.querySelector("#disconnect");
 const network = document.querySelector("#network");
 const status = document.querySelector("#status");
+const serviceHosted = typeof lanAccessProof === "function";
+if (serviceHosted) {
+    codeField.minLength = 6;
+    codeField.maxLength = 32;
+}
 
 const host = "host";
 const viewer = "viewer-web";
 const input = Object.freeze({
     move: 1, press: 2, release: 3, wheel: 4, keyDown: 5, keyUp: 6, reset: 7, heartbeat: 8,
 });
+
+// The desktop media protocol in proto/input_protocol.cpp uses little-endian fields.
+const mediaVersion = 5;
+const mediaKind = { capabilities: 1, request: 2, reply: 3 };
+const maxDimension = 4096;
+const maxPixels = 4096 * 2160;
+const bitratePresets = { automatic: 30, original: 30, ultra: 14, high: 8 };
+const defaultQuality = { mode: "automatic", mbps: 14, fps: 60, color: 1 };
 
 // The native input protocol uses Windows set-1 scan codes.
 const keys = {
@@ -68,6 +91,7 @@ function stop(session, reason) {
     sendInput(input.reset);
     active = undefined;
     clearTimeout(session.timeout);
+    clearTimeout(session.mediaPending?.timer);
     clearInterval(session.heartbeat);
     clearInterval(session.stats);
     signal(session, "disconnect_peer");
@@ -76,6 +100,7 @@ function stop(session, reason) {
     desktop.srcObject = null;
     desktop.hidden = true;
     sessionTools.hidden = true;
+    setQualityPanelOpen(false);
     if (document.fullscreenElement === workspace) document.exitFullscreen().catch(() => {});
     form.hidden = false;
     start.disabled = false;
@@ -88,6 +113,112 @@ function setToolbarExpanded(expanded) {
     toolbarToggle.setAttribute("aria-expanded", String(expanded));
     toolbarToggle.setAttribute("aria-label", label);
     toolbarToggle.title = label;
+    if (!expanded) setQualityPanelOpen(false);
+}
+
+function setQualityPanelOpen(open) {
+    qualityPanel.hidden = !open;
+    controlCenter.setAttribute("aria-expanded", String(open));
+}
+
+function sendMediaCapabilities(session) {
+    const codecs = RTCRtpReceiver.getCapabilities("video")?.codecs ?? [];
+    session.acceptsH264 = codecs.some(codec => codec.mimeType.toLowerCase() === "video/h264");
+    const count = Number(session.acceptsH264);
+    const packet = new DataView(new ArrayBuffer(8 + count * 10));
+    packet.setUint8(0, mediaVersion);
+    packet.setUint8(1, mediaKind.capabilities);
+    packet.setUint8(2, count);
+    if (count) {
+        packet.setUint8(8, 1); // H.264 SDR 4:2:0
+        packet.setUint8(9, 60);
+        packet.setUint16(10, maxDimension, true);
+        packet.setUint16(12, maxDimension, true);
+        packet.setUint32(14, maxPixels, true);
+    }
+    session.control.send(packet.buffer);
+}
+
+function renderMediaSettings(session) {
+    const desired = session.mediaPending?.desired ?? session.mediaApplied ?? defaultQuality;
+    const supported = session.mediaFps ?? new Set();
+    qualityControls.disabled = !supported.size || Boolean(session.mediaPending);
+    qualityMode.value = desired.mode;
+    frameRate.value = String(desired.fps);
+    videoColor.value = String(desired.color);
+    customBitrate.value = desired.mbps;
+    customValue.value = desired.mbps + " Mbps";
+    customQuality.hidden = desired.mode !== "custom";
+    for (const option of frameRate.options) option.disabled = !supported.has(Number(option.value));
+    videoColor.options[0].disabled = !supported.size;
+}
+
+function requestMediaSettings(session, desired) {
+    if (session.control?.readyState !== "open" || session.mediaPending ||
+        !session.mediaFps?.has(desired.fps) || desired.color !== 1) return;
+    const bitrate = 1_000_000 * (desired.mode === "custom" ? desired.mbps : bitratePresets[desired.mode]);
+    const sequence = ++session.mediaSequence;
+    const packet = new DataView(new ArrayBuffer(12));
+    packet.setUint8(0, mediaVersion);
+    packet.setUint8(1, mediaKind.request);
+    packet.setUint8(2, desired.fps);
+    packet.setUint8(3, desired.color);
+    packet.setUint32(4, sequence, true);
+    packet.setUint32(8, bitrate, true);
+    const timer = setTimeout(() => {
+        if (active !== session || session.mediaPending?.sequence !== sequence) return;
+        session.mediaPending = undefined;
+        qualityStatus.textContent = "被控端未确认画质设置。";
+        renderMediaSettings(session);
+    }, 3500);
+    session.mediaPending = { desired, bitrate, sequence, timer };
+    qualityStatus.textContent = "正在应用…";
+    renderMediaSettings(session);
+    session.control.send(packet.buffer);
+}
+
+function receiveMediaSettings(session, buffer) {
+    if (active !== session || !(buffer instanceof ArrayBuffer) || buffer.byteLength < 8) return;
+    const packet = new DataView(buffer);
+    if (packet.getUint8(0) !== mediaVersion) return;
+    const kind = packet.getUint8(1);
+    if (kind === mediaKind.capabilities) {
+        const count = packet.getUint8(2);
+        const width = packet.getUint16(4, true);
+        const height = packet.getUint16(6, true);
+        if (count > 8 || packet.getUint8(3) !== 0 || buffer.byteLength !== 8 + count * 10) return;
+        const supported = new Set();
+        if (session.acceptsH264 && width && height &&
+            width <= maxDimension && height <= maxDimension && width * height <= maxPixels) {
+            for (let offset = 8; offset < buffer.byteLength; offset += 10) {
+                if (packet.getUint8(offset) !== 1 || width > packet.getUint16(offset + 2, true) ||
+                    height > packet.getUint16(offset + 4, true) || width * height > packet.getUint32(offset + 6, true)) continue;
+                const fps = packet.getUint8(offset + 1);
+                if (fps >= 30) supported.add(30);
+                if (fps >= 60) supported.add(60);
+            }
+        }
+        session.mediaFps = supported;
+        if (supported.size && !session.initialMediaRequested) {
+            session.initialMediaRequested = true;
+            requestMediaSettings(session, { ...defaultQuality, fps: supported.has(60) ? 60 : 30 });
+        } else {
+            renderMediaSettings(session);
+        }
+        return;
+    }
+    const pending = session.mediaPending;
+    if (kind !== mediaKind.reply || buffer.byteLength !== 12 || !pending ||
+        packet.getUint32(4, true) !== pending.sequence) return;
+    const bitrate = packet.getUint32(8, true);
+    if (packet.getUint8(2) !== pending.desired.fps || packet.getUint8(3) !== pending.desired.color ||
+        (bitrate && bitrate !== pending.bitrate)) return;
+    clearTimeout(pending.timer);
+    session.mediaPending = undefined;
+    if (bitrate) session.mediaApplied = pending.desired;
+    qualityStatus.textContent = bitrate ? `${bitrate / 1_000_000} Mbps 上限 · ${pending.desired.fps} 帧` :
+        "被控端未能应用画质设置。";
+    renderMediaSettings(session);
 }
 
 function startDesktop(session) {
@@ -97,6 +228,7 @@ function startDesktop(session) {
     desktop.hidden = false;
     network.textContent = "已连接";
     setToolbarExpanded(true);
+    renderMediaSettings(session);
     sessionTools.hidden = false;
     status.textContent = "";
 }
@@ -123,6 +255,24 @@ async function refreshStats(session) {
 async function receiveSignal(session, message) {
     if (active !== session) return;
     switch (message.type) {
+    case "challenge": {
+        if (!serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
+        const proof = lanAccessProof(session.code, message.nonce);
+        session.code = "";
+        session.hostProof = proof.host;
+        session.socket.send(JSON.stringify({ type: "auth", nonce: proof.nonce, hmac: proof.viewer }));
+        break;
+    }
+    case "accepted":
+        if (!session.hostProof || message.hmac !== session.hostProof || message.payload !== "control") {
+            throw new Error("无法确认被控端授权。");
+        }
+        session.hostProof = "";
+        status.textContent = "正在连接被控端…";
+        signal(session, "join_transmission");
+        break;
+    case "error":
+        throw new Error(message.payload === "被控码错误" ? "验证码无效。" : (message.payload || "被控端拒绝连接。"));
     case "login":
         if (message.status !== "success") throw new Error("验证码无效，或已有主控连接。");
         status.textContent = "正在连接被控端…";
@@ -146,6 +296,7 @@ async function receiveSignal(session, message) {
         break;
     }
     case "user_leave_transmission":
+    case "ended":
         stop(session, "被控端已结束会话。");
         break;
     }
@@ -154,20 +305,24 @@ async function receiveSignal(session, message) {
 form.addEventListener("submit", event => {
     event.preventDefault();
     if (active) return;
-    const code = codeField.value.trim().toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(code)) {
-        status.textContent = "请输入测试服务生成的 64 位验证码。";
+    const code = codeField.value.trim();
+    if (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code)) {
+        status.textContent = serviceHosted ? "请输入客户端中的 6～32 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
         return;
     }
     const peer = new RTCPeerConnection({ iceServers: [] });
     const socket = new WebSocket("ws://" + location.host + "/signal");
-    const session = { peer, socket, remoteCandidates: [], sequence: 0 };
+    const session = { peer, socket, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
+    if (serviceHosted) session.code = code;
     active = session;
+    qualityStatus.textContent = "正在确认画质能力…";
     codeField.value = "";
     start.disabled = true;
     status.textContent = "正在验证连接…";
     session.timeout = setTimeout(() => stop(session, "连接超时，请确认两台机器在同一局域网。"), 25000);
-    socket.onopen = () => signal(session, "login", { user_id: viewer + "@" + code, ice_config_version: 1 });
+    if (!serviceHosted) {
+        socket.onopen = () => signal(session, "login", { user_id: viewer + "@" + code.toLowerCase(), ice_config_version: 1 });
+    }
     let receiving = Promise.resolve();
     socket.onmessage = event => {
         receiving = receiving.then(() => receiveSignal(session, JSON.parse(event.data)))
@@ -188,7 +343,13 @@ form.addEventListener("submit", event => {
     peer.ondatachannel = ({ channel }) => {
         if (channel.label !== "ping-pong" || session.control) return;
         session.control = channel;
-        channel.onopen = () => startDesktop(session);
+        channel.binaryType = "arraybuffer";
+        channel.onmessage = ({ data }) => receiveMediaSettings(session, data);
+        channel.onopen = () => {
+            if (active !== session) return;
+            sendMediaCapabilities(session);
+            startDesktop(session);
+        };
         channel.onclose = () => stop(session, "键鼠通道已关闭。");
     };
     peer.ontrack = ({ track }) => {
@@ -203,6 +364,25 @@ form.addEventListener("submit", event => {
 desktop.addEventListener("playing", () => startDesktop(active));
 disconnect.addEventListener("click", () => stop(active, "已断开。"));
 toolbarToggle.addEventListener("click", () => setToolbarExpanded(toolbarControls.hidden));
+controlCenter.addEventListener("click", () => setQualityPanelOpen(qualityPanel.hidden));
+document.addEventListener("pointerdown", event => {
+    if (!qualityPanel.hidden && !sessionTools.contains(event.target)) setQualityPanelOpen(false);
+});
+qualityPanel.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    setQualityPanelOpen(false);
+    controlCenter.focus();
+});
+qualityControls.addEventListener("change", () => {
+    if (!active) return;
+    requestMediaSettings(active, {
+        mode: qualityMode.value,
+        mbps: Number(customBitrate.value),
+        fps: Number(frameRate.value),
+        color: Number(videoColor.value),
+    });
+});
+customBitrate.addEventListener("input", () => { customValue.value = customBitrate.value + " Mbps"; });
 
 fullscreen.hidden = !document.fullscreenEnabled;
 fullscreen.addEventListener("click", async () => {

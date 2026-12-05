@@ -21,11 +21,43 @@
         <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
             <div id="toolbar-controls" class="toolbar-controls">
                 <span id="network" aria-label="连接信息">已连接</span>
+                <button id="control-center" type="button" aria-controls="quality-panel"
+                        aria-expanded="false">控制中心</button>
                 <button id="fullscreen" type="button">全屏</button>
                 <button id="disconnect" type="button">断开</button>
             </div>
             <button id="toolbar-toggle" class="toolbar-toggle" type="button" aria-controls="toolbar-controls"
                     aria-expanded="true" aria-label="收起工具栏" title="收起工具栏"></button>
+            <section id="quality-panel" class="quality-panel" aria-label="画质" hidden>
+                <fieldset id="quality-controls" disabled>
+                    <legend>画质</legend>
+                    <label for="quality-mode">码率上限</label>
+                    <select id="quality-mode">
+                        <option value="automatic">自动</option>
+                        <option value="original">原画 30 Mbps</option>
+                        <option value="ultra">超清 14 Mbps</option>
+                        <option value="high">高清 8 Mbps</option>
+                        <option value="custom">自定义</option>
+                    </select>
+                    <div id="custom-quality" class="custom-quality" hidden>
+                        <label for="custom-bitrate">自定义上限</label>
+                        <output id="custom-bitrate-value" for="custom-bitrate">14 Mbps</output>
+                        <input id="custom-bitrate" type="range" min="2" max="30" value="14">
+                    </div>
+                    <label for="frame-rate">帧率</label>
+                    <select id="frame-rate">
+                        <option value="30">30 帧</option>
+                        <option value="60" selected>60 帧</option>
+                    </select>
+                    <label for="video-color">色彩</label>
+                    <select id="video-color">
+                        <option value="1">常规色彩</option>
+                        <option value="2" disabled>真彩</option>
+                        <option value="3" disabled>HDR</option>
+                    </select>
+                </fieldset>
+                <p id="quality-status" role="status"></p>
+            </section>
         </section>
     </main>
 </body>

@@ -1,6 +1,8 @@
 #include <p2premote/session_policy.h>
 
 #include "direct_signal.h"
+#include "lan_browser.h"
+#include "lan_socket_io.h"
 #include "winrt_apartment.h"
 
 #include "stream_events.h"
@@ -157,26 +159,6 @@ bool SetNonBlocking(SOCKET s, bool enabled) noexcept {
     return ioctlsocket(s, FIONBIO, &mode) == 0;
 }
 
-bool SendAll(SOCKET s, const char* data, std::size_t size, ULONGLONG timeout_ms = 3000) noexcept {
-    const auto deadline = GetTickCount64() + timeout_ms;
-    std::size_t sent_total = 0;
-    while (sent_total < size) {
-        const int sent = send(s, data + sent_total, static_cast<int>(size - sent_total), 0);
-        if (sent > 0) {
-            sent_total += static_cast<std::size_t>(sent);
-            continue;
-        }
-        const int err = WSAGetLastError();
-        if (err != WSAEWOULDBLOCK) return false;
-        const auto now = GetTickCount64();
-        if (now >= deadline) return false;
-        WSAPOLLFD fd{s, POLLOUT, 0};
-        const int wait = static_cast<int>(std::min<ULONGLONG>(deadline - now, 50));
-        if (WSAPoll(&fd, 1, wait) < 0) return false;
-    }
-    return true;
-}
-
 bool SendJsonFrame(SOCKET s, const JsonObject& obj) {
     const auto utf8 = winrt::to_string(obj.Stringify());
     if (utf8.size() > kMaxFrameBytes) return false;
@@ -185,19 +167,23 @@ bool SendJsonFrame(SOCKET s, const JsonObject& obj) {
     packet.resize(4 + utf8.size());
     std::memcpy(packet.data(), &len_be, 4);
     std::memcpy(packet.data() + 4, utf8.data(), utf8.size());
-    return SendAll(s, packet.data(), packet.size());
+    return SendAll(s, packet);
 }
 
-bool SendTypedFrame(SOCKET s, std::string_view type, std::string_view payload = {}) {
+JsonObject TypedMessage(std::string_view type, std::string_view payload) {
     JsonObject obj;
     obj.SetNamedValue(L"type", JsonValue::CreateStringValue(winrt::to_hstring(type)));
     obj.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
-    return SendJsonFrame(s, obj);
+    return obj;
+}
+
+bool SendTypedFrame(SOCKET s, std::string_view type, std::string_view payload = {}) {
+    return SendJsonFrame(s, TypedMessage(type, payload));
 }
 
 // MiniRTC emits signaling requests addressed to a peer. The receiving peer
 // expects the corresponding notification from the sender.
-std::string RelayMiniRtc(std::string_view payload, bool from_host) {
+std::string RelayMiniRtc(std::string_view payload, bool from_host, const wchar_t* viewer = L"viewer") {
     if (payload.size() > 64 * 1024) throw std::runtime_error("局域网媒体信令过长");
     const auto request = JsonObject::Parse(winrt::to_hstring(payload));
     const auto kind = request.GetNamedString(L"type", L"");
@@ -207,10 +193,10 @@ std::string RelayMiniRtc(std::string_view payload, bool from_host) {
     if (relay == LanMediaSignal::join) {
         notice.SetNamedValue(L"type", JsonValue::CreateStringValue(L"user_join_transmission"));
         notice.SetNamedValue(L"status", JsonValue::CreateStringValue(L"success"));
-        notice.SetNamedValue(L"user_id", JsonValue::CreateStringValue(L"viewer"));
+        notice.SetNamedValue(L"user_id", JsonValue::CreateStringValue(viewer));
     } else if (relay != LanMediaSignal::invalid) {
         notice.SetNamedValue(L"type", JsonValue::CreateStringValue(kind));
-        notice.SetNamedValue(L"remote_user_id", JsonValue::CreateStringValue(from_host ? L"host" : L"viewer"));
+        notice.SetNamedValue(L"remote_user_id", JsonValue::CreateStringValue(from_host ? L"host" : viewer));
         const auto copy_string = [&](const wchar_t* name) {
             notice.SetNamedValue(name, JsonValue::CreateStringValue(request.GetNamedString(name)));
         };
@@ -315,6 +301,7 @@ struct LocalIpv4Info {
     std::wstring address;
     std::uint32_t ip_be{};
     std::uint32_t broadcast_be{};
+    std::uint32_t mask_be{};
 };
 
 std::vector<LocalIpv4Info> EnumerateLocalIpv4() {
@@ -344,7 +331,7 @@ std::vector<LocalIpv4Info> EnumerateLocalIpv4() {
             const std::uint32_t mask_host = unicast->OnLinkPrefixLength == 0 ? 0u
                 : (unicast->OnLinkPrefixLength >= 32 ? 0xffffffffu : (~0u << (32 - unicast->OnLinkPrefixLength)));
             const std::uint32_t bcast_host = ip_host | ~mask_host;
-            result.push_back({text, sin->sin_addr.s_addr, htonl(bcast_host)});
+            result.push_back({text, sin->sin_addr.s_addr, htonl(bcast_host), htonl(mask_host)});
         }
     }
     return result;
@@ -379,16 +366,26 @@ std::wstring FormatPeerIpWide(const sockaddr_in& addr) {
     return InetNtopW(AF_INET, &addr.sin_addr, buf, std::size(buf)) ? std::wstring(buf) : std::wstring{};
 }
 
+bool SameLan(const sockaddr_in& local, const sockaddr_in& peer) {
+    const auto ip = local.sin_addr.s_addr;
+    const auto remote = peer.sin_addr.s_addr;
+    if ((ntohl(ip) >> 24) == 127) return (ntohl(remote) >> 24) == 127;
+    for (const auto& adapter : EnumerateLocalIpv4()) {
+        if (adapter.ip_be == ip && adapter.mask_be && (ip & adapter.mask_be) == (remote & adapter.mask_be)) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 DirectSignalServer::DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address,
-    std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port)
+    std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled)
     : events_(std::move(events)),
       worker_([this, bind_address = std::move(bind_address), port, access_code = std::move(access_code),
-               discovery_port](std::stop_token stop) {
+               discovery_port, browser_enabled](std::stop_token stop) {
           try {
               const WinrtApartment apartment;
-              Run(stop, bind_address, port, access_code, discovery_port);
+              Run(stop, bind_address, port, access_code, discovery_port, browser_enabled);
           } catch (const std::exception& error) {
               if (!stop.stop_requested()) {
                   events_->Push({StreamEventType::error, {}, error.what()});
@@ -413,7 +410,7 @@ void DirectSignalServer::Send(std::string kind, std::string payload) {
 }
 
 void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port,
-    std::wstring access_code, std::uint16_t discovery_port) {
+    std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled) {
     EnsureWinsock();
     if (!port) port = kLanDefaultPort;
     const auto key = DeriveAccessKey(access_code);
@@ -437,6 +434,25 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     if (bind(listen_sock.Get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
         listen(listen_sock.Get(), 8) != 0) {
         throw std::runtime_error("无法监听局域网端口 " + std::to_string(port) + "（端口可能已被占用）");
+    }
+
+    SocketHandle browser_listener;
+    if (browser_enabled) {
+        // Publish the actual HTTP port so native LAN and virtual desktops can keep their ports.
+        for (const std::uint16_t requested : {std::uint16_t{27890}, std::uint16_t{0}}) {
+            SocketHandle candidate(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+            if (!candidate) break;
+            auto browser_address = addr;
+            browser_address.sin_port = htons(requested);
+            int length = sizeof(browser_address);
+            if (bind(candidate.Get(), reinterpret_cast<const sockaddr*>(&browser_address), length) == 0 &&
+                listen(candidate.Get(), 8) == 0 && SetNonBlocking(candidate.Get(), true) &&
+                getsockname(candidate.Get(), reinterpret_cast<sockaddr*>(&browser_address), &length) == 0) {
+                browser_port_.store(ntohs(browser_address.sin_port));
+                browser_listener = std::move(candidate);
+                break;
+            }
+        }
     }
 
     SocketHandle udp_sock;
@@ -476,9 +492,92 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     std::map<std::string, FailureState> failures;
 
     SocketHandle client_sock;
+    std::unique_ptr<LanBrowserSocket> browser_client;
     FrameReader client_reader;
     std::string active_host_mac;
+    bool browser_accepted{};
+    bool browser_joined{};
     ULONGLONG next_beacon = 0;
+
+    const auto reset_client = [&] {
+        browser_client.reset();
+        client_sock.Reset();
+        client_reader.Clear();
+        active_host_mac.clear();
+        browser_accepted = browser_joined = false;
+    };
+    const auto send_client = [&](const JsonObject& message) {
+        return browser_client ? browser_client->Send(message) : SendJsonFrame(client_sock.Get(), message);
+    };
+    const auto accept_client = [&](SOCKET listener, bool web) {
+        sockaddr_in peer_addr{};
+        int peer_len = sizeof(peer_addr);
+        SocketHandle incoming(accept(listener, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len));
+        if (!incoming || !SetNonBlocking(incoming.Get(), true)) return;
+        BOOL nodelay = TRUE;
+        setsockopt(incoming.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        std::unique_ptr<LanBrowserSocket> browser;
+        if (web) {
+            sockaddr_in local{};
+            int local_len = sizeof(local);
+            if (getsockname(incoming.Get(), reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
+                !SameLan(local, peer_addr)) return;
+            const auto authority = FormatPeerIp(local) + ":" + std::to_string(ntohs(local.sin_port));
+            browser = LanBrowserSocket::Serve(incoming.Get(), authority, stop);
+            if (!browser) return;
+        }
+        const auto send = [&](const JsonObject& message) {
+            return browser ? browser->Send(message) : SendJsonFrame(incoming.Get(), message);
+        };
+        const auto peer_ip = FormatPeerIp(peer_addr);
+        const auto now = GetTickCount64();
+        auto& failure = failures[peer_ip];
+        if (failure.lockout_until > now) {
+            send(TypedMessage("error", "被控码错误次数过多，请稍后再试"));
+            return;
+        }
+        if (client_sock) {
+            send(TypedMessage("error", "设备正在被其他主控连接"));
+            return;
+        }
+        const auto host_nonce = RandomHex(32);
+        JsonObject challenge;
+        challenge.SetNamedValue(L"type", JsonValue::CreateStringValue(L"challenge"));
+        challenge.SetNamedValue(L"nonce", JsonValue::CreateStringValue(winrt::to_hstring(host_nonce)));
+        challenge.SetNamedValue(L"host_name", JsonValue::CreateStringValue(host_name));
+        challenge.SetNamedValue(L"version", JsonValue::CreateNumberValue(1));
+        JsonObject auth_msg{nullptr};
+        std::string viewer_nonce;
+        std::string viewer_hmac;
+        try {
+            if (!send(challenge) || !(browser ? browser->ReadAuth(auth_msg, stop) :
+                    RecvJsonFrame(incoming.Get(), auth_msg, stop, 3000) == RecvStatus::ok) ||
+                auth_msg.GetNamedString(L"type", L"") != L"auth") return;
+            viewer_nonce = winrt::to_string(auth_msg.GetNamedString(L"nonce", L""));
+            viewer_hmac = winrt::to_string(auth_msg.GetNamedString(L"hmac", L""));
+        } catch (const winrt::hresult_error&) {
+            return;
+        }
+        if ((!browser || IsLanNonce(viewer_nonce)) && VerifyLanProof(host_nonce, viewer_nonce, LanProofRole::viewer,
+                viewer_hmac, [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEquals)) {
+            failures.erase(peer_ip);
+            active_host_mac = HmacSha256Hex(key, LanProofMessage(host_nonce, viewer_nonce, LanProofRole::host));
+            client_sock = std::move(incoming);
+            browser_client = std::move(browser);
+            client_reader.Clear();
+            {
+                const std::lock_guard lock(mutex_);
+                pending_.clear();
+            }
+            events_->Push({StreamEventType::signal, browser_client ? "request_browser" : "request", peer_ip});
+        } else {
+            if (++failure.count >= kMaxAuthFailures) {
+                failure.count = 0;
+                failure.lockout_until = now + kLockoutDurationMs;
+            }
+            send(TypedMessage("error", "被控码错误"));
+        }
+    };
 
     while (!stop.stop_requested()) {
         const auto now = GetTickCount64();
@@ -501,36 +600,36 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     obj.SetNamedValue(L"type", JsonValue::CreateStringValue(L"accepted"));
                     obj.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
                     obj.SetNamedValue(L"hmac", JsonValue::CreateStringValue(winrt::to_hstring(active_host_mac)));
-                    ok = SendJsonFrame(client_sock.Get(), obj);
+                    ok = send_client(obj);
+                    browser_accepted = ok && static_cast<bool>(browser_client);
                 } else if (kind == "reject") {
-                    SendTypedFrame(client_sock.Get(), "error", "被控端已拒绝连接");
-                    client_sock.Reset();
-                    client_reader.Clear();
-                    active_host_mac.clear();
+                    send_client(TypedMessage("error", "被控端已拒绝连接"));
+                    reset_client();
                     break;
+                } else if (browser_client && kind == "minirtc") {
+                    ok = send_client(JsonObject::Parse(winrt::to_hstring(payload)));
                 } else {
-                    ok = SendTypedFrame(client_sock.Get(), kind, payload);
+                    ok = send_client(TypedMessage(kind, payload));
                 }
                 if (!ok) {
-                    client_sock.Reset();
-                    client_reader.Clear();
-                    active_host_mac.clear();
+                    reset_client();
                     events_->Push({StreamEventType::signal, "ended", "Viewer 连接已断开"});
                     break;
                 }
             }
         }
 
-        WSAPOLLFD fds[3]{};
+        WSAPOLLFD fds[4]{};
         ULONG nfds = 0;
         fds[nfds++] = {listen_sock.Get(), POLLIN, 0};
         const int udp_idx = udp_sock ? static_cast<int>(nfds) : -1;
         if (udp_sock) fds[nfds++] = {udp_sock.Get(), POLLIN, 0};
+        const int browser_idx = browser_listener ? static_cast<int>(nfds) : -1;
+        if (browser_listener) fds[nfds++] = {browser_listener.Get(), POLLIN, 0};
         const int client_idx = client_sock ? static_cast<int>(nfds) : -1;
         if (client_sock) fds[nfds++] = {client_sock.Get(), POLLIN, 0};
 
-        const int ready = WSAPoll(fds, nfds, 25);
-        if (ready <= 0) continue;
+        if (WSAPoll(fds, nfds, 25) < 0) continue;
 
         if (udp_idx >= 0 && (fds[udp_idx].revents & POLLIN)) {
             char buf[512]{};
@@ -550,93 +649,46 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             }
         }
 
-        if (fds[0].revents & POLLIN) {
-            sockaddr_in peer_addr{};
-            int peer_len = sizeof(peer_addr);
-            SocketHandle incoming(accept(listen_sock.Get(), reinterpret_cast<sockaddr*>(&peer_addr), &peer_len));
-            if (incoming) {
-                BOOL nodelay = TRUE;
-                setsockopt(incoming.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-                SetNonBlocking(incoming.Get(), true);
-                const auto peer_ip = FormatPeerIp(peer_addr);
-                auto& fail_state = failures[peer_ip];
-                if (fail_state.lockout_until > now) {
-                    SendTypedFrame(incoming.Get(), "error", "被控码错误次数过多，请稍后再试");
-                } else if (client_sock) {
-                    SendTypedFrame(incoming.Get(), "error", "设备正在被其他主控连接");
-                } else {
-                    const auto host_nonce = RandomHex(32);
-                    JsonObject challenge;
-                    challenge.SetNamedValue(L"type", JsonValue::CreateStringValue(L"challenge"));
-                    challenge.SetNamedValue(L"nonce", JsonValue::CreateStringValue(winrt::to_hstring(host_nonce)));
-                    challenge.SetNamedValue(L"host_name", JsonValue::CreateStringValue(host_name));
-                    challenge.SetNamedValue(L"version", JsonValue::CreateNumberValue(1));
-                    JsonObject auth_msg{nullptr};
-                    if (SendJsonFrame(incoming.Get(), challenge) &&
-                        RecvJsonFrame(incoming.Get(), auth_msg, stop, 3000) == RecvStatus::ok &&
-                        winrt::to_string(auth_msg.GetNamedString(L"type", L"")) == "auth") {
-                        const auto viewer_nonce = winrt::to_string(auth_msg.GetNamedString(L"nonce", L""));
-                        const auto viewer_hmac = winrt::to_string(auth_msg.GetNamedString(L"hmac", L""));
-                        if (VerifyLanProof(host_nonce, viewer_nonce, LanProofRole::viewer, viewer_hmac,
-                                [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEquals)) {
-                            fail_state = {};
-                            active_host_mac = HmacSha256Hex(key, LanProofMessage(host_nonce, viewer_nonce, LanProofRole::host));
-                            client_sock = std::move(incoming);
-                            client_reader.Clear();
-                            {
-                                const std::lock_guard lock(mutex_);
-                                pending_.clear();
-                            }
-                            events_->Push({StreamEventType::signal, "request", peer_ip});
-                        } else {
-                            if (++fail_state.count >= kMaxAuthFailures) {
-                                fail_state.count = 0;
-                                fail_state.lockout_until = now + kLockoutDurationMs;
-                            }
-                            SendTypedFrame(incoming.Get(), "error", "被控码错误");
-                        }
-                    }
-                }
-            }
-        }
-
-        if (client_idx >= 0 && client_sock && (fds[client_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (client_idx >= 0 && (browser_client || (fds[client_idx].revents & (POLLIN | POLLERR | POLLHUP)))) {
             std::vector<JsonObject> frames;
-            if (!client_reader.Pump(client_sock.Get(), frames)) {
-                client_sock.Reset();
-                client_reader.Clear();
-                active_host_mac.clear();
+            if (!(browser_client ? browser_client->Pump(frames) : client_reader.Pump(client_sock.Get(), frames))) {
+                reset_client();
                 events_->Push({StreamEventType::signal, "ended", "Viewer 已结束会话"});
                 continue;
             }
             for (const auto& json : frames) {
-                const auto type = winrt::to_string(json.GetNamedString(L"type", L""));
-                const auto payload = winrt::to_string(json.GetNamedString(L"payload", L""));
-                if (type == "ended") {
-                    client_sock.Reset();
-                    client_reader.Clear();
-                    active_host_mac.clear();
-                    events_->Push({StreamEventType::signal, "ended", payload.empty() ? "Viewer 已结束会话" : payload});
-                    break;
-                }
-                if (type == "minirtc") {
-                    try {
-                        events_->Push({StreamEventType::signal, type, RelayMiniRtc(payload, false)});
-                    } catch (...) {
-                        SendTypedFrame(client_sock.Get(), "error", "局域网媒体信令格式无效");
-                        client_sock.Reset();
-                        client_reader.Clear();
-                        active_host_mac.clear();
-                        events_->Push({StreamEventType::signal, "ended", "局域网媒体信令格式无效"});
+                try {
+                    const auto type = winrt::to_string(json.GetNamedString(L"type", L""));
+                    const auto payload = browser_client ? std::string{} : winrt::to_string(json.GetNamedString(L"payload", L""));
+                    if (type == "ended" || (browser_client && type == "disconnect_peer")) {
+                        reset_client();
+                        events_->Push({StreamEventType::signal, "ended", payload.empty() ? "Viewer 已结束会话" : payload});
                         break;
                     }
+                    if (browser_client) {
+                        if (!browser_accepted || ((type == "join_transmission") == browser_joined)) {
+                            throw std::runtime_error("浏览器会话信令顺序无效");
+                        }
+                        events_->Push({StreamEventType::signal, "minirtc",
+                            RelayMiniRtc(winrt::to_string(json.Stringify()), false, L"viewer-web")});
+                        browser_joined = true;
+                    } else if (type == "minirtc") {
+                        events_->Push({StreamEventType::signal, type, RelayMiniRtc(payload, false)});
+                    }
+                } catch (...) {
+                    send_client(TypedMessage("error", "局域网媒体信令格式无效"));
+                    reset_client();
+                    events_->Push({StreamEventType::signal, "ended", "局域网媒体信令格式无效"});
+                    break;
                 }
             }
         }
+        if (fds[0].revents & POLLIN) accept_client(listen_sock.Get(), false);
+        if (browser_idx >= 0 && (fds[browser_idx].revents & POLLIN)) accept_client(browser_listener.Get(), true);
     }
 
     if (client_sock && end_session_.load()) {
-        SendTypedFrame(client_sock.Get(), "ended", "Host 已结束会话");
+        send_client(TypedMessage("ended", "Host 已结束会话"));
     }
 }
 

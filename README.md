@@ -10,6 +10,8 @@
 
 Windows Qt 客户端默认在退出或被强制结束时断开入站会话，服务进入休眠。打开「无人值守」后，客户端退出仍可接收连接。关闭被控总开关会卸载服务。移动或更新客户端后，若「本机」提示「更新被控服务」，点击更新可保留现有通道和凭据。退出账号会先关闭云端接收，取消管理员授权会保留登录状态。
 
+在 Windows 被控端的「本机」页开启「允许远程控制本机」「允许局域网直连」和「允许浏览器访问」，再点击「复制网页地址」。在同网段的设备上用支持 H.264 的浏览器打开该 HTTP 地址，输入「本机」页显示的局域网验证码。网页和信令由现有被控服务提供，桌面画面和键鼠走 WebRTC 加密直连。浏览器和原生客户端共用一个局域网入站会话名额，网页访问默认关闭。
+
 设备详情提供「文件传输」和「端口转发」快捷入口。文件传输在打开时连接设备。端口转发可以先配置监听地址和目标地址，点击「启动转发」后才连接。两种工具等待连接时都会显示动画和当前阶段。工具窗口和远控标签页共用设备连接，可以按任意顺序打开。关闭远控标签页后，已打开的工具和正在监听的端口转发规则可以继续使用；最后一个窗口关闭且转发规则清空后，客户端释放连接。当前独立打开工具仍使用现有远控协议，可能产生音视频流量。
 
 两端安装内置 `clipboard-sync` 插件后，已授权的远控会话支持双向复制粘贴文本。连接时会先同步主控端现有的文本，随后同步两端新复制的文本，每条最多 60 KiB。可将程序旁 `plugins/clipboard-sync/plugin.json` 的 `enabled` 改为 `false`，下次连接时关闭同步。插件接口见 [Lua 插件设计](lua-plugin-design.md)。
@@ -314,7 +316,7 @@ out\minirtc-probe\p2premote_minirtc_probe.exe host wss://127.0.0.1:47000/signal 
 out\minirtc-probe\p2premote_minirtc_probe.exe viewer wss://127.0.0.1:47000/signal SESSION\viewer.txt SESSION\ca.pem direct 20
 ```
 
-双机时用 SSH 反向端口转发把主控端的本地 WSS 端口接到信令服务。把探测程序、`viewer.txt` 和 `ca.pem` 放到主控机，主控端使用它本机的转发端口。转发承载信令，MiniRTC 在两台电脑间自行建立数据流。程序只在自身进程中加载实验 CA 并校验信令主机名或 IP。
+双机时用 SSH 反向端口转发把主控端的本地 WSS 端口接到信令服务。把探测程序、同目录的 `p2premote_minirtc.dll`、`viewer.txt` 和 `ca.pem` 放到主控机，主控端使用它本机的转发端口。转发承载信令，MiniRTC 在两台电脑间自行建立数据流。程序只在自身进程中加载实验 CA 并校验信令主机名或 IP。
 
 测试自动中继时，给信令增加 `-turn-file <JSON>`，字段为 `urls`、`username`、`credential` 和 Unix 秒 `expires_at`，并把两端的 `direct` 改为 `auto`。可以用 `-stun 103.236.93.69:23969,179.253.242.112:3478` 比较两个 STUN 节点看到的映射。对照 `ROUTE`、`RESULT` 行和 `logs-host`、`logs-viewer` 下的候选对日志。结束后关闭信令并删除两份测试身份文件。分发链接 MiniRTC 的二进制时参照其 [许可和第三方声明](https://github.com/kunkundi/minirtc/blob/f5b53e920db0713b456e23af6a0fe9907d94a612/THIRD_PARTY_NOTICES.md)。
 
@@ -330,7 +332,7 @@ out\minirtc-probe\p2premote_minirtc_probe.exe viewer wss://127.0.0.1:47000/signa
 
 ### 局域网浏览器主控原型
 
-沿用上面的 MiniRTC 探测器和信令构建方式。在已登录且解锁的 Windows 被控机运行以下命令，将 `192.168.0.18` 替换为该机的局域网 IPv4 地址。信令启动后，另开一个终端启动探测器，将 `SESSION` 替换为输出的 `STATE_DIR`。
+沿用上面的 MiniRTC 探测器和信令构建方式。将探测器与其同目录的 `p2premote_minirtc.dll` 一起复制到已登录且解锁的 Windows 被控机，运行以下命令并将 `192.168.0.18` 替换为该机的局域网 IPv4 地址。信令启动后，另开一个终端启动探测器，将 `SESSION` 替换为输出的 `STATE_DIR`。
 
 ```powershell
 out\minirtc-probe\minirtcsignal.exe -out out\minirtc-probe -web-lan 192.168.0.18 -port 47000
@@ -338,6 +340,8 @@ out\minirtc-probe\p2premote_minirtc_probe.exe host wss://127.0.0.1:47000/signal 
 ```
 
 在同一局域网的主控机上直接打开信令输出的 `WEB` HTTP 地址，并输入 `viewer-web.txt` 中 `@` 后面的连接码。连接后点击画面操作键鼠，在顶部浮动工具栏切换全屏或断开，点击箭头收起或展开工具栏。浏览器页面和信令使用 HTTP 和 WebSocket，视频和输入走 WebRTC 加密直连。探测器继续通过回环 WSS 使用 `ca.pem`。将末尾的 `browser` 改为 `browser-check` 可在专用色块窗口验证鼠标、F8 和断开时的按键释放。结束测试后退出信令和探测器。
+
+浏览器测试版优先使用 DXGI 以被控屏原始尺寸采集，并复用 Windows H.264 编码器选择和软件回退。DXGI 桌面静止时按画质菜单所选帧率的一半提交最近一帧。在顶部「控制中心」可切换码率上限和 30／60 帧，菜单以被控端确认的设置为准。自动档使用 30 Mbps 的默认上限。浏览器测试版协商 H.264 SDR 4:2:0，真彩和 HDR 显示为不可用。
 
 ### 账号模式使用 MiniRTC
 

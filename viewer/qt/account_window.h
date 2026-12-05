@@ -196,6 +196,10 @@ private:
 #endif
     QLabel *local_ip_value_{}, *local_ip_extra_{}, *local_code_value_{};
     QPushButton *lan_toggle_code_btn_{}, *lan_copy_btn_{}, *lan_edit_btn_{};
+#if defined(Q_OS_WIN)
+    ToggleSwitch* lan_browser_switch_{};
+    QPushButton* lan_browser_copy_{};
+#endif
     QComboBox* screens_{};
     QLabel *local_summary_ip_{}, *local_summary_display_{}, *privilege_status_{};
 #if defined(Q_OS_LINUX)

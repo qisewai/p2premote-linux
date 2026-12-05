@@ -761,6 +761,52 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     lan_actions->addWidget(screens_);
 #endif
     info_vbox->addLayout(lan_actions);
+#if defined(Q_OS_WIN)
+    auto* browser_row = new QHBoxLayout;
+    auto* browser_title = new QLabel(QStringLiteral("允许浏览器访问"), lan_info_area_);
+    browser_title->setObjectName(QStringLiteral("summaryValue"));
+    browser_row->addWidget(browser_title, 1);
+    lan_browser_copy_ = new QPushButton(QStringLiteral("复制网页地址"), lan_info_area_);
+    lan_browser_copy_->setToolTip(QStringLiteral("网页使用上方的局域网验证码"));
+    connect(lan_browser_copy_, &QPushButton::clicked, this, [this] {
+        const auto ips = winText(p2p_lan_local_addresses()).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        const auto port = service_info_.lan_browser_port;
+        if (ips.isEmpty() || !port) return;
+        const auto address = [port](const QString& ip) {
+            return QStringLiteral("http://%1:%2/").arg(ip.trimmed()).arg(port);
+        };
+        if (ips.size() == 1) {
+            QApplication::clipboard()->setText(address(ips.front()));
+        } else {
+            QMenu choices(lan_browser_copy_);
+            for (const auto& ip : ips) choices.addAction(address(ip));
+            const auto* selected = choices.exec(lan_browser_copy_->mapToGlobal(QPoint(0, lan_browser_copy_->height())));
+            if (!selected) return;
+            QApplication::clipboard()->setText(selected->text());
+        }
+        setStatus(QStringLiteral("已复制浏览器访问地址。"));
+    });
+    browser_row->addWidget(lan_browser_copy_);
+    lan_browser_switch_ = new ToggleSwitch(lan_info_area_);
+    lan_browser_switch_->setAccessibleName(browser_title->text());
+    lan_browser_switch_->setToolTip(QStringLiteral("允许同网段设备在浏览器中使用本机局域网验证码连接"));
+    connect(lan_browser_switch_, &QAbstractButton::toggled, this, [this](bool enabled) {
+        QString error;
+        HostServiceConfig config;
+        config.lan_browser_enabled = enabled;
+        if (!HostServiceAdapter::configureSync(HostConfigUpdate::browser, enabled, config, &error)) {
+            setHostServiceError(error);
+        } else {
+            service_info_.lan_browser_enabled = enabled;
+            service_info_.lan_browser_port = 0;
+            setStatus(enabled ? QStringLiteral("已开启局域网浏览器访问。") : QStringLiteral("已关闭局域网浏览器访问。"));
+        }
+        refreshServiceStatus();
+        updateControls();
+    });
+    browser_row->addWidget(lan_browser_switch_);
+    info_vbox->addLayout(browser_row);
+#endif
     lan_vbox->addWidget(lan_info_area_);
 
     lan_off_hint_ = new QWidget(host_active_area_);
@@ -1492,6 +1538,16 @@ void AccountWindow::updateLocalPage() {
             lan_allow_switch_->setChecked(lan_checked);
         }
     }
+#if defined(Q_OS_WIN)
+    if (lan_browser_switch_) {
+        lan_browser_switch_->setEnabled(host_enabled && lan_active && service_controls_enabled);
+        if (lan_browser_switch_->isChecked() != service_info_.lan_browser_enabled) {
+            const QSignalBlocker blocker(lan_browser_switch_);
+            lan_browser_switch_->setChecked(service_info_.lan_browser_enabled);
+        }
+        lan_browser_copy_->setEnabled(service_info_.lan_browser_port != 0);
+    }
+#endif
     if (unattended_check_) {
         unattended_check_->setEnabled(host_enabled && service_controls_enabled);
         if (unattended_check_->isChecked() != service_info_.unattended) {

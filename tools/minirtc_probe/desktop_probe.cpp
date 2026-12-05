@@ -1,6 +1,12 @@
 #include "desktop_probe.h"
 
+#include "capture_pixels.h"
+#include "d3d11_preview.h"
+#include "d3d11_video.h"
 #include "desktop_input.h"
+#include "dxgi_capturer.h"
+#include "video_frame.h"
+#include <p2premote/media_settings.h>
 #include <p2premote/video_viewport.h>
 
 #include <libyuv.h>
@@ -14,6 +20,7 @@
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace desktop_probe {
@@ -23,6 +30,10 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using p2premote::InputKind;
 using p2premote::InputPacket;
+using p2premote::MediaCapabilities;
+using p2premote::MediaSettings;
+using p2premote::MediaSettingsRequest;
+constexpr char browser_peer[] = "viewer-web";
 
 constexpr auto left_button = static_cast<std::uint16_t>(p2premote::InputButton::left);
 constexpr auto right_button = static_cast<std::uint16_t>(p2premote::InputButton::right);
@@ -47,20 +58,28 @@ std::uint16_t Normalize(int pixel, int extent) {
 
 class ScreenCapture {
 public:
-    void Open(const RECT& bounds) {
+    void Open(HMONITOR monitor, const RECT& bounds, bool browser, ID3D11Device* device) {
         bounds_ = bounds;
-        const auto fit = p2premote::FitVideo(1280, 720, bounds.right - bounds.left, bounds.bottom - bounds.top);
-        width_ = static_cast<int>(fit.width & ~1u);
-        height_ = static_cast<int>(fit.height & ~1u);
-        screen_ = GetDC(nullptr);
-        if (screen_) surface_ = CreateCompatibleDC(screen_);
-        if (!surface_ || width_ < 2 || height_ < 2) throw std::runtime_error("cannot open display capture");
-        const auto info = BitmapInfo(width_, height_);
-        bitmap_ = CreateDIBSection(surface_, &info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
-        if (!bitmap_) throw std::runtime_error("cannot allocate display capture bitmap");
-        previous_ = SelectObject(surface_, bitmap_);
-        if (!previous_ || previous_ == HGDI_ERROR) throw std::runtime_error("cannot select display capture bitmap");
-        nv12_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+        const auto limit = static_cast<int>(p2premote::desktop_video_max_dimension);
+        const auto [width, height] = p2premote::ScaledCaptureSize(bounds.right - bounds.left,
+            bounds.bottom - bounds.top, browser ? limit : 1280, browser ? limit : 720);
+        width_ = width;
+        height_ = height;
+        if (device) {
+            try {
+                capture_pixels_ = std::make_unique<p2premote::CapturePixels>(device);
+                // The browser displays its local pointer over the desktop.
+                duplication_ = p2premote::StartDesktopDuplication(monitor, device, /*capture_cursor=*/false);
+                try {
+                    converter_ = std::make_unique<p2premote::D3d11VideoConverter>(device);
+                } catch (...) {}
+                std::cout << "CAPTURE_SOURCE=DXGI" << std::endl;
+                return;
+            } catch (...) {
+                capture_pixels_.reset();
+            }
+        }
+        OpenGdi();
     }
 
     ~ScreenCapture() {
@@ -70,7 +89,66 @@ public:
         if (screen_) ReleaseDC(nullptr, screen_);
     }
 
-    void Send(PeerPtr* peer) {
+    bool Send(PeerPtr* peer, unsigned fps) {
+        if (!duplication_) {
+            SendGdi(peer);
+            return true;
+        }
+        if (duplication_->IsSourceClosed()) {
+            duplication_.reset();
+            last_frame_.reset();
+            OpenGdi();
+            SendGdi(peer);
+            return true;
+        }
+        const auto now = Clock::now();
+        duplication_->Poll();
+        const auto captured = duplication_->TakeFrame();
+        if (captured) {
+            const auto limit = static_cast<int>(p2premote::desktop_video_max_dimension);
+            const auto [width, height] = p2premote::ScaledCaptureSize(
+                captured->metadata.width, captured->metadata.height, limit, limit);
+            std::shared_ptr<p2premote::Nv12Frame> frame;
+            if (converter_) {
+                try {
+                    frame = capture_pixels_->ConvertNv12OnGpu(*captured, *converter_, width, height);
+                } catch (...) {
+                    converter_.reset();
+                }
+            }
+            if (!frame) frame = capture_pixels_->ConvertNv12Cpu(*captured, width, height);
+            last_frame_ = std::move(frame);
+            width_ = width;
+            height_ = height;
+        }
+        if (last_frame_ && (captured || now >= repeat_at_)) {
+            // Desktop duplication only supplies changes. Refresh the last
+            // desktop image at half the requested frame rate while idle.
+            repeat_at_ = now + std::chrono::microseconds(2'000'000 / fps);
+            Submit(peer, last_frame_->data);
+            if (!captured) ++repeats_;
+        }
+        return captured.has_value();
+    }
+
+    SIZE Size() const noexcept { return {width_, height_}; }
+    unsigned Repeats() const noexcept { return repeats_; }
+
+private:
+    void OpenGdi() {
+        screen_ = GetDC(nullptr);
+        if (screen_) surface_ = CreateCompatibleDC(screen_);
+        if (!surface_ || width_ < 2 || height_ < 2) throw std::runtime_error("cannot open display capture");
+        const auto info = BitmapInfo(width_, height_);
+        bitmap_ = CreateDIBSection(surface_, &info, DIB_RGB_COLORS, &pixels_, nullptr, 0);
+        if (!bitmap_) throw std::runtime_error("cannot allocate display capture bitmap");
+        previous_ = SelectObject(surface_, bitmap_);
+        if (!previous_ || previous_ == HGDI_ERROR) throw std::runtime_error("cannot select display capture bitmap");
+        nv12_.resize(static_cast<size_t>(width_) * height_ * 3 / 2);
+        std::cout << "CAPTURE_SOURCE=GDI" << std::endl;
+    }
+
+    void SendGdi(PeerPtr* peer) {
         if (!StretchBlt(surface_, 0, 0, width_, height_, screen_, bounds_.left, bounds_.top,
                 bounds_.right - bounds_.left, bounds_.bottom - bounds_.top, SRCCOPY | CAPTUREBLT) || !GdiFlush()) {
             throw std::runtime_error("cannot capture the interactive desktop");
@@ -80,17 +158,18 @@ public:
                 nv12_.data(), width_, nv12_.data() + luma, width_, width_, height_) != 0) {
             throw std::runtime_error("cannot convert captured pixels to NV12");
         }
+        Submit(peer, nv12_);
+    }
+
+    void Submit(PeerPtr* peer, const std::vector<std::uint8_t>& pixels) const {
         MiniRtcVideoFrame frame{};
-        frame.data = reinterpret_cast<const char*>(nv12_.data());
-        frame.size = nv12_.size();
+        frame.data = reinterpret_cast<const char*>(pixels.data());
+        frame.size = pixels.size();
         frame.width = width_;
         frame.height = height_;
         if (SendVideoFrame(peer, &frame, video_stream) != 0) throw std::runtime_error("cannot submit desktop video");
     }
 
-    SIZE Size() const noexcept { return {width_, height_}; }
-
-private:
     RECT bounds_{};
     int width_{}, height_{};
     HDC screen_{}, surface_{};
@@ -98,6 +177,12 @@ private:
     HGDIOBJ previous_{};
     void* pixels_{};
     std::vector<std::uint8_t> nv12_;
+    std::unique_ptr<p2premote::IVideoCapturer> duplication_;
+    std::unique_ptr<p2premote::CapturePixels> capture_pixels_;
+    std::unique_ptr<p2premote::D3d11VideoConverter> converter_;
+    std::shared_ptr<p2premote::Nv12Frame> last_frame_;
+    Clock::time_point repeat_at_{};
+    unsigned repeats_{};
 };
 
 struct Frame {
@@ -108,7 +193,14 @@ struct Frame {
 } // namespace
 
 struct DesktopProbe::Session {
-    explicit Session(bool is_host, bool automatic_check) : host(is_host), check(automatic_check) {}
+    Session(bool is_host, bool automatic_check, bool browser_peer)
+        : host(is_host), check(automatic_check), browser(browser_peer) {
+        if (browser) {
+            try {
+                device = p2premote::CreateD3d11Device(true);
+            } catch (...) {}
+        }
+    }
     ~Session() {
         peer = nullptr;
         if (window) DestroyWindow(window);
@@ -380,13 +472,57 @@ struct DesktopProbe::Session {
         }
     }
 
+    bool SendMedia(const p2premote::MediaMessage& message) {
+        const auto wire = p2premote::EncodeMediaMessage(message);
+        return !wire.empty() && SendReliableDataFrameToPeer(peer, reinterpret_cast<const char*>(wire.data()),
+            wire.size(), input_stream, browser_peer, sizeof(browser_peer) - 1) == 0;
+    }
+
+    void UpdateBrowserMedia() {
+        std::optional<MediaCapabilities> remote;
+        std::optional<MediaSettingsRequest> request;
+        {
+            std::lock_guard lock(mutex);
+            remote.swap(received_caps);
+            request.swap(received_settings);
+        }
+        if (remote) media.Receive(std::move(*remote));
+        auto caps = p2premote::StandardVideoCapabilities(
+            p2premote::desktop_video_max_dimension, p2premote::desktop_video_max_dimension,
+            p2premote::desktop_video_max_pixels, 60);
+        caps.source_width = static_cast<std::uint16_t>(video_width);
+        caps.source_height = static_cast<std::uint16_t>(video_height);
+        media.Publish(caps, GetTickCount64(), [this](const auto& message) { return SendMedia(message); });
+        if (!request) return;
+        media.ApplyRequest(*request, [this, &caps](MediaSettings settings) {
+            const auto colors = p2premote::CommonVideoColors(caps, media.Remote(),
+                caps.source_width, caps.source_height, settings.fps);
+            const auto rejected = MediaSettings{0, settings.fps, settings.color};
+            if (!(colors & p2premote::ColorMask(settings.color))) return rejected;
+            const auto set_fps = [this](unsigned fps) {
+                return UpdateVideoSettings(peer, browser_peer, sizeof(browser_peer) - 1,
+                    QualityHigh, fps, VideoDegradationPreference::MaintainResolution) == 0;
+            };
+            const bool fps_changed = settings.fps != frame_rate;
+            if (fps_changed && !set_fps(settings.fps)) return rejected;
+            if (UpdateVideoBitrateLimit(peer, browser_peer, sizeof(browser_peer) - 1, settings.bitrate) != 0) {
+                if (fps_changed) set_fps(frame_rate);
+                return rejected;
+            }
+            frame_rate = settings.fps;
+            std::cout << "MEDIA_APPLIED bitrate=" << settings.bitrate << " fps=" << frame_rate
+                      << " color=" << static_cast<unsigned>(settings.color) << std::endl;
+            return settings;
+        }, [this](const auto& message) { return SendMedia(message); });
+    }
+
     bool Run(PeerPtr* live_peer, std::chrono::seconds duration, const std::function<bool()>& ended) {
         peer = live_peer;
         OpenWindow();
         ScreenCapture capture;
         std::unique_ptr<p2premote::DesktopInput> input;
         if (host) {
-            capture.Open(bounds);
+            capture.Open(monitor, bounds, browser, device.get());
             const auto size = capture.Size();
             video_width = size.cx;
             video_height = size.cy;
@@ -401,10 +537,14 @@ struct DesktopProbe::Session {
             const auto now = Clock::now();
             if (host) {
                 ApplyInputs(*input);
+                if (browser) UpdateBrowserMedia();
                 if (now >= next) {
-                    capture.Send(peer);
-                    ++captured_frames;
-                    next = now + 50ms;
+                    captured_frames += capture.Send(peer, frame_rate);
+                    const auto size = capture.Size();
+                    video_width = size.cx;
+                    video_height = size.cy;
+                    const auto interval = browser ? std::chrono::microseconds(1'000'000 / frame_rate) : 50ms;
+                    next = std::max(next + interval, now + interval / 2);
                 }
             } else {
                 Present();
@@ -414,7 +554,9 @@ struct DesktopProbe::Session {
                     heartbeat = now + std::chrono::milliseconds(p2premote::input_heartbeat_ms);
                 }
             }
-            MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
+            const auto wait = host ? std::clamp(
+                std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now()), 0ms, 10ms) : 10ms;
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, static_cast<DWORD>(wait.count()), QS_ALLINPUT);
         }
         if (host && check) {
             // The input worker releases held keys when the connection ends.
@@ -429,6 +571,7 @@ struct DesktopProbe::Session {
         std::cout << "DESKTOP=" << (pass ? "pass" : "fail") << " role=" << (host ? "host" : "viewer")
             << " captured=" << captured_frames << " decoded=" << received_frames << " presented=" << presented_frames
             << " width=" << video_width << " height=" << video_height << " input_sent=" << inputs_sent
+            << " repeated=" << capture.Repeats()
             << " input_applied=" << inputs_applied << " mouse_verified=" << mouse << " keyboard_verified=" << keyboard
             << " test_key_held=" << test_key_held
             << " marker_stage=" << phase << " window_visible=" << !!IsWindowVisible(window)
@@ -436,7 +579,8 @@ struct DesktopProbe::Session {
         return pass;
     }
 
-    const bool host, check;
+    const bool host, check, browser;
+    winrt::com_ptr<ID3D11Device> device;
     HWND window{};
     HMONITOR monitor{};
     RECT bounds{}, target{};
@@ -445,6 +589,10 @@ struct DesktopProbe::Session {
     p2premote::InputReceiveState input_state;
     std::mutex mutex;
     std::deque<InputPacket> inputs;
+    std::optional<MediaCapabilities> received_caps;
+    std::optional<MediaSettingsRequest> received_settings;
+    p2premote::MediaSettingsExchange media;
+    unsigned frame_rate{60};
     Frame pending;
     std::vector<std::uint8_t> bgra;
     int video_width{}, video_height{};
@@ -454,12 +602,24 @@ struct DesktopProbe::Session {
     bool dispatched_move{}, dispatched_click{}, dispatched_key{}, mouse_moved{}, generating_inputs{}, input_failed{};
 };
 
-DesktopProbe::DesktopProbe(bool host, bool check) : session_(std::make_unique<Session>(host, check)) {}
+DesktopProbe::DesktopProbe(bool host, bool check, bool browser)
+    : session_(std::make_unique<Session>(host, check, browser)) {}
 DesktopProbe::~DesktopProbe() = default;
+
+void* DesktopProbe::CaptureDevice() const noexcept { return session_->device.get(); }
 
 void DesktopProbe::ReceiveInput(const char* data, size_t size) {
     if (!session_->host) return;
-    const auto input = p2premote::DecodeInput({reinterpret_cast<const std::uint8_t*>(data), size});
+    const std::span wire{reinterpret_cast<const std::uint8_t*>(data), size};
+    if (session_->browser) {
+        if (auto message = p2premote::DecodeMediaMessage(wire)) {
+            std::lock_guard lock(session_->mutex);
+            if (auto* caps = std::get_if<MediaCapabilities>(&*message)) session_->received_caps = std::move(*caps);
+            if (auto* request = std::get_if<MediaSettingsRequest>(&*message)) session_->received_settings = *request;
+            return;
+        }
+    }
+    const auto input = p2premote::DecodeInput(wire);
     if (!input) return;
     std::lock_guard lock(session_->mutex);
     if (session_->inputs.size() >= 128) {

@@ -77,6 +77,7 @@ target_compile_definitions(plugin_host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_M
 target_compile_options(plugin_host PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(plugin_host PUBLIC input_protocol PRIVATE plugin_protocol p2premote_lua advapi32 bcrypt user32 imm32 shell32 ole32 windowsapp)
 
+include(cmake/lan-web-assets.cmake)
 add_library(core STATIC
     core/src/audio_engine.cpp
     core/src/capture_pixels.cpp
@@ -87,6 +88,7 @@ add_library(core STATIC
     core/src/minirtc_call.cpp
     core/src/signal_socket.cpp
     core/src/direct_signal.cpp
+    core/src/lan_browser.cpp
     core/src/desktop_input.cpp
     core/src/cursor_shape.cpp
     core/src/latency_trace.cpp
@@ -98,11 +100,12 @@ add_library(core STATIC
     core/src/win_desktop_channel.cpp
     core/src/win_user_plugin_bridge.cpp
 )
-target_include_directories(core PUBLIC core/include PRIVATE "${P2PREMOTE_MINIRTC_DIR}" third_party/minirtc/include)
+target_include_directories(core PUBLIC core/include PRIVATE "${P2PREMOTE_MINIRTC_DIR}" third_party/minirtc/include
+    "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_features(core PUBLIC cxx_std_20)
 target_compile_definitions(core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(core PUBLIC input_protocol PRIVATE plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt windowsapp advapi32 userenv wtsapi32)
+target_link_libraries(core PUBLIC input_protocol PRIVATE plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt websocket windowsapp advapi32 userenv wtsapi32)
 
 add_library(account_service STATIC core/src/account_api.cpp)
 target_include_directories(account_service PRIVATE core/include)

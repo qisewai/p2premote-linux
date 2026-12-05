@@ -1,0 +1,20 @@
+set(web_dir "${CMAKE_CURRENT_SOURCE_DIR}/signaling/cmd/minirtcsignal/web")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${web_dir}/index.html" "${web_dir}/viewer.css" "${web_dir}/viewer.js" "${web_dir}/lan-auth.js")
+
+function(encode_lan_web_asset var content)
+    string(HEX "${content}" bytes)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1,\n" bytes "${bytes}")
+    set(${var} "${bytes}" PARENT_SCOPE)
+endfunction()
+
+file(READ "${web_dir}/index.html" index)
+string(REPLACE "<script src=\"/viewer.js\"" "<script src=\"/lan-auth.js\" defer></script>\n    <script src=\"/viewer.js\"" index "${index}")
+file(READ "${web_dir}/viewer.css" css)
+file(READ "${web_dir}/viewer.js" js)
+file(READ "${web_dir}/lan-auth.js" auth)
+encode_lan_web_asset(lan_index "${index}")
+encode_lan_web_asset(lan_css "${css}")
+encode_lan_web_asset(lan_js "${js}")
+encode_lan_web_asset(lan_auth_js "${auth}")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/lan_web_assets.h.in" "${CMAKE_CURRENT_BINARY_DIR}/generated/lan_web_assets.h" @ONLY)

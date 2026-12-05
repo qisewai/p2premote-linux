@@ -86,67 +86,56 @@ int DataChannelConnection::ReleaseAllIceTransmission() {
 
 int DataChannelConnection::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
                                           const char* stream_id) {
-  if (!dc_ready_) {
-    return -1;
-  }
-
-  if (!dc_transport_) {
-    return -1;
-  }
-
-  dc_transport_->SendVideoFrame(video_frame, stream_id);
-  return 0;
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->SendVideoFrame(video_frame, stream_id) : -1;
 }
 
 int DataChannelConnection::RequestVideoKeyFrame(const char* stream_id) {
-  if (!dc_ready_ || !dc_transport_) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  if (!dc_ready_ || !transport) {
     return -1;
   }
 
-  dc_transport_->RequestVideoKeyFrame(stream_id ? stream_id : "");
+  transport->RequestVideoKeyFrame(stream_id ? stream_id : "");
   return 0;
 }
 
 int DataChannelConnection::RequestAllVideoKeyFrames() {
-  if (!dc_ready_ || !dc_transport_) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  if (!dc_ready_ || !transport) {
     return -1;
   }
 
-  dc_transport_->RequestAllVideoKeyFrames();
+  transport->RequestAllVideoKeyFrames();
   return 0;
 }
 
 int DataChannelConnection::SendAudioFrame(const MiniRtcAudioFrame* audio_frame,
                                           const char* stream_id) {
-  if (!dc_ready_) {
-    return -1;
-  }
-
-  if (!dc_transport_) {
-    return -1;
-  }
-
-  return dc_transport_->SendAudioFrame(audio_frame,
-                                       stream_id ? stream_id : "");
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->SendAudioFrame(audio_frame, stream_id ? stream_id : "") : -1;
 }
 
 int DataChannelConnection::SendDataFrame(const char* data, size_t size,
                                          const char* stream_id) {
-  if (!dc_ready_) {
-    return -1;
-  }
-
-  if (!dc_transport_) {
-    return -1;
-  }
-
-  dc_transport_->SendDataFrame(data, size, stream_id);
-  return 0;
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->SendDataFrame(data, size, stream_id) : -1;
 }
 
 int DataChannelConnection::SendReliableDataFrame(const char* data, size_t size,
                                                  const char* stream_id) {
   return SendDataFrame(data, size, stream_id);
+}
+
+int DataChannelConnection::UpdateVideoSettings(
+    VideoQuality quality, int frame_rate, VideoDegradationPreference preference) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->UpdateVideoSettings(quality, frame_rate, preference) : -1;
+}
+
+int DataChannelConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
 void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
@@ -180,9 +169,9 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       auto early_candidates = std::move(pending_ice_candidates_);
       ResetDataChannelTransport();
       pending_ice_candidates_ = std::move(early_candidates);
-      dc_transport_ = CreateDataChannelConnection(
+      std::atomic_store(&dc_transport_, CreateDataChannelConnection(
           peer_connection_config_, clock_, make_weak_ptr(ws_), true,
-          msg.transmission_id, remote_user_id);
+          msg.transmission_id, remote_user_id));
 
       break;
     }
@@ -204,17 +193,18 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       auto early_candidates = std::move(pending_ice_candidates_);
       ResetDataChannelTransport();
       pending_ice_candidates_ = std::move(early_candidates);
-      dc_transport_ = CreateDataChannelConnection(
+      const auto transport = CreateDataChannelConnection(
           peer_connection_config_, clock_, make_weak_ptr(ws_), false,
           transmission_id, remote_user_id);
-      if (!dc_transport_) break;
+      std::atomic_store(&dc_transport_, transport);
+      if (!transport) break;
 
       ::rtc::Description remote_sdp(msg.remote_sdp,
                                     ::rtc::Description::Type::Offer);
       // LOG_INFO("Set remote description: {}", msg.remote_sdp.c_str());
 
-      auto& pc = dc_transport_->GetPeerConnection();
-      pc->onDataChannel([weak = make_weak_ptr(dc_transport_)](
+      auto& pc = transport->GetPeerConnection();
+      pc->onDataChannel([weak = make_weak_ptr(transport)](
                             std::shared_ptr<::rtc::DataChannel> dc) {
         auto transport = weak.lock();
         if (!transport) return;
@@ -254,13 +244,14 @@ void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
       break;
     }
     case IceWorkMsg::Type::Answer: {
-      if (!dc_transport_) break;
+      const auto transport = std::atomic_load(&dc_transport_);
+      if (!transport) break;
       if (!msg.transmission_id.empty() &&
           msg.transmission_id != active_transmission_id_) break;
       std::string remote_user_id = msg.remote_user_id;
       ::rtc::Description remote_sdp(msg.remote_sdp, "answer");
 
-      auto& pc = dc_transport_->GetPeerConnection();
+      auto& pc = transport->GetPeerConnection();
       if (pc) {
         // LOG_INFO("Set remote description: {}", msg.remote_sdp.c_str());
         pc->setRemoteDescription(remote_sdp);
@@ -296,7 +287,8 @@ void DataChannelConnection::ApplyRemoteIceCandidate(const IceWorkMsg& msg) {
   if (signal->complete()) return;
   if (!active_transmission_id_.empty() && !msg.transmission_id.empty() &&
       msg.transmission_id != active_transmission_id_) return;
-  auto pc = dc_transport_ ? dc_transport_->GetPeerConnection() : nullptr;
+  const auto transport = std::atomic_load(&dc_transport_);
+  auto pc = transport ? transport->GetPeerConnection() : nullptr;
   const auto remote_description = pc ? pc->remoteDescription() : std::nullopt;
   if (!remote_description) {
     const std::string mid =
@@ -345,8 +337,8 @@ void DataChannelConnection::FlushRemoteIceCandidates() {
 void DataChannelConnection::ResetDataChannelTransport() {
   pending_ice_candidates_.clear();
   active_transmission_id_.clear();
-  auto transport = std::move(dc_transport_);
   dc_ready_ = false;
+  auto transport = std::atomic_exchange(&dc_transport_, std::shared_ptr<DataChannelTransport>{});
 
   if (!transport) {
     return;
@@ -520,8 +512,13 @@ DataChannelConnection::CreateDataChannelConnection(
                    info_.av1_encoding ? rtp::PAYLOAD_TYPE::AV1
                                       : rtp::PAYLOAD_TYPE::H264,
                    GenerateUniqueSsrc(), video_stream_id, video_stream_id,
-                   [video_stream_id, wc = make_weak_ptr(dc_transport)]() {
+                   [video_stream_id]() {
                      LOG_INFO("Video stream {} opened", video_stream_id);
+                   },
+                   [video_stream_id, wc = make_weak_ptr(dc_transport)]() {
+                     if (auto transport = wc.lock()) {
+                       transport->RequestVideoKeyFrame(video_stream_id);
+                     }
                    }));
     }
 
@@ -538,7 +535,7 @@ DataChannelConnection::CreateDataChannelConnection(
     dc_transport->CreateCodecs(
         clock_,
         info_.av1_encoding ? rtp::PAYLOAD_TYPE::AV1 : rtp::PAYLOAD_TYPE::H264,
-        info_.hardware_acceleration);
+        info_.hardware_acceleration, info_.windows_d3d11_device);
 
     for (auto& data_stream_id_kv : media_stream_ids_.data) {
       std::string data_stream_id = data_stream_id_kv.first;
@@ -575,7 +572,8 @@ std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     const std::shared_ptr<::rtc::PeerConnection> peer_connection,
     const rtp::PAYLOAD_TYPE payload_type, const uint32_t ssrc,
     const std::string cname, const std::string msid,
-    const std::function<void(void)> onOpen) {
+    const std::function<void(void)> onOpen,
+    const std::function<void(void)> onKeyFrame) {
   auto video = ::rtc::Description::Video(cname);
   if (payload_type == rtp::PAYLOAD_TYPE::AV1) {
     video.addAV1Codec((int)payload_type);
@@ -594,6 +592,7 @@ std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     // add RTCP NACK handler
     auto nackResponder = std::make_shared<::rtc::RtcpNackResponder>();
     packetizer->addToChain(nackResponder);
+    packetizer->addToChain(std::make_shared<::rtc::PliHandler>(onKeyFrame));
     // set handler
     track->setMediaHandler(packetizer);
     track->onOpen(onOpen);
@@ -616,6 +615,7 @@ std::shared_ptr<Stream> DataChannelConnection::AddVideo(
     // add RTCP NACK handler
     auto nackResponder = std::make_shared<::rtc::RtcpNackResponder>();
     packetizer->addToChain(nackResponder);
+    packetizer->addToChain(std::make_shared<::rtc::PliHandler>(onKeyFrame));
     // set handler
     track->setMediaHandler(packetizer);
     track->onOpen(onOpen);

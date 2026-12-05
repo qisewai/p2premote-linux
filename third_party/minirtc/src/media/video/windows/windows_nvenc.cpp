@@ -145,7 +145,8 @@ private:
         custom_vbv_ = caps_result == NV_ENC_SUCCESS && supported != 0;
 
         encoder_config_ = preset.presetCfg;
-        encoder_config_.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        const bool baseline = config_.h264_constrained_baseline;
+        encoder_config_.profileGUID = baseline ? NV_ENC_H264_PROFILE_BASELINE_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
         const bool periodic_keyframes = config_.video_content_type != VideoContentType::ScreenContent &&
             config_.key_frame_interval > 0;
         encoder_config_.gopLength = periodic_keyframes
@@ -156,8 +157,8 @@ private:
         h264.repeatSPSPPS = 1;
         h264.enableIntraRefresh = 0;
         h264.enableVFR = 1;
-        h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
-        h264.adaptiveTransformMode = NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
+        h264.entropyCodingMode = baseline ? NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC : NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
+        h264.adaptiveTransformMode = baseline ? NV_ENC_H264_ADAPTIVE_TRANSFORM_DISABLE : NV_ENC_H264_ADAPTIVE_TRANSFORM_ENABLE;
         h264.maxNumRefFrames = 1;
         h264.enableFillerDataInsertion = 0;
         auto& vui = h264.h264VUIParameters;

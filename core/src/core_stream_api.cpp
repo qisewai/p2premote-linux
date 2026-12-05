@@ -392,6 +392,14 @@ int32_t p2p_service_start_console_host(p2p_stream* stream) {
     });
 }
 
+int32_t p2p_service_enable_lan_browser(p2p_stream* stream, int32_t enabled) {
+    return Guard([&] { Required(stream).session.EnableLanBrowser(enabled != 0); });
+}
+
+uint16_t p2p_service_lan_browser_port(const p2p_stream* stream) {
+    return stream ? stream->session.LanBrowserPort() : 0;
+}
+
 int32_t p2p_service_attach_console_capture(p2p_stream* stream, const wchar_t** channel) {
     bool attached{};
     const auto result = Guard([&] {

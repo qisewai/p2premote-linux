@@ -43,6 +43,9 @@ class DataChannelConnection : public ConnectionInterface {
                     const char* stream_id) override;
   int SendReliableDataFrame(const char* data, size_t size,
                             const char* stream_id) override;
+  int UpdateVideoSettings(VideoQuality quality, int frame_rate,
+                          VideoDegradationPreference preference) override;
+  int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
 
   void ProcessIceWorkMsg(const IceWorkMsg& msg) override;
 
@@ -56,7 +59,8 @@ class DataChannelConnection : public ConnectionInterface {
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
       const rtp::PAYLOAD_TYPE payload_type, const uint32_t ssrc,
       const std::string cname, const std::string msid,
-      const std::function<void(void)> onOpen);
+      const std::function<void(void)> onOpen,
+      const std::function<void(void)> onKeyFrame);
 
   std::shared_ptr<Stream> AddAudio(
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
