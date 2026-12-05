@@ -18,6 +18,7 @@ public:
     virtual ~ISignalTransport() = default;
     virtual void Send(std::string kind, std::string payload = {}) = 0;
     virtual void EndSession() noexcept = 0;
+    virtual void ConfirmLanHost(bool) noexcept {}
 };
 
 class SignalSocket final : public ISignalTransport {

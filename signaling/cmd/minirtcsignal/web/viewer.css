@@ -68,6 +68,17 @@ form button:enabled:hover { background: #b6d2ff; }
     touch-action: none;
 }
 
+#desktop-input {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    opacity: 0;
+    pointer-events: none;
+}
+
 .session-tools {
     --toolbar-border: #ffffff29;
     position: absolute;
@@ -202,5 +213,39 @@ form button:enabled:hover { background: #b6d2ff; }
 #quality-status { margin: 12px 0 0; color: #cbd5e4; font-size: 12px; }
 #control-center[aria-expanded="true"] { background: #ffffff14; }
 
+#clipboard-controls { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--toolbar-border); }
+#clipboard-controls summary { cursor: pointer; }
+#clipboard-text {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin-top: 8px;
+    padding: 6px 8px;
+    resize: vertical;
+    border: 1px solid #414b5e;
+    border-radius: 6px;
+    background: #111721;
+    color: inherit;
+    font: inherit;
+}
+.clipboard-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.clipboard-actions button { padding: 5px 7px; border-radius: 6px; background: #ffffff12; }
+.clipboard-actions button:disabled { opacity: 0.5; }
+#clipboard-status { margin: 6px 0 0; color: #cbd5e4; font-size: 12px; }
+#clipboard-notice {
+    position: absolute;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    max-width: calc(100% - 32px);
+    margin: 0;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: #1b222e;
+    color: #edf3fc;
+    font-size: 13px;
+    pointer-events: none;
+}
+
 :focus-visible { outline: 2px solid #a0c4fc; outline-offset: -2px; }
-#status:empty, #quality-status:empty, [hidden] { display: none !important; }
+#status:empty, #quality-status:empty, #clipboard-status:empty, #clipboard-notice:empty, [hidden] { display: none !important; }

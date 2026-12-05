@@ -634,7 +634,7 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
         std::cerr << "[host] Could not read the protected P2P Remote LAN configuration\n";
         return 1;
     }
-    const bool lan_configured = lan_cfg.access_code.size() >= 6 && lan_cfg.access_code.size() <= 32;
+    const bool lan_configured = lan_cfg.lan_trust;
 
     std::optional<std::string> saved_cloud;
     if (!LoadCloudServiceConfig(saved_cloud)) {

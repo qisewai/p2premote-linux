@@ -2,6 +2,7 @@
 
 const workspace = document.querySelector("#workspace");
 const desktop = document.querySelector("#desktop");
+const desktopInput = document.querySelector("#desktop-input");
 const form = document.querySelector("#connect");
 const codeField = document.querySelector("#code");
 const start = document.querySelector("#start");
@@ -23,7 +24,13 @@ const disconnect = document.querySelector("#disconnect");
 const network = document.querySelector("#network");
 const status = document.querySelector("#status");
 const serviceHosted = typeof lanAccessProof === "function";
-if (serviceHosted) {
+const connectionApproval = document.querySelector('meta[name="p2premote-lan-approval"]')?.content === "trust";
+if (connectionApproval) {
+    codeField.required = false;
+    codeField.hidden = true;
+    for (const label of codeField.labels) label.hidden = true;
+    start.textContent = "连接或接管";
+} else if (serviceHosted) {
     codeField.minLength = 6;
     codeField.maxLength = 32;
 }
@@ -89,6 +96,7 @@ function sendInput(kind, value = 0, x = 0, y = 0) {
 function stop(session, reason) {
     if (!session || active !== session) return;
     sendInput(input.reset);
+    session.clipboard?.close();
     active = undefined;
     clearTimeout(session.timeout);
     clearTimeout(session.mediaPending?.timer);
@@ -99,6 +107,8 @@ function stop(session, reason) {
     session.socket.close();
     desktop.srcObject = null;
     desktop.hidden = true;
+    desktopInput.hidden = true;
+    desktopInput.value = "";
     sessionTools.hidden = true;
     setQualityPanelOpen(false);
     if (document.fullscreenElement === workspace) document.exitFullscreen().catch(() => {});
@@ -226,6 +236,7 @@ function startDesktop(session) {
     clearTimeout(session.timeout);
     form.hidden = true;
     desktop.hidden = false;
+    desktopInput.hidden = false;
     network.textContent = "已连接";
     setToolbarExpanded(true);
     renderMediaSettings(session);
@@ -256,19 +267,42 @@ async function receiveSignal(session, message) {
     if (active !== session) return;
     switch (message.type) {
     case "challenge": {
-        if (!serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
+        if (connectionApproval || !serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
         const proof = lanAccessProof(session.code, message.nonce);
         session.code = "";
         session.hostProof = proof.host;
         session.socket.send(JSON.stringify({ type: "auth", nonce: proof.nonce, hmac: proof.viewer }));
         break;
     }
+    case "browser_challenge":
+        if (!connectionApproval || !session.browserIdentity || session.browserProofSent || session.waitingForApproval) {
+            throw new Error("无效的浏览器认证挑战。");
+        }
+        signal(session, "browser_proof", { payload: session.browserIdentity.sign(message.payload) });
+        session.browserProofSent = true;
+        break;
+    case "waiting":
+        if (!connectionApproval || session.waitingForApproval || !/^\d{6}$/.test(message.payload)) {
+            throw new Error("无效的局域网配对回复。");
+        }
+        session.waitingForApproval = true;
+        status.textContent = message.takeover === true
+            ? `请在被控端核对 ${message.payload} 并确认接管。`
+            : `请在被控端核对 ${message.payload} 并确认连接。`;
+        clearTimeout(session.timeout);
+        session.timeout = setTimeout(() => stop(session, "等待被控端确认超时。"), 35000);
+        break;
     case "accepted":
-        if (!session.hostProof || message.hmac !== session.hostProof || message.payload !== "control") {
+        if (!(connectionApproval ? session.waitingForApproval || session.browserProofSent
+            : session.hostProof && message.hmac === session.hostProof) ||
+            message.payload !== "control") {
             throw new Error("无法确认被控端授权。");
         }
+        session.waitingForApproval = false;
         session.hostProof = "";
         status.textContent = "正在连接被控端…";
+        clearTimeout(session.timeout);
+        session.timeout = setTimeout(() => stop(session, "连接超时，请确认两台机器在同一局域网。"), 25000);
         signal(session, "join_transmission");
         break;
     case "error":
@@ -297,30 +331,42 @@ async function receiveSignal(session, message) {
     }
     case "user_leave_transmission":
     case "ended":
-        stop(session, "被控端已结束会话。");
+        stop(session, message.payload || "被控端已结束会话。");
         break;
     }
 }
 
-form.addEventListener("submit", event => {
+form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (active) return;
+    if (active || start.disabled) return;
     const code = codeField.value.trim();
-    if (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code)) {
+    if (!connectionApproval && (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code))) {
         status.textContent = serviceHosted ? "请输入客户端中的 6～32 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
         return;
     }
-    const peer = new RTCPeerConnection({ iceServers: [] });
-    const socket = new WebSocket("ws://" + location.host + "/signal");
-    const session = { peer, socket, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
+    start.disabled = true;
+    status.textContent = "正在验证连接…";
+    const browserIdentity = connectionApproval ? await loadLanBrowserIdentity().catch(() => undefined) : undefined;
+    let peer, socket;
+    try {
+        peer = new RTCPeerConnection({ iceServers: [] });
+        socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/signal");
+    } catch {
+        peer?.close();
+        start.disabled = false;
+        status.textContent = "浏览器无法建立远控连接。";
+        return;
+    }
+    const session = { peer, socket, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
     if (serviceHosted) session.code = code;
     active = session;
     qualityStatus.textContent = "正在确认画质能力…";
     codeField.value = "";
-    start.disabled = true;
-    status.textContent = "正在验证连接…";
     session.timeout = setTimeout(() => stop(session, "连接超时，请确认两台机器在同一局域网。"), 25000);
-    if (!serviceHosted) {
+    if (connectionApproval) {
+        socket.onopen = () => signal(session, "request_control",
+            browserIdentity ? { browser_key: browserIdentity.publicKey } : {});
+    } else if (!serviceHosted) {
         socket.onopen = () => signal(session, "login", { user_id: viewer + "@" + code.toLowerCase(), ice_config_version: 1 });
     }
     let receiving = Promise.resolve();
@@ -341,6 +387,17 @@ form.addEventListener("submit", event => {
         if (peer.connectionState === "failed") stop(session, "WebRTC 连接失败。");
     };
     peer.ondatachannel = ({ channel }) => {
+        if (active !== session) return;
+        if (serviceHosted && channel.label === "plugin" && !session.clipboard) {
+            session.clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
+                if (active !== session || session.control?.readyState !== "open") return;
+                if (!controlHeld) sendInput(input.keyDown, keys.ControlLeft);
+                sendInput(input.keyDown, keys[key]);
+                sendInput(input.keyUp, keys[key]);
+                if (!controlHeld) sendInput(input.keyUp, keys.ControlLeft);
+            });
+            return;
+        }
         if (channel.label !== "ping-pong" || session.control) return;
         session.control = channel;
         channel.binaryType = "arraybuffer";
@@ -421,7 +478,9 @@ desktop.addEventListener("pointermove", event => pointer(event, input.move));
 desktop.addEventListener("pointerdown", event => {
     const button = [1, 3, 2][event.button];
     if (!button || !position(event, false)) return;
-    desktop.focus();
+    active?.clipboard?.releasePendingCopy();
+    active?.clipboard?.cancelPaste();
+    desktopInput.focus({ preventScroll: true });
     desktop.setPointerCapture(event.pointerId);
     pointer(event, input.press, button);
     event.preventDefault();
@@ -438,13 +497,16 @@ desktop.addEventListener("wheel", event => {
 }, { passive: false });
 desktop.addEventListener("contextmenu", event => event.preventDefault());
 desktop.addEventListener("pointercancel", () => sendInput(input.reset));
-desktop.addEventListener("blur", () => sendInput(input.reset));
+desktopInput.addEventListener("blur", () => sendInput(input.reset));
+desktopInput.addEventListener("beforeinput", event => event.preventDefault());
+desktopInput.addEventListener("input", () => { desktopInput.value = ""; });
 window.addEventListener("blur", () => sendInput(input.reset));
 window.addEventListener("pagehide", () => { if (active) stop(active, "已断开。"); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) sendInput(input.reset); });
 
 for (const [type, kind] of [["keydown", input.keyDown], ["keyup", input.keyUp]]) {
-    desktop.addEventListener(type, event => {
+    desktopInput.addEventListener(type, event => {
+        if (active?.clipboard?.handleKey(event)) return;
         const scan = keys[event.code];
         if (!scan) return;
         sendInput(kind, scan);

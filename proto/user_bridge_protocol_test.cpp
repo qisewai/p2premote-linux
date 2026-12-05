@@ -56,4 +56,9 @@ int main() {
     Check(IsUserBridgeRequest({"file-transfer", "list_req", ""}) &&
         !IsUserBridgeRequest({"file-transfer", "up_data", ""}) && !IsUserBridgeRequest({"file-clipboard", "data", ""}),
         "An upload or clipboard data frame must not generate an error reply");
+    for (const auto type : {"manual_hello", "read_text", "write_text", "watch_copy"}) {
+        Check(IsUserBridgeRequest({"clipboard-sync", type, ""}), "Browser clipboard requests need explicit bridge failures");
+    }
+    Check(!IsUserBridgeRequest({"clipboard-sync", "text_written", ""}), "Browser clipboard replies must not generate errors");
+    Check(!IsUserBridgeRequest({"clipboard-sync", "copy_armed", "1\n"}), "Browser copy acknowledgements must not generate errors");
 }

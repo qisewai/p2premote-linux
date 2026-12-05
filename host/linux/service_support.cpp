@@ -95,11 +95,12 @@ bool ParseConfig(std::string_view data, HostConfig& config) {
     const auto parsed = std::from_chars(data.data(), data.data() + newline, port);
     const auto code = data.substr(newline + 1, data.size() - newline - 2);
     if (parsed.ec != std::errc{} || parsed.ptr != data.data() + newline || port == 0 || port > 65535 ||
-        code.size() < 6 || code.size() > 32 || code.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos) {
+        (code != "trust" && (code.size() < 6 || code.size() > 32 ||
+            code.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos))) {
         return false;
     }
     config.port = static_cast<std::uint16_t>(port);
-    config.access_code = code;
+    config.lan_trust = true;
     return true;
 }
 
@@ -169,6 +170,7 @@ std::string SelfExecutablePath() {
 
 bool LoadServiceConfig(HostConfig& config) {
     config.access_code.clear();
+    config.lan_trust = false;
     const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.get() < 0) return errno == ENOENT;
     std::optional<std::string> data;

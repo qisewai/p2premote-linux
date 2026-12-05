@@ -217,7 +217,7 @@ typedef struct p2p_connection_options_v2 {
 typedef struct p2p_lan_options_v2 {
     const char* host_address;
     uint16_t port;
-    const char* access_code;
+    const char* access_code; /* Empty selects persistent LAN device trust. */
     int32_t auto_control;
     const char* ice_trace_directory;
     const char* latency_trace_directory;
@@ -270,6 +270,10 @@ P2P_CORE_API p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_
     const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options);
 P2P_CORE_API p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
     const p2p_lan_options_v2* options);
+/* Borrowed code for the UI thread. Null when no host verification is pending. */
+P2P_CORE_API const char* p2p_stream_lan_pairing_code(const p2p_stream* stream);
+P2P_CORE_API int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified);
+P2P_CORE_API int32_t p2p_lan_forget_host(const char* address, uint16_t port);
 P2P_CORE_API int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason);
 P2P_CORE_API int32_t p2p_stream_snapshot_v2_read(p2p_stream* stream, p2p_stream_snapshot_v2* snapshot);
 /* Nonblocking. On Windows this pumps ready native events. On Linux the caller

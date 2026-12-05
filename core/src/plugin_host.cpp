@@ -1502,6 +1502,40 @@ private:
         return 1;
     }
 
+#if defined(_WIN32)
+    static int ClipboardSequence(lua_State* state) {
+        auto& self = Self(state);
+        if (self.Active() && self.runtime_.DesktopUnlocked() && self.runtime_.clipboard && self.runtime_.clipboard->Available()) {
+            lua_pushinteger(state, GetClipboardSequenceNumber());
+        } else lua_pushnil(state);
+        return 1;
+    }
+
+    static int GetTextNow(lua_State* state) {
+        auto& self = Self(state);
+        if (self.Active() && self.runtime_.DesktopUnlocked() && self.runtime_.clipboard) {
+            if (const auto text = self.runtime_.clipboard->ReadTextNow()) {
+                PushString(state, *text);
+                return 1;
+            }
+        }
+        lua_pushnil(state);
+        return 1;
+    }
+
+    static int SetTextNow(lua_State* state) {
+        auto& self = Self(state);
+        const auto text = CheckString(state, 1);
+        bool written{};
+        try {
+            written = self.Active() && self.runtime_.DesktopUnlocked() && self.runtime_.clipboard &&
+                self.runtime_.clipboard->SetText(text, false);
+        } catch (...) {}
+        lua_pushboolean(state, written);
+        return 1;
+    }
+#endif
+
     static std::uint32_t ClipboardId(lua_State* state) {
         const auto id = luaL_checkinteger(state, 1);
         if (id <= 0 || id > UINT32_MAX) luaL_argerror(state, 1, "invalid clipboard ID");
@@ -2952,6 +2986,9 @@ private:
         };
         static const luaL_Reg clipboard[] = {
             {"get_text", GetText}, {"set_text", SetText},
+#if defined(_WIN32)
+            {"get_text_now", GetTextNow}, {"set_text_now", SetTextNow}, {"sequence", ClipboardSequence},
+#endif
             {"on_change", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.clipboard); return 0; }},
             {nullptr, nullptr}
         };

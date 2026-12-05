@@ -101,6 +101,7 @@ struct ActiveStream {
     std::shared_ptr<StreamEvents> events;
     EXECUTION_STATE previous_execution_state{};
     std::unique_ptr<ISignalTransport> signal;
+    std::string lan_pairing_code;
     std::unique_ptr<MiniRtcCall> rtc;
     std::unique_ptr<PluginHost> overlay_plugin;
     std::shared_ptr<PluginOverlays> overlays;
@@ -434,7 +435,8 @@ void StreamSession::UpdateConsoleOptions() {
     }
 }
 
-void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate) {
+void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate,
+    std::unique_ptr<DirectSignalServer> listener) {
     const auto& connection = impl_->connection;
     if (!MiniRtcCall::Available(connection)) {
         throw std::runtime_error("MiniRTC 模块不可用或包含不支持的 turns: 地址");
@@ -451,11 +453,16 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
     const auto target = !impl_->host ? winrt::to_string(connection.remote_device) : std::string{};
     if (connection.lan_direct) {
         if (impl_->host) {
-            active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
-                connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled);
+            if (listener) {
+                listener->ReplacePeerEvents(active->events);
+                active->signal = std::move(listener);
+            } else {
+                active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
+                    connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled);
+            }
         } else {
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
-                connection.lan_port, connection.lan_access_code);
+                connection.lan_port, connection.lan_access_code, !impl_->reconnect);
         }
     } else {
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
@@ -476,6 +483,17 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
         impl_->detail = L"正在连接信令服务 · " + connection.signal_url;
     }
     impl_->state = StreamState::waiting;
+}
+
+const char* StreamSession::LanPairingCode() const noexcept {
+    return impl_->active && !impl_->active->lan_pairing_code.empty() ? impl_->active->lan_pairing_code.c_str() : nullptr;
+}
+
+bool StreamSession::ConfirmLanHost(bool verified) noexcept {
+    if (!LanPairingCode()) return false;
+    impl_->active->signal->ConfirmLanHost(verified);
+    impl_->active->lan_pairing_code.clear();
+    return true;
 }
 
 void StreamSession::Approve(StreamInputMode input) {
@@ -648,7 +666,7 @@ void StreamSession::Close(std::wstring status, bool intentional) {
         active->desktop.reset();
         active->capture.reset();
         active->pixels.reset();
-        if (intentional) active->signal->EndSession();
+        if (intentional && active->signal) active->signal->EndSession();
         active->signal.reset();
         active->rtc.reset();
     }
@@ -744,6 +762,11 @@ void StreamSession::ProcessEvents() {
             Stop(winrt::to_hstring(event.payload).c_str());
             return;
         case StreamEventType::signal: {
+            if (!impl_->host && impl_->state == StreamState::waiting && event.name == "lan_confirm_host") {
+                active.lan_pairing_code = event.payload;
+                impl_->detail = L"请核对局域网配对码 · " + std::wstring(winrt::to_hstring(event.payload));
+                break;
+            }
             if (ClassifySignalTermination(event.name, event.payload, event.retryable, impl_->reconnect.has_value())
                 == SignalTermination::reconnect) {
                 Recover(winrt::to_hstring(event.payload).c_str());
@@ -755,6 +778,15 @@ void StreamSession::ProcessEvents() {
                 signal_stage = ViewerSignalStage::media;
             }
             const auto signal = ClassifyViewerSignal(signal_stage, event.name);
+            if (event.name == "lan_peer_closed" && impl_->host && impl_->connection.lan_direct) {
+                const auto monitor = active.monitor;
+                const auto frame_rate = active.requested_frame_rate;
+                auto listener = std::unique_ptr<DirectSignalServer>(
+                    static_cast<DirectSignalServer*>(active.signal.release()));
+                Stop(winrt::to_hstring(event.payload).c_str());
+                Open(monitor, nullptr, frame_rate, std::move(listener));
+                return;
+            }
             if (event.name == "ended" && impl_->host && impl_->connection.auto_control) {
                 const auto monitor = active.monitor;
                 const auto frame_rate = static_cast<StreamFrameRate>(impl_->stats.target_fps);
@@ -789,7 +821,7 @@ void StreamSession::ProcessEvents() {
                 if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
                 else impl_->detail = L"收到同账号设备连接请求，请确认授权";
             } else if (signal == ViewerSignal::waiting) {
-                impl_->detail = L"等待 Host 确认";
+                impl_->detail = L"等待被控端确认 · 核对码 " + std::wstring(winrt::to_hstring(event.payload));
             } else if (signal == ViewerSignal::accepted) {
                 const auto mode = ParseSessionMode(event.payload);
                 if (mode == SessionMode::invalid || active.diagnostics != (mode == SessionMode::diagnostics)) {

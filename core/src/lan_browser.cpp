@@ -36,18 +36,23 @@ std::string_view Trim(std::string_view value) {
     return value.substr(first, value.find_last_not_of(" \t") - first + 1);
 }
 
+int Read(SOCKET socket, char* bytes, int size) {
+    const int count = recv(socket, bytes, size, 0);
+    return count >= 0 ? count : (WSAGetLastError() == WSAEWOULDBLOCK ? -1 : -2);
+}
+
 bool ReadRequest(SOCKET socket, HttpRequest& request, std::stop_token stop) {
     const auto deadline = GetTickCount64() + 1500;
     std::string header;
     char buffer[2048];
     while (header.size() <= max_header_size && !stop.stop_requested() && GetTickCount64() < deadline) {
-        const auto count = recv(socket, buffer, sizeof(buffer), 0);
+        const auto count = Read(socket, buffer, sizeof(buffer));
         if (count > 0) {
             header.append(buffer, static_cast<std::size_t>(count));
             if (header.ends_with("\r\n\r\n")) break;
             if (header.find("\r\n\r\n") != std::string::npos) return false;
         } else {
-            if (count == 0 || WSAGetLastError() != WSAEWOULDBLOCK) return false;
+            if (count != -1) return false;
             WSAPOLLFD fd{socket, POLLIN, 0};
             if (WSAPoll(&fd, 1, 25) < 0) return false;
         }
@@ -104,14 +109,24 @@ std::string_view Asset(const unsigned char (&bytes)[Size]) {
 } // namespace
 
 std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::string_view authority,
-    std::stop_token stop) {
+    std::stop_token stop, bool connection_approval) {
     HttpRequest request;
     if (!ReadRequest(socket, request, stop) || request.Header("host") != authority) return {};
     if (request.path != "/signal") {
-        if (request.path == "/") Reply(socket, "200 OK", "text/html; charset=utf-8", Asset(lan_index), authority);
-        else if (request.path == "/viewer.css") Reply(socket, "200 OK", "text/css; charset=utf-8", Asset(lan_css), authority);
+        if (request.path == "/") {
+            const auto index = Asset(lan_index);
+            std::string html(index);
+            if (connection_approval) {
+                if (const auto head = html.find("</head>"); head != std::string::npos) {
+                    html.insert(head, "<meta name=\"p2premote-lan-approval\" content=\"trust\">\n");
+                }
+            }
+            Reply(socket, "200 OK", "text/html; charset=utf-8", html, authority);
+        } else if (request.path == "/viewer.css") Reply(socket, "200 OK", "text/css; charset=utf-8", Asset(lan_css), authority);
         else if (request.path == "/viewer.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_js), authority);
         else if (request.path == "/lan-auth.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_auth_js), authority);
+        else if (request.path == "/nacl-1.0.3.min.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_tweetnacl_js), authority);
+        else if (request.path == "/clipboard-sync.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_clipboard_js), authority);
         else Reply(socket, "404 Not Found", "text/plain", {}, authority);
         return {};
     }
@@ -207,8 +222,8 @@ bool LanBrowserSocket::Pump(std::vector<JsonObject>& messages) {
     for (unsigned actions = 0; actions < 128; ++actions) {
         if (receive_pending_) {
             const auto& data = receive_buffers_.front().Data;
-            const auto read = recv(socket_, reinterpret_cast<char*>(data.pbBuffer), static_cast<int>(data.ulBufferLength), 0);
-            if (read < 0 && WSAGetLastError() == WSAEWOULDBLOCK) return true;
+            const auto read = Read(socket_, reinterpret_cast<char*>(data.pbBuffer), static_cast<int>(data.ulBufferLength));
+            if (read == -1) return true;
             WebSocketCompleteAction(handle_, receive_context_, read > 0 ? static_cast<ULONG>(read) : 0);
             receive_pending_ = false;
             receive_context_ = nullptr;

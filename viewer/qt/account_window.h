@@ -27,6 +27,7 @@ class QSocketNotifier;
 class QSystemTrayIcon;
 class QVBoxLayout;
 class DeviceHeroWidget;
+class LanTrustUi;
 class SettingsDialog;
 class TitleBar;
 class ToggleSwitch;
@@ -38,7 +39,7 @@ public:
     ~AccountWindow() override;
     bool valid() const { return account_ != nullptr; }
 #if defined(Q_OS_WIN)
-    void startLanHostFromCli(const QString& code, std::uint16_t port = P2P_LAN_DEFAULT_PORT);
+    void startLanHostFromCli(std::uint16_t port = P2P_LAN_DEFAULT_PORT);
 #endif
     void connectLanFromCli(const QString& target, const QString& code);
 
@@ -88,12 +89,13 @@ private:
     void fillDevices();
     void refreshScreens();
     void setHostServiceEnabled(bool enabled);
+#if defined(Q_OS_LINUX)
     void setLanAllowEnabled(bool enabled);
+#endif
     void setUnattendedEnabled(bool enabled);
     void startClientAliveBeacon();
     void stopClientAliveBeacon();
     void syncCloudHostIfEnabled(bool enable_cloud, std::function<void(bool)> completed = {});
-    void editLanAccessCode();
     void copyLanConnectionInfo();
     void openLanConnectDialog();
     bool canConnectSelectedDevice() const;
@@ -101,7 +103,7 @@ private:
     void refreshServiceStatus();
 #if defined(Q_OS_LINUX)
     void setHardwareEncodingEnabled(bool enabled);
-    void changeLinuxHostService(bool enabled, QString code = {});
+    void changeLinuxHostService(bool enabled);
     void changeLinuxCloudReceiving(bool enabled, std::function<void(bool)> completed = {});
     QWidget* makeVirtualDesktopCard(QWidget* parent);
     void toggleVirtualDesktop();
@@ -129,9 +131,8 @@ private:
     QPushButton* update_skip_btn_{};
     QPushButton* update_close_btn_{};
     std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> account_{nullptr, p2p_account_destroy};
-    QString lan_host_code_;
     std::uint16_t lan_host_port_{P2P_LAN_DEFAULT_PORT};
-    bool lan_code_visible_{true};
+    LanTrustUi* lan_trust_{};
 
     DeviceSessions device_sessions_;
     void showDesktop(DeviceSession* session);
@@ -194,11 +195,11 @@ private:
     QString virtual_desktop_code_;
     bool virtual_desktop_ready_{};
 #endif
-    QLabel *local_ip_value_{}, *local_ip_extra_{}, *local_code_value_{};
-    QPushButton *lan_toggle_code_btn_{}, *lan_copy_btn_{}, *lan_edit_btn_{};
+    QLabel *local_ip_value_{}, *local_ip_extra_{};
+    QPushButton* lan_copy_btn_{};
 #if defined(Q_OS_WIN)
-    ToggleSwitch* lan_browser_switch_{};
     QPushButton* lan_browser_copy_{};
+    QLabel* lan_browser_hint_{};
 #endif
     QComboBox* screens_{};
     QLabel *local_summary_ip_{}, *local_summary_display_{}, *privilege_status_{};

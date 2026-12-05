@@ -66,7 +66,7 @@ target_include_directories(p2premote_linux_host_session
 target_include_directories(p2premote_linux_host_session SYSTEM PUBLIC "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}")
 target_include_directories(p2premote_linux_host_session SYSTEM PRIVATE "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_host_session PRIVATE p2premote_update_core Qt6::Core Qt6::Network
-    OpenSSL::Crypto PkgConfig::LINUX_HOST_AUDIO pthread "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}")
+    p2premote_lan_trust OpenSSL::Crypto PkgConfig::LINUX_HOST_AUDIO pthread "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}")
 
 qt6_add_executable(p2premote_linux_host
     host/linux/main.cpp

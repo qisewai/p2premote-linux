@@ -75,6 +75,7 @@ private:
     static void Data(const char*, size_t, const char*, size_t, const char*, size_t, void*);
     static void Network(const char*, size_t, TraversalMode, const MiniRtcNetTrafficStats*, const char*, size_t, void*);
     void SendWorkspaceMessage(std::string_view kind) noexcept;
+    void ReceiveBrowserClipboard(std::string_view frame, bool on_control);
     std::string_view RemotePeer() const noexcept;
 
     const bool host_, allow_input_, diagnostics_, browser_;
@@ -96,6 +97,7 @@ private:
     std::unique_ptr<PluginHost> plugins_;
     std::unique_ptr<WinUserPluginBridge> user_plugin_bridge_;
     std::atomic_bool plugin_transport_{};
+    std::atomic_bool browser_clipboard_on_control_{};
     std::atomic_bool tunnel_registered_{};
     std::atomic_bool tunnel_transport_{};
     std::atomic_bool tunnel_send_closed_{};

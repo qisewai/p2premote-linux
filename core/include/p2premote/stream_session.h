@@ -17,6 +17,7 @@
 
 namespace p2premote {
 
+class DirectSignalServer;
 struct TunnelRuleSnapshot;
 
 enum class StreamState { idle, waiting, approval, negotiating, streaming, reconnecting, stopped };
@@ -95,6 +96,8 @@ public:
     bool DesktopControl() const noexcept;
     void EnableLanBrowser(bool enabled);
     std::uint16_t LanBrowserPort() const noexcept;
+    const char* LanPairingCode() const noexcept;
+    bool ConfirmLanHost(bool verified) noexcept;
     bool SubmitInput(InputPacket input);
     bool HasPluginMenu() const;
     std::vector<PluginMenuItem> PluginMenu() const;
@@ -127,7 +130,8 @@ public:
     std::vector<TunnelRuleSnapshot> TunnelRules() const;
 
 private:
-    void Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate);
+    void Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate,
+        std::unique_ptr<DirectSignalServer> listener = {});
     void Close(std::wstring status, bool intentional);
     void Recover(std::wstring status);
     void UpdateVideoSettings();

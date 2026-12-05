@@ -70,11 +70,19 @@ public:
 
     void SetDesktopInput(DesktopInputSink* desktop) {
         const std::lock_guard lock(mutex_);
-        desktop_ = desktop;
+        if (!desktop_input_closed_) desktop_ = desktop;
+    }
+
+    void CloseDesktopInput() {
+        const std::lock_guard lock(mutex_);
+        desktop_input_closed_ = true;
+        desktop_ = nullptr;
+        motion_.reset();
     }
 
     void PushInput(const InputPacket& input) {
         const std::lock_guard lock(mutex_);
+        if (desktop_input_closed_) return;
         if (desktop_ && input.kind != InputKind::cursor_ready) {
             if (const auto accepted = desktop_input_state_.Accept(input, GetTickCount64())) desktop_->Submit(*accepted);
         } else if (input.kind != InputKind::move) {
@@ -127,6 +135,7 @@ private:
     std::vector<StreamEvent> events_;
     std::optional<InputPacket> motion_;
     DesktopInputSink* desktop_{};
+    bool desktop_input_closed_{};
     InputReceiveState desktop_input_state_;
 };
 

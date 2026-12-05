@@ -4,6 +4,7 @@
 #include "plugin_host.h"
 #include "plugin_platform.h"
 #include <p2premote/core_api.h>
+#include <p2premote/lan_trust.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -138,8 +139,8 @@ p2p_stream* createCloud(const p2p_account* account, int32_t host, const QString&
 }
 
 p2p_stream* createLan(int32_t host, QWidget* video, const QString& address, const QString& code, quint16 port) {
-    if (host || address.isNull() || code.isNull()) {
-        fail(QStringLiteral("请输入远程设备地址及连接验证码"));
+    if (host || address.isEmpty()) {
+        fail(QStringLiteral("请输入远程设备地址"));
         return nullptr;
     }
     auto stream = std::make_unique<p2p_stream>(video);
@@ -192,16 +193,37 @@ p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host, const
 p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target, const p2p_lan_options_v2* options) {
     QWidget* video{};
     if (!resolveVideoParent(target, video)) return nullptr;
-    if (!options || !options->host_address || !options->access_code) {
-        fail(QStringLiteral("请输入远程设备地址及连接验证码"));
+    if (!options || !options->host_address) {
+        fail(QStringLiteral("请输入远程设备地址"));
         return nullptr;
     }
-    if (!QByteArrayView(options->host_address).isValidUtf8() || !QByteArrayView(options->access_code).isValidUtf8()) {
+    if (!QByteArrayView(options->host_address).isValidUtf8() ||
+        (options->access_code && !QByteArrayView(options->access_code).isValidUtf8())) {
         fail(QStringLiteral("输入必须使用有效的 UTF-8"));
         return nullptr;
     }
     return bindFullscreen(createLan(host, video, QString::fromUtf8(options->host_address),
         QString::fromUtf8(options->access_code), options->port), target);
+}
+
+const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
+    if (!stream || stream->session.lanPairingCode().empty()) return nullptr;
+    return stream->session.lanPairingCode().c_str();
+}
+
+int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified) {
+    return stream && stream->session.confirmLanHost(verified != 0) ? P2P_OK : P2P_PENDING;
+}
+
+int32_t p2p_lan_forget_host(const char* address, uint16_t port) {
+    if (!address || !*address) return fail(QStringLiteral("请输入局域网设备地址"));
+    try {
+        std::filesystem::remove(LanHostPin(lanViewerIdentityDirectory(), address,
+            port ? port : static_cast<uint16_t>(P2P_LAN_DEFAULT_PORT)));
+        return P2P_OK;
+    } catch (const std::exception& error) {
+        return fail(QString::fromUtf8(error.what()));
+    }
 }
 
 void p2p_stream_destroy(p2p_stream* stream) { delete stream; }

@@ -6,6 +6,7 @@
 #include "qpc.h"
 #include "service_worker_api.h"
 #include "win_desktop_capture.h"
+#include "win_lan_trust.h"
 
 #include <commctrl.h>
 #include <objbase.h>
@@ -230,7 +231,7 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         const auto video_parent = VideoParent(target);
         const auto& opt = Required(options);
         const auto code = FromUtf8(opt.access_code);
-        if (code.size() < 6 || code.size() > 32) {
+        if (!code.empty() && (code.size() < 6 || code.size() > 32)) {
             throw std::invalid_argument("局域网被控码长度需为 6 至 32 位");
         }
         if (!host && (!opt.host_address || !*opt.host_address || !video_parent)) {
@@ -253,6 +254,21 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         stream = new p2p_stream(host != 0, std::move(connection), video_parent, target);
     });
     return stream;
+}
+
+const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
+    return stream ? stream->session.LanPairingCode() : nullptr;
+}
+
+int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified) {
+    return stream && stream->session.ConfirmLanHost(verified != 0) ? P2P_OK : P2P_PENDING;
+}
+
+int32_t p2p_lan_forget_host(const char* address, uint16_t port) {
+    return Guard([&] {
+        if (!address || !*address) throw std::invalid_argument("请输入局域网设备地址");
+        std::filesystem::remove(LanHostPin(WinLanViewerIdentityDirectory(), address, port ? port : kLanDefaultPort));
+    });
 }
 
 struct p2p_lan_scanner {

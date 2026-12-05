@@ -659,7 +659,7 @@ std::shared_ptr<::rtc::DataChannel> DataChannelConnection::AddData(
     const std::string stream_id,
     const ConnectionCallbacks& callbacks,
     const std::function<void(void)> onOpen) {
-  auto dc = peer_connection->createDataChannel("ping-pong");
+  auto dc = peer_connection->createDataChannel(stream_id == "plugin" ? stream_id : "ping-pong");
   dc->onOpen(onOpen);
 
   dc->onClosed([stream_id]() { LOG_INFO("DataChannel closed: {}", stream_id); });

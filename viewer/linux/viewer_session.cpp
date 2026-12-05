@@ -19,6 +19,7 @@
 #include <QMessageAuthenticationCode>
 #include <QStandardPaths>
 #include <QSslConfiguration>
+#include <QSysInfo>
 #include <QtEndian>
 
 #include <openssl/crypto.h>
@@ -222,6 +223,12 @@ std::vector<p2premote::TunnelRuleSnapshot> ViewerSession::tunnelRules() const {
     return tunnel_ ? tunnel_->Rules() : std::vector<p2premote::TunnelRuleSnapshot>{};
 }
 
+std::filesystem::path lanViewerIdentityDirectory() {
+    const auto path = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    if (path.isEmpty()) throw std::runtime_error("无法打开本机局域网身份目录");
+    return std::filesystem::path(path.toStdString()) / "lan-viewer";
+}
+
 void ViewerSession::open(const QString& host, quint16 port, const QString& code) {
     if (isOpen()) close();
     else clearReconnect();
@@ -230,12 +237,13 @@ void ViewerSession::open(const QString& host, quint16 port, const QString& code)
         return;
     }
     const auto address = host.trimmed();
-    if (address.isEmpty() || !port || code.size() < 6 || code.size() > 32) {
-        stop(QStringLiteral("请输入被控端地址及 6 至 32 位验证码。"));
+    if (address.isEmpty() || !port || (!code.isEmpty() && (code.size() < 6 || code.size() > 32))) {
+        stop(QStringLiteral("请输入有效的被控端地址。独立测试主机的验证码为 6 至 32 位。"));
         return;
     }
 
-    const auto key = QCryptographicHash::hash(p2premote::lan_access_key_prefix + code.toUtf8(), QCryptographicHash::Sha256);
+    const auto key = code.isEmpty() ? QByteArray{} :
+        QCryptographicHash::hash(p2premote::lan_access_key_prefix + code.toUtf8(), QCryptographicHash::Sha256);
     openWithKey(address, port, key, false);
 }
 
@@ -254,7 +262,46 @@ void ViewerSession::openWithKey(const QString& host, quint16 port, const QByteAr
     state_ = State::challenge;
     if (!reconnecting && statusChanged) statusChanged(QStringLiteral("正在连接 %1:%2…").arg(host).arg(port));
     timeout_.start(8000);
-    socket_.connectToHost(host, port);
+    if (!key.isEmpty()) {
+        socket_.connectToHost(host, port);
+        return;
+    }
+    using Client = p2premote::LanTrustClient;
+    try {
+        trusted_lan_ = std::make_unique<Client>(host.toStdString(), port, QSysInfo::machineHostName().toStdString(),
+            lanViewerIdentityDirectory(), [this, generation = generation_](Client::Event event, std::string text) {
+                QMetaObject::invokeMethod(this, [this, generation, event, text = std::move(text)] {
+                    if (generation != generation_) return;
+                    const auto status = QString::fromStdString(text);
+                    switch (event) {
+                    case Client::Event::confirm_host:
+                        lan_pairing_code_ = text;
+                        [[fallthrough]];
+                    case Client::Event::waiting:
+                        state_ = State::approval;
+                        timeout_.start(34000);
+                        if (statusChanged) statusChanged(lan_pairing_code_.empty()
+                            ? QStringLiteral("请让被控端确认连接。核对数字 %1。").arg(status)
+                            : QStringLiteral("请核对两端的配对数字，并在被控端确认。"));
+                        break;
+                    case Client::Event::accepted:
+                        lan_pairing_code_.clear();
+                        accept(status);
+                        break;
+                    case Client::Event::message: {
+                        const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(text));
+                        if (doc.isObject()) handleFrame(doc.object());
+                        else stop(QStringLiteral("收到无效的局域网信令。"));
+                        break;
+                    }
+                    case Client::Event::denied: stop(status); break;
+                    case Client::Event::lost: recover(status); break;
+                    }
+                }, Qt::QueuedConnection);
+            }, !reconnecting);
+    } catch (const std::exception& error) {
+        stop(QString::fromUtf8(error.what()));
+    }
 }
 
 void ViewerSession::openCloud(CloudConnection connection, const QString& device, bool diagnostics) {
@@ -300,6 +347,7 @@ int ViewerSession::state() const {
 void ViewerSession::close() {
     if (!isOpen()) return;
     sendInput(InputKind::reset);
+    if (trusted_lan_) trusted_lan_->End(R"({"type":"ended","payload":"Viewer ended the session"})");
     if (socket_.state() == QAbstractSocket::ConnectedState) {
         sendFrame({{"type", "ended"}, {"payload", "Viewer ended the session"}});
         socket_.flush();
@@ -310,6 +358,13 @@ void ViewerSession::close() {
     }
     clearReconnect();
     stop(QStringLiteral("已断开。"));
+}
+
+bool ViewerSession::confirmLanHost(bool verified) {
+    if (!trusted_lan_ || lan_pairing_code_.empty()) return false;
+    trusted_lan_->Confirm(verified);
+    lan_pairing_code_.clear();
+    return true;
 }
 
 void ViewerSession::clearReconnect() {
@@ -323,6 +378,8 @@ void ViewerSession::clearReconnect() {
 
 void ViewerSession::teardownTransport() {
     ++generation_;
+    trusted_lan_.reset();
+    lan_pairing_code_.clear();
     tunnel_recv_generation_.store(0, std::memory_order_release);
     timeout_.stop();
     plugin_timer_.stop();
@@ -452,6 +509,10 @@ void ViewerSession::attemptReconnect() {
 
 bool ViewerSession::sendFrame(const QJsonObject& message) {
     const auto json = QJsonDocument(message).toJson(QJsonDocument::Compact);
+    if (trusted_lan_) {
+        try { trusted_lan_->Send(json.toStdString()); return true; }
+        catch (...) { return false; }
+    }
     if (cloud_) {
         if (web_socket_.state() != QAbstractSocket::ConnectedState || json.size() > max_frame_bytes ||
             web_socket_.bytesToWrite() > max_frame_bytes) return false;

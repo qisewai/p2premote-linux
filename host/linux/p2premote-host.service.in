@@ -14,6 +14,10 @@ User=root
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
+StateDirectory=p2premote
+StateDirectoryMode=0700
+RuntimeDirectory=p2premote
+RuntimeDirectoryMode=0755
 LogsDirectory=p2premote
 LogsDirectoryMode=0700
 

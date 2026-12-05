@@ -9,7 +9,9 @@
 </head>
 <body>
     <main id="workspace">
-        <video id="desktop" tabindex="0" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
+                  autocapitalize="off" inputmode="none" hidden></textarea>
         <form id="connect">
             <h1>局域网主控</h1>
             <label for="code">连接码</label>
@@ -57,8 +59,20 @@
                     </select>
                 </fieldset>
                 <p id="quality-status" role="status"></p>
+                <details id="clipboard-controls" hidden>
+                    <summary>剪贴板</summary>
+                    <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"
+                              placeholder="在此粘贴文本，或读取被控端剪贴板" autocomplete="off" spellcheck="false"></textarea>
+                    <div class="clipboard-actions">
+                        <button id="clipboard-send" type="button" disabled>发送到被控端</button>
+                        <button id="clipboard-read" type="button" disabled>读取被控端</button>
+                        <button id="clipboard-copy" type="button" disabled>复制到本机</button>
+                    </div>
+                    <p id="clipboard-status" role="status"></p>
+                </details>
             </section>
         </section>
+        <p id="clipboard-notice" role="status"></p>
     </main>
 </body>
 </html>

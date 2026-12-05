@@ -45,12 +45,13 @@ target_include_directories(p2premote_linux_core PUBLIC core/include
 target_include_directories(p2premote_linux_core SYSTEM PRIVATE
     "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}" "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6::WebSockets Qt6::OpenGLWidgets
-    OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_PULSE PkgConfig::LINUX_FUSE3
+    p2premote_lan_trust OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_PULSE PkgConfig::LINUX_FUSE3
     "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}" dl)
 
 qt6_add_executable(p2premote_linux_viewer
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
+    viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp
     viewer/qt/event_log.h

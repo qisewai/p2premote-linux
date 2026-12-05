@@ -1,5 +1,7 @@
 #include <p2premote/session_policy.h>
+#include <p2premote/lan_trust_client.h>
 
+#include "desktop_target.h"
 #include "lan_signal_server.h"
 
 #include <arpa/inet.h>
@@ -21,6 +23,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <map>
 #include <stdexcept>
@@ -205,6 +208,26 @@ std::string FormatPeerIp(const sockaddr_in& addr) {
     return inet_ntop(AF_INET, &addr.sin_addr, buf, sizeof(buf)) ? std::string(buf) : std::string("unknown");
 }
 
+bool SameLan(int socket, const sockaddr_in& peer) {
+    sockaddr_in local{};
+    socklen_t length = sizeof(local);
+    if (getsockname(socket, reinterpret_cast<sockaddr*>(&local), &length) != 0) return false;
+    const auto local_ip = local.sin_addr.s_addr;
+    const auto peer_ip = peer.sin_addr.s_addr;
+    if ((ntohl(local_ip) >> 24) == 127) return (ntohl(peer_ip) >> 24) == 127;
+    ifaddrs* interfaces{};
+    if (getifaddrs(&interfaces) != 0) return false;
+    const std::unique_ptr<ifaddrs, decltype(&freeifaddrs)> holder(interfaces, freeifaddrs);
+    for (auto* item = interfaces; item; item = item->ifa_next) {
+        if (!item->ifa_addr || !item->ifa_netmask || item->ifa_addr->sa_family != AF_INET ||
+            !(item->ifa_flags & IFF_UP)) continue;
+        const auto ip = reinterpret_cast<const sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr;
+        const auto mask = reinterpret_cast<const sockaddr_in*>(item->ifa_netmask)->sin_addr.s_addr;
+        if (ip == local_ip && mask && (ip & mask) == (peer_ip & mask)) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 std::string JsonEscape(std::string_view text) {
@@ -375,9 +398,10 @@ std::string RelayMiniRtcJson(std::string_view payload, bool from_host) {
 }
 
 LanSignalServer::LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
-    Callbacks callbacks, std::uint16_t discovery_port)
+    Callbacks callbacks, std::uint16_t discovery_port, bool device_trust, std::unique_ptr<LanTrustHost> trust)
     : callbacks_(std::move(callbacks)), display_name_(std::move(display_name)),
-      port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port) {}
+      port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port),
+      device_trust_(device_trust), trust_(std::move(trust)) {}
 
 LanSignalServer::~LanSignalServer() {
     Stop();
@@ -395,6 +419,18 @@ bool LanSignalServer::Start() {
         listen(listener.Get(), 16) != 0) {
         std::cerr << "[lan] failed to bind/listen TCP port " << port_ << ": " << std::strerror(errno) << '\n';
         return false;
+    }
+    if (device_trust_ && !trust_) {
+        try {
+            trust_ = std::make_unique<LanTrustHost>("/var/lib/p2premote/lan-trust", lan_control_socket, [] {
+                const auto target = ActiveUserDesktop();
+                return target && target->logged_in()
+                    ? LanDesktopOwner{std::to_string(target->uid), target->unlocked} : LanDesktopOwner{};
+            });
+        } catch (const std::exception& error) {
+            std::cerr << "[lan] " << error.what() << '\n';
+            return false;
+        }
     }
     worker_ = std::jthread([this, listener = std::move(listener)](std::stop_token stop) {
         Run(stop, listener.Get());
@@ -431,7 +467,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     const auto port = port_;
     const auto discovery_port = discovery_port_;
     const auto key = Sha256(lan_access_key_prefix + access_code_);
-    const auto instance_id = RandomHex(8);
+    const auto instance_id = trust_ ? trust_->Identity().DeviceId() : RandomHex(8);
 
     int yes = 1;
 
@@ -473,14 +509,29 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
         std::uint64_t deadline;
         FrameReader reader;
     };
+    struct TrustedAdmission {
+        FdGuard socket;
+        std::unique_ptr<LanTlsSocket> tls;
+        std::string ip;
+        LanViewerAuthorization grant;
+    };
     std::map<std::string, FailureState> failures;
     std::vector<PendingClient> pending;
     FdGuard client_fd;
     FrameReader reader;
+    std::unique_ptr<LanTlsSocket> client_tls;
+    LanTlsFrameReader tls_reader;
+    LanViewerAuthorization authorization;
+    std::uint64_t check_owner_at{};
     std::uint64_t media_deadline = 0;
     std::uint64_t next_beacon = 0;
+    std::future<TrustedAdmission> admission;
+    std::jthread admission_worker;
 
     auto close_client = [&](std::string reason) {
+        client_tls.reset();
+        tls_reader = {};
+        authorization = {};
         client_fd.Reset();
         reader.Clear();
         if (callbacks_.on_ended) callbacks_.on_ended(reason);
@@ -490,8 +541,72 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
         outbound_.clear();
     };
 
+    auto send_client = [&](std::string_view type, std::string_view payload) {
+        if (!client_tls) return SendTyped(client_fd.Get(), type, payload);
+        return SendLanFrame(*client_tls, "{\"type\":\"" + JsonEscape(type) + "\",\"payload\":\"" +
+            JsonEscape(payload) + "\"}", stop);
+    };
+
+    auto accept_trusted = [&](FdGuard incoming, std::string ip) {
+        std::promise<TrustedAdmission> result;
+        admission = result.get_future();
+        admission_worker = std::jthread([trust = trust_.get(), result = std::move(result),
+            candidate = TrustedAdmission{std::move(incoming), {}, std::move(ip), {}},
+            occupied = static_cast<bool>(client_fd)](std::stop_token cancel) mutable {
+            try {
+                candidate.tls = std::make_unique<LanTlsSocket>(trust->Identity(),
+                    static_cast<std::uintptr_t>(candidate.socket.Get()));
+                if (candidate.tls->Handshake(true, cancel)) {
+                    candidate.grant = AuthorizeLanViewer(*trust, *candidate.tls, candidate.ip, cancel, occupied);
+                    result.set_value(std::move(candidate));
+                    return;
+                }
+            } catch (const std::exception& error) {
+                std::cerr << "[lan] " << error.what() << '\n';
+            }
+            result.set_value(TrustedAdmission{});
+        });
+    };
+
     while (!stop.stop_requested()) {
         const auto now = NowMs();
+        if (admission.valid() && admission.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto candidate = admission.get();
+            admission_worker.join();
+            if (candidate.tls) {
+                const auto& grant = candidate.grant;
+                const bool allowed = grant.decision != LanTrustDecision::deny && trust_->Owner().id == grant.owner_id &&
+                    (grant.decision != LanTrustDecision::remember || trust_->IsTrusted(grant.peer_id, grant.owner_id));
+                const bool control = allowed && callbacks_.allow_control && callbacks_.allow_control();
+                if (!allowed || (client_fd && !control)) {
+                    SendLanFrame(*candidate.tls, grant.busy ? "busy" : "denied", stop);
+                    if (!grant.busy) failures[candidate.ip] = {kMaxAuthFailures, now + 5000};
+                } else {
+                    if (client_fd) {
+                        const std::string reason = "另一台主控已接管连接";
+                        send_client("ended", reason);
+                        close_client(reason);
+                    }
+                    if (SendLanFrame(*candidate.tls, control ? "control" : "view", stop)) {
+                        failures.erase(candidate.ip);
+                        client_fd = std::move(candidate.socket);
+                        client_tls = std::move(candidate.tls);
+                        authorization = std::move(candidate.grant);
+                        check_owner_at = 0;
+                        media_connected_.store(false, std::memory_order_release);
+                        media_deadline = NowMs() + kMediaConnectTimeoutMs;
+                        if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control);
+                    }
+                }
+            }
+        }
+        if (client_tls && now >= check_owner_at) {
+            check_owner_at = now + 250;
+            if (trust_->Owner().id != authorization.owner_id || (authorization.decision == LanTrustDecision::remember &&
+                !trust_->IsTrusted(authorization.peer_id, authorization.owner_id))) {
+                EndActiveClient("本机已撤销这次局域网连接的授权");
+            }
+        }
         const bool media_connected = media_connected_.load(std::memory_order_acquire);
         if (client_fd && !media_connected && now >= media_deadline &&
             !end_client_.load(std::memory_order_acquire)) {
@@ -510,7 +625,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                 batch.swap(outbound_);
             }
             for (const auto& [kind, payload] : batch) {
-                const bool sent = SendTyped(client_fd.Get(), kind, payload);
+                const bool sent = send_client(kind, payload);
                 if (!sent || kind == "ended") {
                     close_client(sent ? payload : "Viewer connection lost");
                     break;
@@ -545,9 +660,13 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             }
         }
 
-        if (client_idx >= 0 && (pfds[client_idx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) {
+        if (client_idx >= 0 && (client_tls || (pfds[client_idx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)))) {
             std::vector<std::string> frames;
-            if (!reader.Pump(client_fd.Get(), frames)) {
+            if (client_tls) {
+                std::string frame;
+                if (!tls_reader.Next(*client_tls, frame)) close_client("Viewer disconnected");
+                else if (!frame.empty()) frames.push_back(std::move(frame));
+            } else if (!reader.Pump(client_fd.Get(), frames)) {
                 close_client("Viewer disconnected");
             }
             for (const auto& frame : frames) {
@@ -562,7 +681,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                         const auto relayed = RelayMiniRtcJson(payload, false);
                         if (callbacks_.on_minirtc) callbacks_.on_minirtc(relayed);
                     } catch (const std::exception& err) {
-                        SendTyped(client_fd.Get(), "error", "局域网媒体信令格式无效");
+                        send_client("error", "局域网媒体信令格式无效");
                         close_client(err.what());
                         break;
                     }
@@ -587,7 +706,13 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                 setsockopt(incoming.Get(), IPPROTO_TCP, TCP_KEEPCNT, &keepcnt, sizeof(keepcnt));
                 auto ip = FormatPeerIp(peer_addr);
                 const auto failure = failures.find(ip);
-                if (failure != failures.end() && failure->second.count >= kMaxAuthFailures &&
+                if (trust_) {
+                    if (!admission.valid() && SameLan(incoming.Get(), peer_addr) &&
+                        (failures.contains(ip) || failures.size() < 256) &&
+                        (failure == failures.end() || failure->second.expires <= now)) {
+                        accept_trusted(std::move(incoming), std::move(ip));
+                    }
+                } else if (failure != failures.end() && failure->second.count >= kMaxAuthFailures &&
                     failure->second.expires > now) {
                     SendTyped(incoming.Get(), "error", "验证码错误次数过多，请稍后再试", 0);
                 } else if (client_fd || pending.size() >= kMaxPendingClients) {
@@ -646,7 +771,8 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     }
 
     if (client_fd) {
-        SendTyped(client_fd.Get(), "ended", "Host shutting down", 0);
+        if (client_tls) client_tls->Shutdown();
+        else SendTyped(client_fd.Get(), "ended", "Host shutting down", 0);
         close_client("Host shutting down");
     }
 }

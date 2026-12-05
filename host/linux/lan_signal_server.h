@@ -1,9 +1,12 @@
 #pragma once
 
+#include <p2premote/lan_trust.h>
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -33,7 +36,8 @@ public:
     };
 
     LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
-        Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort);
+        Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort, bool device_trust = false,
+        std::unique_ptr<LanTrustHost> trust = {});
     ~LanSignalServer();
 
     LanSignalServer(const LanSignalServer&) = delete;
@@ -56,6 +60,8 @@ private:
     std::uint16_t port_{};
     std::string access_code_;
     std::uint16_t discovery_port_{};
+    bool device_trust_{};
+    std::unique_ptr<LanTrustHost> trust_;
     std::mutex mutex_;
     std::deque<std::pair<std::string, std::string>> outbound_;
     std::atomic_bool end_client_{false};

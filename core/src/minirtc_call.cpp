@@ -34,6 +34,14 @@ constexpr char motion_name[] = "pointer";
 constexpr char cursor_name[] = "cursor";
 constexpr char plugin_name[] = "plugin";
 
+bool BrowserClipboardPacket(const PluginPacket& packet, bool incoming) noexcept {
+    if (packet.id != "clipboard-sync") return false;
+    const auto type = packet.type;
+    if (incoming) return type == "manual_hello" || type == "read_text" || type == "write_text" || type == "watch_copy";
+    return type == "manual_ready" || type == "text_result" || type == "text_written" ||
+        type == "text_error" || type == "unavailable" || type == "copy_supported" || type == "copy_armed";
+}
+
 struct SdpChannels {
     bool control{}, data_srtp{}, fingerprint{}, plugin{}, tunnel{}, other_sender{}, sctp{};
 };
@@ -235,14 +243,20 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     }
     params.on_receive_data_buffer = Data;
     params.on_net_status_report = Network;
-    if (!browser_ && (allow_input_ || diagnostics_)) {
+    if (allow_input_ || diagnostics_) {
         try {
             const auto send_plugin = [this](std::string_view frame) {
-                return connected_.load() && api_->send_reliable(peer_, frame.data(), frame.size(), plugin_name) == 0;
+                if (browser_) {
+                    const auto packet = DecodePluginPacket(frame);
+                    // The user bridge retries failed sends before reading the next packet.
+                    if (!packet || !BrowserClipboardPacket(*packet, false)) return true;
+                }
+                const auto* label = browser_clipboard_on_control_.load() ? controls_name : plugin_name;
+                return connected_.load() && api_->send_reliable(peer_, frame.data(), frame.size(), label) == 0;
             };
             plugins_ = std::make_unique<PluginHost>(host_, send_plugin,
                 std::filesystem::path{}, [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
-                std::move(overlays), diagnostics_);
+                std::move(overlays), diagnostics_, browser_);
             if (host_ && allow_input_ && !diagnostics_ && RestrictedHostAccount()) {
                 user_plugin_bridge_ = std::make_unique<WinUserPluginBridge>(send_plugin);
             }
@@ -355,8 +369,9 @@ void MiniRtcCall::ReceiveSignal(const std::string& payload) {
         if (!channels.fingerprint || !expected_data) {
             throw std::runtime_error("对端会话协议不匹配，请将主控端和被控端更新为同一版本");
         }
-        plugin_transport_.store(channels.plugin);
-        if (!channels.plugin) SetPluginsConnected(false);
+        const bool plugin_transport = browser_ ? channels.sctp && plugins_ != nullptr : channels.plugin;
+        plugin_transport_.store(plugin_transport);
+        if (!plugin_transport) SetPluginsConnected(false);
         tunnel_transport_.store(channels.tunnel && tunnel_registered_.load() && !diagnostics_ && allow_input_);
     }
     if (kind == L"offer" || kind == L"user_join_transmission") {
@@ -423,6 +438,10 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
     if (!data || !source || !self.connected_.load()) return;
     const std::string_view label(source, source_size);
     if (self.diagnostics_ && label != plugin_name) return;
+    if (self.browser_ && (label == plugin_name || (label == controls_name && size && data[0] == 1))) {
+        self.ReceiveBrowserClipboard({data, size}, label == controls_name);
+        return;
+    }
     if (label == controls_name || (self.host_ && label == motion_name)) {
         const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data), size);
         if (label == controls_name) {
@@ -493,6 +512,19 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
             } catch (...) {}
         }
     }
+}
+
+void MiniRtcCall::ReceiveBrowserClipboard(std::string_view frame, bool on_control) {
+    if (!host_ || !allow_input_ || !plugins_ || !workspace_running_.load()) return;
+    const auto packet = DecodePluginPacket(frame);
+    if (!packet || !BrowserClipboardPacket(*packet, true)) return;
+    // The browser changes lanes only during negotiation, before any text requests.
+    if (on_control && packet->type == "manual_hello" && packet->payload == "1") {
+        browser_clipboard_on_control_.store(true);
+    }
+    if (browser_clipboard_on_control_.load() != on_control) return;
+    if (user_plugin_bridge_) user_plugin_bridge_->Receive(frame);
+    else plugins_->Receive(frame);
 }
 
 void MiniRtcCall::Audio(const char* data, size_t size, const char*, size_t, const char* source, size_t source_size,

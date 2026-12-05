@@ -49,9 +49,7 @@ struct HostConfig {
     bool relay_only{};
 
     bool lan_enabled{};
-    bool lan_browser_enabled{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
-    std::wstring lan_access_code;
     bool unattended{};
     std::wstring client_path, client_hash;
 
@@ -63,15 +61,12 @@ struct HostConfig {
     }
 
     bool HasLan() const noexcept {
-        return lan_enabled && lan_access_code.size() >= 6 && lan_access_code.size() <= 32;
+        return lan_enabled;
     }
 
     ~HostConfig() {
         if (!password.empty()) {
             SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
-        }
-        if (!lan_access_code.empty()) {
-            SecureZeroMemory(lan_access_code.data(), lan_access_code.size() * sizeof(wchar_t));
         }
     }
 };
@@ -172,11 +167,9 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
         cfg.monitor_index = static_cast<int>(obj.GetNamedNumber(L"monitor_index", 0));
         cfg.relay_only = obj.GetNamedBoolean(L"relay_only", false);
         cfg.lan_enabled = obj.GetNamedBoolean(L"lan_enabled", false);
-        cfg.lan_browser_enabled = obj.GetNamedBoolean(L"lan_browser_enabled", false);
         const double raw_port = obj.GetNamedNumber(L"lan_port", static_cast<double>(P2P_LAN_DEFAULT_PORT));
         cfg.lan_port = (raw_port >= 1.0 && raw_port <= 65535.0)
             ? static_cast<std::uint16_t>(raw_port) : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
-        cfg.lan_access_code = obj.GetNamedString(L"lan_access_code", L"").c_str();
         cfg.client_path = obj.GetNamedString(L"client_path", L"");
         cfg.client_hash = obj.GetNamedString(L"client_hash", L"");
         cfg.unattended = obj.GetNamedBoolean(L"unattended", false);
@@ -198,7 +191,6 @@ struct WorkerSharedStatus {
     bool lan_enabled{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     int lan_state{P2P_IDLE};
-    bool lan_browser_enabled{};
     std::uint16_t lan_browser_port{};
     bool lan_desktop_control{};
     bool unattended{};
@@ -226,7 +218,7 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     obj.SetNamedValue(L"desktop_control", JsonValue::CreateBooleanValue(shared.desktop_control));
     obj.SetNamedValue(L"lan_enabled", JsonValue::CreateBooleanValue(shared.lan_enabled));
     obj.SetNamedValue(L"lan_port", JsonValue::CreateNumberValue(shared.lan_port));
-    obj.SetNamedValue(L"lan_browser_enabled", JsonValue::CreateBooleanValue(shared.lan_browser_enabled));
+    obj.SetNamedValue(L"lan_browser_enabled", JsonValue::CreateBooleanValue(shared.lan_enabled));
     obj.SetNamedValue(L"lan_browser_port", JsonValue::CreateNumberValue(shared.lan_browser_port));
     obj.SetNamedValue(L"lan_state", JsonValue::CreateNumberValue(shared.lan_state));
     obj.SetNamedValue(L"lan_desktop_control", JsonValue::CreateBooleanValue(shared.lan_desktop_control));
@@ -546,12 +538,10 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
     SetLanWorkerStatus(shared, P2P_WAITING, L"[系统服务] 正在启动局域网直连监听 (SYSTEM)…",
         false, cfg.lan_port, cfg.monitor_index);
     while (!exit.Pending()) {
-        const auto code = winrt::to_string(cfg.lan_access_code);
-        const p2p_lan_options_v2 settings{nullptr, cfg.lan_port, code.c_str(), 1, nullptr, nullptr};
+        const p2p_lan_options_v2 settings{nullptr, cfg.lan_port, nullptr, 1, nullptr, nullptr};
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
             p2p_stream_create_lan_v2(1, nullptr, &settings), p2p_stream_destroy);
-        if (!stream || (cfg.lan_browser_enabled &&
-                p2p_service_enable_lan_browser(stream.get(), 1) != P2P_OK) ||
+        if (!stream || p2p_service_enable_lan_browser(stream.get(), 1) != P2P_OK ||
             p2p_service_start_console_host(stream.get()) != P2P_OK) {
             const std::wstring error = CoreError(L"无法启动局域网接收");
             SetLanWorkerStatus(shared, P2P_STOPPED, L"[系统服务] " + error, false, cfg.lan_port);
@@ -766,7 +756,6 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             shared.foreground_lease = lease_name;
             shared.lan_enabled = run_lan;
             shared.lan_port = cfg->lan_port;
-            shared.lan_browser_enabled = run_lan && cfg->lan_browser_enabled;
             shared.lan_browser_port = 0;
             shared.unattended = cfg->unattended;
             shared.monitor_index = cfg->monitor_index;
@@ -1081,7 +1070,6 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
                 }
             };
             if (field == L"lan") merge({L"lan_enabled", L"lan_port", L"lan_access_code"});
-            else if (field == L"browser") merge({L"lan_browser_enabled"});
             else if (field == L"monitor") merge({L"monitor_index"});
             else if (field == L"cloud") merge({L"server", L"user", L"password", L"installation_id",
                 L"device_id", L"relay_only"});
@@ -1089,6 +1077,8 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             obj = std::move(stored);
         } else if (mode == L"--install") {
             if (!SetServicePortForward(obj.GetNamedBoolean(L"port_forward_enabled", true))) return 3;
+        } else if (mode == L"--upgrade") {
+            obj.SetNamedValue(L"lan_enabled", JsonValue::CreateBooleanValue(true));
         } else if (mode == L"--disable-cloud") {
             for (auto key : {L"server", L"user", L"password", L"installation_id", L"device_id"}) {
                 if (obj.HasKey(key)) obj.Remove(key);

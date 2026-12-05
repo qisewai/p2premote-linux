@@ -43,7 +43,7 @@ int main(int argc, char* argv[]) {
     const QCommandLineOption stun_only(QStringLiteral("stun-only"), QStringLiteral("仅使用直连"));
     const QCommandLineOption relay_only(QStringLiteral("relay-only"), QStringLiteral("仅使用 TURN 中继"));
     const QCommandLineOption lan_connect(QStringLiteral("lan-connect"), QStringLiteral("局域网直连目标 IP[:端口]"), QStringLiteral("地址"));
-    const QCommandLineOption lan_code(QStringLiteral("lan-code"), QStringLiteral("局域网固定被控码"), QStringLiteral("被控码"));
+    const QCommandLineOption lan_code(QStringLiteral("lan-code"), QStringLiteral("连接独立桌面或测试主机时使用的验证码"), QStringLiteral("被控码"));
     parser.addOptions({stun, stun_only, relay_only, lan_connect, lan_code});
     QCommandLineOption after_update(QStringLiteral("after-update"));
     after_update.setFlags(QCommandLineOption::HiddenFromHelp);
@@ -117,7 +117,7 @@ int main(int argc, char* argv[]) {
 #if defined(Q_OS_WIN)
     if (parser.isSet(lan_host)) {
         const auto port = static_cast<std::uint16_t>(parser.isSet(lan_port) ? parser.value(lan_port).toUShort() : P2P_LAN_DEFAULT_PORT);
-        window.startLanHostFromCli(parser.value(lan_code), port);
+        window.startLanHostFromCli(port);
     } else
 #endif
     if (parser.isSet(lan_connect)) {

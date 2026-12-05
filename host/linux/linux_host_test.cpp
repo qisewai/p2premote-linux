@@ -8,6 +8,7 @@
 #include "host_session.h"
 
 #include <p2premote/user_bridge_protocol.h>
+#include <p2premote/lan_trust_client.h>
 #include <linux/input-event-codes.h>
 #include <arpa/inet.h>
 #include <poll.h>
@@ -80,6 +81,90 @@ void CheckListener() {
     const auto second = next_client();
     close(second);
     close(first);
+    server.Stop();
+}
+
+void CheckTrustedTakeover() {
+    using namespace p2premote;
+    using namespace p2premote::linux_host;
+    using namespace std::chrono_literals;
+    const LanDesktopOwner owner{"1000", true};
+    struct TestDirectory {
+        std::filesystem::path path;
+        ~TestDirectory() { std::error_code error; std::filesystem::remove_all(path, error); }
+    } directory{std::filesystem::temp_directory_path() / ("p2premote-takeover-" + LanRandomId())};
+    auto trust = std::make_unique<LanTrustHost>(directory.path / "host", "", [owner] { return owner; });
+    auto* host = trust.get();
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const auto reserved = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    socklen_t size = sizeof(address);
+    Check(reserved >= 0 && bind(reserved, reinterpret_cast<sockaddr*>(&address), size) == 0);
+    Check(getsockname(reserved, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+    close(reserved);
+    const auto port = ntohs(address.sin_port);
+    std::atomic_int started{};
+    std::atomic_int ended{};
+    LanSignalServer server("Takeover test", port, "", {
+        [] { return true; },
+        [&](const std::string&, bool control) {
+            Check(control && ended.load() == started.load());
+            ++started;
+        },
+        {},
+        [&](const std::string&) { ++ended; },
+    }, 0, true, std::move(trust));
+    Check(server.Start());
+
+    const auto wait_for = [](auto ready) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    const auto approve = [&](LanTrustClient& client, bool takeover, std::string_view decision) {
+        std::string row;
+        Check(wait_for([&] {
+            const auto reply = host->Command("list", owner);
+            if (!reply.starts_with("ok\npair\t")) return false;
+            row = reply.substr(8, reply.find('\n', 8) - 8);
+            return true;
+        }));
+        Check(row.ends_with("\ttakeover") == takeover);
+        client.Confirm(true);
+        Check(host->Command("decide " + row.substr(0, 64) + " " + std::string(decision), owner) == "ok\n");
+    };
+    std::atomic_bool first_accepted{};
+    std::atomic_bool first_ended{};
+    LanTrustClient first("127.0.0.1", port, "First viewer", directory.path / "first",
+        [&](LanTrustClient::Event event, std::string payload) {
+            if (event == LanTrustClient::Event::accepted && payload == "control") first_accepted = true;
+            if (event == LanTrustClient::Event::message && ExtractJsonString(payload, "type") == "ended") {
+                first_ended = ExtractJsonString(payload, "payload") == "另一台主控已接管连接";
+            }
+        }, true);
+    approve(first, false, "remember");
+    Check(wait_for([&] { return first_accepted && started == 1; }));
+
+    std::atomic_bool second_accepted{};
+    LanTrustClient second("127.0.0.1", port, "Second viewer", directory.path / "second",
+        [&](LanTrustClient::Event event, std::string payload) {
+            if (event == LanTrustClient::Event::accepted && payload == "control") second_accepted = true;
+        }, true);
+    approve(second, true, "once");
+    Check(wait_for([&] { return first_ended && second_accepted && ended == 1 && started == 2; }));
+
+    // Reuse the first viewer's saved trust and require no new approval.
+    std::atomic_bool trusted_accepted{};
+    LanTrustClient trusted("127.0.0.1", port, "First viewer", directory.path / "first",
+        [&](LanTrustClient::Event event, std::string payload) {
+            if (event == LanTrustClient::Event::accepted && payload == "control") trusted_accepted = true;
+        }, true);
+    Check(wait_for([&] { return trusted_accepted && ended == 2 && started == 3; }));
+    Check(!host->Command("list", owner).starts_with("ok\npair\t"));
     server.Stop();
 }
 
@@ -631,6 +716,7 @@ int main() {
     Check(static_cast<unsigned char>(pkt[28]) == 0xff);
 
     CheckListener();
+    CheckTrustedTakeover();
     std::cout << "linux_host_test passed\n";
     return 0;
 }

@@ -3,6 +3,7 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network)
 add_executable(p2premote_qt WIN32
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
+    viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp
     viewer/qt/event_log.h
@@ -44,6 +45,7 @@ set_target_properties(p2premote_qt PROPERTIES
     AUTOMOC ON
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 target_compile_features(p2premote_qt PRIVATE cxx_std_20)
+target_include_directories(p2premote_qt PRIVATE proto/include)
 target_compile_definitions(p2premote_qt PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(p2premote_qt PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_link_libraries(p2premote_qt PRIVATE p2premote_core p2premote_update_core Qt6::Widgets Qt6::Network advapi32 crypt32 dwmapi shell32 windowsapp)

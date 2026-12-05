@@ -28,6 +28,7 @@ inline constexpr unsigned kDefaultHostFps = 60;
 
 struct HostConfig {
     bool system_service{};
+    bool lan_trust{};
     std::string access_code;
     std::string display_name;
     std::uint16_t port{kDefaultLanPort};

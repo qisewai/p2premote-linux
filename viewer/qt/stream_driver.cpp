@@ -1,5 +1,7 @@
 #include "stream_driver.h"
 
+#include <QMessageBox>
+#include <QPushButton>
 #include <QString>
 #if defined(Q_OS_WIN)
 #include <windows.h>
@@ -39,7 +41,8 @@ StreamDriver::StreamDriver(p2p_account* account, bool host, const QString& devic
 }
 
 StreamDriver::StreamDriver(const LanConnectOptions& lan, const p2p_render_target_v2& target,
-    const LaunchOptions& options, QObject* parent) : QObject(parent) {
+    const LaunchOptions& options, QWidget* pairing_surface, QObject* parent)
+    : QObject(parent), pairing_surface_(pairing_surface) {
     const auto ice_trace = QString::fromStdWString(options.ice_trace).toUtf8();
     const auto latency_trace = QString::fromStdWString(options.latency_trace).toUtf8();
     const auto address = QString::fromStdWString(lan.host).toUtf8();
@@ -89,6 +92,7 @@ void StreamDriver::initTimersAndWaits() {
 }
 
 StreamDriver::~StreamDriver() {
+    if (lan_pairing_) delete lan_pairing_.data();
 #if defined(Q_OS_WIN)
     for (auto& notifier : waits_) setWait(notifier, nullptr);
 #endif
@@ -156,12 +160,38 @@ void StreamDriver::publishIfChanged() {
 
 void StreamDriver::publishPluginEvents() {
     if (!handle()) return;
+    updateLanPairing();
     p2p_stream_notice_v1 notice{};
     while (p2p_stream_poll_notice(handle(), &notice) == P2P_OK) {
         emit noticeReceived(notice.level, notice.toast != 0, QString::fromUtf8(notice.source),
             QString::fromUtf8(notice.text), QString::fromUtf8(notice.detail));
     }
     emit uiCommandsReady();
+}
+
+void StreamDriver::updateLanPairing() {
+    const auto code = QString::fromUtf8(p2p_stream_lan_pairing_code(handle()));
+    if (code.isEmpty()) {
+        if (lan_pairing_) lan_pairing_->close();
+        return;
+    }
+    if (lan_pairing_) return;
+    auto* box = new QMessageBox(QMessageBox::Question, QStringLiteral("确认被控端设备"),
+        QStringLiteral("配对数字是 %1。请核对被控端弹窗中的数字。")
+            .arg(code), QMessageBox::NoButton, pairing_surface_ ? pairing_surface_->window() : nullptr);
+    box->setTextFormat(Qt::PlainText);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    auto* confirm = box->addButton(QStringLiteral("数字一致"), QMessageBox::AcceptRole);
+    auto* cancel = box->addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+    box->setDefaultButton(cancel);
+    lan_pairing_ = box;
+    connect(box, &QMessageBox::finished, this, [this, box, confirm, code] {
+        lan_pairing_.clear();
+        if (code == QString::fromUtf8(p2p_stream_lan_pairing_code(handle()))) {
+            p2p_stream_confirm_lan_host(handle(), box->clickedButton() == confirm);
+        }
+    });
+    box->open();
 }
 
 void StreamDriver::publishSnapshot(bool force) {

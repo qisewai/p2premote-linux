@@ -22,6 +22,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     option(P2PREMOTE_BUILD_LINUX_HOST "Build the Linux unattended host daemon" ON)
     option(P2PREMOTE_BUILD_LINUX_VIEWER "Build the Linux Qt 6 viewer" ON)
     set(P2PREMOTE_LINUX_APP_DIR "${CMAKE_INSTALL_LIBEXECDIR}/p2premote")
+    if(P2PREMOTE_BUILD_LINUX_HOST OR P2PREMOTE_BUILD_LINUX_VIEWER)
+        include(cmake/lan-trust.cmake)
+    endif()
     if(P2PREMOTE_BUILD_LINUX_HOST)
         include(cmake/linux-host.cmake)
     endif()
@@ -44,6 +47,7 @@ if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+include(cmake/lan-trust.cmake)
 
 set(P2PREMOTE_MINIRTC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/out/minirtc" CACHE PATH "Directory containing minirtc.h and p2premote_minirtc.dll")
 foreach(file minirtc.h p2premote_minirtc.dll)
@@ -89,6 +93,7 @@ add_library(core STATIC
     core/src/signal_socket.cpp
     core/src/direct_signal.cpp
     core/src/lan_browser.cpp
+    core/src/win_lan_trust.cpp
     core/src/desktop_input.cpp
     core/src/cursor_shape.cpp
     core/src/latency_trace.cpp
@@ -105,7 +110,7 @@ target_include_directories(core PUBLIC core/include PRIVATE "${P2PREMOTE_MINIRTC
 target_compile_features(core PUBLIC cxx_std_20)
 target_compile_definitions(core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(core PRIVATE /W4 /permissive- /utf-8)
-target_link_libraries(core PUBLIC input_protocol PRIVATE plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt websocket windowsapp advapi32 userenv wtsapi32)
+target_link_libraries(core PUBLIC input_protocol PRIVATE p2premote_lan_trust plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt websocket windowsapp advapi32 userenv wtsapi32 shell32)
 
 add_library(account_service STATIC core/src/account_api.cpp)
 target_include_directories(account_service PRIVATE core/include)
@@ -182,7 +187,7 @@ set_tests_properties(core_api_test PROPERTIES TIMEOUT 12)
 
 add_executable(direct_signal_test core/src/direct_signal_test.cpp)
 target_include_directories(direct_signal_test PRIVATE core/src)
-target_link_libraries(direct_signal_test PRIVATE core ws2_32 bcrypt windowsapp)
+target_link_libraries(direct_signal_test PRIVATE core p2premote_lan_trust OpenSSL::Crypto ws2_32 bcrypt winhttp windowsapp)
 target_compile_options(direct_signal_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_test(NAME direct_signal_test COMMAND direct_signal_test)
 set_tests_properties(direct_signal_test PROPERTIES TIMEOUT 15)

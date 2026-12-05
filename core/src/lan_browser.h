@@ -17,7 +17,7 @@ namespace p2premote {
 class LanBrowserSocket final {
 public:
     static std::unique_ptr<LanBrowserSocket> Serve(SOCKET socket, std::string_view authority,
-        std::stop_token stop);
+        std::stop_token stop, bool connection_approval = false);
     ~LanBrowserSocket();
     bool Send(const winrt::Windows::Data::Json::JsonObject& message);
     bool ReadAuth(winrt::Windows::Data::Json::JsonObject& message, std::stop_token stop);

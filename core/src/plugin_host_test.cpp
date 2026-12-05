@@ -311,6 +311,8 @@ public:
 
     bool Wait(const std::wstring& expected) {
         for (int attempt = 0; attempt < 150; ++attempt) {
+            MSG message{};
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
             if (Contains(expected)) return true;
             std::this_thread::sleep_for(20ms);
         }
@@ -499,6 +501,43 @@ int TestClipboard(const std::filesystem::path& root) {
         "Clipboard contents were sent before peer support was confirmed");
     Deliver(viewer, {"clipboard-sync", "ready", ""});
     Check(viewer_log.Wait({"clipboard-sync", "text", "被控 → 主控\r\nOffice"}), "Viewer did not send its initial clipboard");
+    viewer.Stop();
+
+    WireLog web_log;
+    PluginHost web_host(true, [&web_log](std::string_view frame) { return web_log.Send(frame); }, root, {}, config.root);
+    web_host.SetConnected(true);
+    Deliver(web_host, {"clipboard-sync", "write_text", "1\nIgnored before negotiation"});
+    Deliver(web_host, {"clipboard-sync", "manual_hello", "1"});
+    Check(web_log.Wait({"clipboard-sync", "manual_ready", "1"}), "Browser clipboard could not negotiate");
+    Check(clipboard.Put(L"被控端现有文本\r\nOffice"), "Could not prepare text for the browser read");
+    Deliver(web_host, {"clipboard-sync", "read_text", "2"});
+    Check(web_log.Wait({"clipboard-sync", "text_result", "2\n被控端现有文本\r\nOffice"}),
+        "The requested text did not match the Win32 clipboard");
+    Deliver(web_host, {"clipboard-sync", "write_text", "3\n网页粘贴\n第二行"});
+    // EmptyClipboard can notify the thread that owns the old clipboard contents.
+    Check(clipboard.Wait(L"网页粘贴\n第二行"), "Browser clipboard did not write the requested text");
+    Check(web_log.Wait({"clipboard-sync", "text_written", "3\n"}), "Browser clipboard write was not acknowledged");
+    {
+        Check(OpenClipboard(nullptr), "Could not lock the private clipboard");
+        struct UnlockClipboard { ~UnlockClipboard() { CloseClipboard(); } } unlock;
+        Deliver(web_host, {"clipboard-sync", "write_text", "4\nMust not be written after a failure"});
+        Check(web_log.Wait({"clipboard-sync", "text_error", "4\nwrite_failed"}), "A busy clipboard was acknowledged");
+    }
+    Sleep(100);
+    Check(clipboard.Wait(L"网页粘贴\n第二行"), "A rejected browser write was retried after the error");
+    Check(web_log.Count({"clipboard-sync", "text", "被控端现有文本\r\nOffice"}) == 0,
+        "Manual negotiation leaked the host clipboard automatically");
+    Check(web_log.Wait({"clipboard-sync", "copy_supported", "1"}), "Browser copy support was not advertised");
+    Deliver(web_host, {"clipboard-sync", "watch_copy", "5"});
+    Check(web_log.Wait({"clipboard-sync", "copy_armed", "5\n"}), "Browser copy was not armed");
+    Check(!web_log.WaitForType("clipboard-sync", "text_result", 100ms, "5\n"),
+        "Browser copy returned clipboard contents before a change");
+    Check(clipboard.Put(L"网页粘贴\n第二行"), "Could not copy the same text again");
+    Check(web_log.Wait({"clipboard-sync", "text_result", "5\n网页粘贴\n第二行"}),
+        "A new copy of identical text was ignored");
+    Check(clipboard.Put(L"Later local copy"), "Could not change clipboard after the browser copy");
+    Check(!web_log.Wait({"clipboard-sync", "text_result", "5\nLater local copy"}),
+        "A completed browser copy sent a second clipboard change");
     return 0;
 }
 

@@ -35,7 +35,6 @@ struct HostServiceInfo {
     bool needs_cleanup{};
     bool cloud_online{};
 #if defined(Q_OS_WIN)
-    bool lan_browser_enabled{};
     std::uint16_t lan_browser_port{};
 #endif
 #if defined(Q_OS_LINUX)
@@ -53,19 +52,12 @@ struct HostServiceConfig {
     bool relay_only{};
     bool lan_enabled{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
-    std::wstring lan_access_code;
     bool unattended{};
     int monitor_index{};
-#if defined(Q_OS_WIN)
-    bool lan_browser_enabled{};
-#endif
 };
 
 enum class HostConfigUpdate {
     install, lan, cloud, monitor, unattended, upgrade, port_forward,
-#if defined(Q_OS_WIN)
-    browser,
-#endif
 #if defined(Q_OS_LINUX)
     hardware_encoding,
 #endif

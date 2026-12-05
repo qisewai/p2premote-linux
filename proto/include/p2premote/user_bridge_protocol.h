@@ -114,7 +114,9 @@ inline bool IsUserBridgeRequest(const PluginPacket& packet) noexcept {
             type == "up_open" || type == "up_end" || type == "dn_open";
     }
     if (packet.id == "file-clipboard") return type == "offer" || type == "read";
-    if (packet.id == "clipboard-sync") return type == "text";
+    if (packet.id == "clipboard-sync") {
+        return type == "text" || type == "manual_hello" || type == "read_text" || type == "write_text" || type == "watch_copy";
+    }
     return type == "state";
 }
 

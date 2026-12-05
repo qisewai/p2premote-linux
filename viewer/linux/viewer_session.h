@@ -1,5 +1,7 @@
 #pragma once
 
+#include <p2premote/lan_trust_client.h>
+
 #include <p2premote/input_state.h>
 
 #include <p2premote/session_policy.h>
@@ -36,6 +38,8 @@
 class QJsonObject;
 class ViewerAudio;
 
+std::filesystem::path lanViewerIdentityDirectory();
+
 namespace p2premote {
 class PluginHost;
 class PluginOverlays;
@@ -51,6 +55,8 @@ public:
     void open(const QString& host, quint16 port, const QString& code);
     void openCloud(CloudConnection connection, const QString& device, bool diagnostics);
     void close();
+    const std::string& lanPairingCode() const { return lan_pairing_code_; }
+    bool confirmLanHost(bool verified);
     int state() const;
     bool isOpen() const { return state_ != State::idle; }
     bool canControl() const { return state_ == State::streaming && control_allowed_; }
@@ -140,6 +146,8 @@ private:
     static void reportTraffic(const char*, size_t, TraversalMode, const MiniRtcNetTrafficStats*, const char*, size_t, void*);
 
     QTcpSocket socket_;
+    std::unique_ptr<p2premote::LanTrustClient> trusted_lan_;
+    std::string lan_pairing_code_;
     QWebSocket web_socket_;
     QTimer timeout_;
     QTimer plugin_timer_;

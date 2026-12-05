@@ -107,6 +107,8 @@ jobs:
           git -C $env:VCPKG_ROOT checkout --detach FETCH_HEAD
           & (Join-Path $env:VCPKG_ROOT 'bootstrap-vcpkg.bat') -disableMetrics
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & (Join-Path $env:VCPKG_ROOT 'vcpkg.exe') install openssl:x64-windows-static --classic
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
           $miniRtcFiles = @('out/minirtc/minirtc.h', 'out/minirtc/managed_api.h',
             'out/minirtc/dxgi_nv12_frame.h', 'out/minirtc/p2premote_minirtc.dll',
@@ -121,9 +123,9 @@ jobs:
           }
           cmake --preset windows-x64-qt "-DP2PREMOTE_UPDATE_FEED_URL=https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/update-windows-x64.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test input_protocol_test core_api_test stream_events_test direct_signal_test
+          cmake --build --preset windows-x64-qt-release --parallel --target p2premote_qt p2premote_service p2premote_mcp p2p_cli update_core_test update_client_test input_protocol_test core_api_test stream_events_test direct_signal_test lan_trust_test
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ctest --preset windows-x64-qt-release -R '^(update_.*|input_protocol_test|core_api_test|stream_events_test|direct_signal_test)$' --output-on-failure
+          ctest --preset windows-x64-qt-release -R '^(update_.*|input_protocol_test|core_api_test|stream_events_test|direct_signal_test|lan_trust_test)$' --output-on-failure
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $stage = Join-Path $env:RUNNER_TEMP 'windows-stage'
           cmake --install out/build/windows-x64-qt --config Release --prefix $stage

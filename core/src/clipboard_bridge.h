@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,7 +27,8 @@ public:
     const std::vector<LocalClipboardFile>& Files() const noexcept { return files_; }
     std::string_view FileIssue() const noexcept { return file_issue_; }
     void WatchFiles() noexcept { watch_files_ = true; }
-    bool SetText(std::string_view text);
+    bool SetText(std::string_view text, bool retry = true);
+    std::optional<std::string> ReadTextNow() const;
     bool Poll(ULONGLONG now);
     DWORD Wait(ULONGLONG now) const noexcept;
     void CancelWrite() noexcept;

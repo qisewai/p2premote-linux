@@ -3,7 +3,11 @@
 #include "direct_signal.h"
 #include "lan_browser.h"
 #include "lan_socket_io.h"
+#include "win_lan_trust.h"
 #include "winrt_apartment.h"
+
+#include <p2premote/lan_trust_client.h>
+#include <p2premote/service_identity.h>
 
 #include "stream_events.h"
 
@@ -21,6 +25,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -379,13 +384,14 @@ bool SameLan(const sockaddr_in& local, const sockaddr_in& peer) {
 } // namespace
 
 DirectSignalServer::DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address,
-    std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled)
+    std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled,
+    std::shared_ptr<LanTrustHost> trust)
     : events_(std::move(events)),
       worker_([this, bind_address = std::move(bind_address), port, access_code = std::move(access_code),
-               discovery_port, browser_enabled](std::stop_token stop) {
+               discovery_port, browser_enabled, trust = std::move(trust)](std::stop_token stop) mutable {
           try {
               const WinrtApartment apartment;
-              Run(stop, bind_address, port, access_code, discovery_port, browser_enabled);
+              Run(stop, bind_address, port, access_code, discovery_port, browser_enabled, std::move(trust));
           } catch (const std::exception& error) {
               if (!stop.stop_requested()) {
                   events_->Push({StreamEventType::error, {}, error.what()});
@@ -409,12 +415,19 @@ void DirectSignalServer::Send(std::string kind, std::string payload) {
     pending_.emplace_back(std::move(kind), std::move(payload));
 }
 
+void DirectSignalServer::ReplacePeerEvents(std::shared_ptr<StreamEvents> events) {
+    const std::lock_guard lock(mutex_);
+    pending_.clear();
+    next_events_ = std::move(events);
+}
+
 void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port,
-    std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled) {
+    std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust) {
     EnsureWinsock();
     if (!port) port = kLanDefaultPort;
     const auto key = DeriveAccessKey(access_code);
-    const auto instance_id = RandomHex(8);
+    if (access_code.empty() && !trust) trust = WinLanHostTrust();
+    const auto instance_id = trust ? trust->Identity().DeviceId() : RandomHex(8);
     const auto host_name = ComputerDisplayName();
 
     SocketHandle listen_sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -488,26 +501,98 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     struct FailureState {
         unsigned count{};
         ULONGLONG lockout_until{};
+        ULONGLONG last_attempt{};
     };
     std::map<std::string, FailureState> failures;
 
     SocketHandle client_sock;
+    std::unique_ptr<LanTlsSocket> client_tls;
     std::unique_ptr<LanBrowserSocket> browser_client;
     FrameReader client_reader;
+    LanTlsFrameReader trusted_reader;
+    std::string active_id, active_owner;
+    bool active_remembered{}, active_approved{};
     std::string active_host_mac;
     bool browser_accepted{};
     bool browser_joined{};
     ULONGLONG next_beacon = 0;
+    ULONGLONG next_owner_check = 0;
+    bool resetting_peer{};
+
+    struct Admission {
+        SocketHandle socket;
+        std::unique_ptr<LanTlsSocket> tls;
+        std::unique_ptr<LanBrowserSocket> browser;
+        std::string address;
+        LanViewerAuthorization authorization;
+    };
+    std::optional<Admission> replacement;
+    std::future<Admission> pending_admission;
+    std::jthread admission_worker;
 
     const auto reset_client = [&] {
         browser_client.reset();
+        client_tls.reset();
         client_sock.Reset();
         client_reader.Clear();
+        trusted_reader = {};
+        active_id.clear();
+        active_owner.clear();
+        active_remembered = active_approved = false;
         active_host_mac.clear();
         browser_accepted = browser_joined = false;
     };
     const auto send_client = [&](const JsonObject& message) {
-        return browser_client ? browser_client->Send(message) : SendJsonFrame(client_sock.Get(), message);
+        if (browser_client) return browser_client->Send(message);
+        if (client_tls) return SendLanFrame(*client_tls, winrt::to_string(message.Stringify()), stop);
+        return SendJsonFrame(client_sock.Get(), message);
+    };
+    const auto close_peer = [&](std::string reason, bool notify_viewer = false) {
+        if (trust) {
+            // Block old input before publishing the handoff and before waiting for the viewer's socket.
+            events_->CloseDesktopInput();
+            resetting_peer = true;
+        }
+        if (notify_viewer) send_client(TypedMessage("ended", reason));
+        reset_client();
+        events_->Push({StreamEventType::signal, trust ? "lan_peer_closed" : "ended", std::move(reason)});
+    };
+    const auto admit = [trust](Admission candidate, bool occupied, std::stop_token cancel) -> Admission {
+        auto& [socket, tls, browser, address, authorization] = candidate;
+        if (browser) {
+            JsonObject request{nullptr};
+            if (!browser->ReadAuth(request, cancel) || request.GetNamedString(L"type", L"") != L"request_control") return {};
+            auto browser_key = winrt::to_string(request.GetNamedString(L"browser_key", L""));
+            const auto nonce = LanRandomId();
+            const bool keyed = !browser_key.empty();
+            if (keyed) {
+                JsonObject proof{nullptr};
+                if (!IsLanDeviceId(browser_key) || !browser->Send(TypedMessage("browser_challenge", nonce)) ||
+                    !browser->ReadAuth(proof, cancel) || proof.GetNamedString(L"type", L"") != L"browser_proof" ||
+                    !VerifyLanBrowserProof(browser_key, nonce, winrt::to_string(proof.GetNamedString(L"payload", L"")))) return candidate;
+            }
+            auto name = keyed ? "浏览器 " + browser_key.substr(0, 8) : "浏览器";
+            LanTrustPeer peer{keyed ? std::move(browser_key) : LanRandomId(), std::move(name), address, true, occupied, keyed};
+            const auto digits = std::to_string(std::stoul(nonce.substr(0, 8), nullptr, 16) % 1'000'000);
+            const auto code = std::string(6 - digits.size(), '0') + digits;
+            const auto owner = trust->Owner();
+            if (!owner.id.empty()) {
+                const auto decision = trust->Authorize(peer, owner, code, cancel, [&] {
+                    std::vector<JsonObject> messages;
+                    return browser->Pump(messages) && messages.empty();
+                }, {}, false, [&] {
+                    auto waiting = TypedMessage("waiting", code);
+                    waiting.SetNamedValue(L"takeover", JsonValue::CreateBooleanValue(occupied));
+                    return browser->Send(waiting);
+                });
+                authorization = {std::move(peer.id), owner.id, decision};
+            }
+        } else {
+            tls = std::make_unique<LanTlsSocket>(trust->Identity(), socket.Get());
+            if (!tls->Handshake(true, cancel)) return {};
+            authorization = AuthorizeLanViewer(*trust, *tls, address, cancel, occupied);
+        }
+        return candidate;
     };
     const auto accept_client = [&](SOCKET listener, bool web) {
         sockaddr_in peer_addr{};
@@ -516,14 +601,17 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         if (!incoming || !SetNonBlocking(incoming.Get(), true)) return;
         BOOL nodelay = TRUE;
         setsockopt(incoming.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        std::unique_ptr<LanBrowserSocket> browser;
-        if (web) {
+        std::string authority;
+        if (web || trust) {
             sockaddr_in local{};
             int local_len = sizeof(local);
             if (getsockname(incoming.Get(), reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
                 !SameLan(local, peer_addr)) return;
-            const auto authority = FormatPeerIp(local) + ":" + std::to_string(ntohs(local.sin_port));
-            browser = LanBrowserSocket::Serve(incoming.Get(), authority, stop);
+            authority = FormatPeerIp(local) + ":" + std::to_string(ntohs(local.sin_port));
+        }
+        std::unique_ptr<LanBrowserSocket> browser;
+        if (web) {
+            browser = LanBrowserSocket::Serve(incoming.Get(), authority, stop, static_cast<bool>(trust));
             if (!browser) return;
         }
         const auto send = [&](const JsonObject& message) {
@@ -531,9 +619,30 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         };
         const auto peer_ip = FormatPeerIp(peer_addr);
         const auto now = GetTickCount64();
+        if (failures.size() >= 256 && !failures.contains(peer_ip)) return;
         auto& failure = failures[peer_ip];
-        if (failure.lockout_until > now) {
-            send(TypedMessage("error", "被控码错误次数过多，请稍后再试"));
+        failure.last_attempt = now;
+        const bool cooling_down = failure.lockout_until > now;
+        if (trust && (pending_admission.valid() || replacement || cooling_down)) {
+            if (browser) send(TypedMessage("error", cooling_down ? "连接尝试过于频繁，请稍后再试" : "已有另一条连接请求正在处理"));
+            return;
+        }
+        if (cooling_down) {
+            send(TypedMessage("error", "连接尝试过于频繁，请稍后再试"));
+            return;
+        }
+        if (trust) {
+            std::promise<Admission> result;
+            pending_admission = result.get_future();
+            admission_worker = std::jthread([admit, candidate = Admission{std::move(incoming), {}, std::move(browser), peer_ip, {}},
+                occupied = static_cast<bool>(client_sock), result = std::move(result)](std::stop_token cancel) mutable {
+                try {
+                    const WinrtApartment apartment;
+                    result.set_value(admit(std::move(candidate), occupied, cancel));
+                } catch (...) {
+                    result.set_value(Admission{});
+                }
+            });
             return;
         }
         if (client_sock) {
@@ -579,14 +688,70 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         }
     };
 
+    const auto valid_grant = [&](const LanViewerAuthorization& authorization, bool browser) {
+        return authorization.decision != LanTrustDecision::deny && trust->Owner().id == authorization.owner_id &&
+            (authorization.decision != LanTrustDecision::remember || trust->IsTrusted(authorization.peer_id, authorization.owner_id, browser));
+    };
     while (!stop.stop_requested()) {
         const auto now = GetTickCount64();
+        if (resetting_peer) {
+            const std::lock_guard lock(mutex_);
+            if (next_events_) {
+                events_ = std::move(next_events_);
+                pending_.clear();
+                resetting_peer = false;
+                events_->Push({StreamEventType::signal, "ready", {}});
+            }
+        }
+        if (pending_admission.valid() && pending_admission.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            auto candidate = pending_admission.get();
+            admission_worker.join();
+            if (valid_grant(candidate.authorization, static_cast<bool>(candidate.browser))) {
+                replacement.emplace(std::move(candidate));
+                if (client_sock) close_peer("另一台主控已接管连接", true);
+            } else if (candidate.socket) {
+                if (!candidate.authorization.busy) failures[candidate.address] = {0, now + 5000, now};
+                if (candidate.browser) candidate.browser->Send(TypedMessage("error", "请在已解锁的被控端确认连接"));
+                else SendLanFrame(*candidate.tls, candidate.authorization.busy ? "busy" : "denied", stop);
+            }
+        }
+        if (replacement && !resetting_peer) {
+            auto candidate = std::move(*replacement);
+            replacement.reset();
+            if (valid_grant(candidate.authorization, static_cast<bool>(candidate.browser))) {
+                const std::lock_guard lock(mutex_);
+                pending_.clear();
+                failures.erase(candidate.address);
+                active_id = std::move(candidate.authorization.peer_id);
+                active_owner = std::move(candidate.authorization.owner_id);
+                active_remembered = candidate.authorization.decision == LanTrustDecision::remember;
+                client_sock = std::move(candidate.socket);
+                client_tls = std::move(candidate.tls);
+                browser_client = std::move(candidate.browser);
+                next_owner_check = 0;
+                events_->Push({StreamEventType::signal, browser_client ? "request_browser" : "request", std::move(candidate.address)});
+            } else if (candidate.browser) {
+                candidate.browser->Send(TypedMessage("error", "被控端已撤销连接授权"));
+            } else if (candidate.tls) {
+                SendLanFrame(*candidate.tls, "denied", stop);
+            }
+        }
+        std::erase_if(failures, [now](const auto& entry) { return now - entry.second.last_attempt >= kLockoutDurationMs; });
         if (udp_sock && now >= next_beacon) {
             next_beacon = now + kBeaconIntervalMs;
             const auto payload = make_beacon(static_cast<bool>(client_sock));
             SendUdpBroadcasts(udp_sock.Get(), discovery_port, payload, false);
         }
 
+        bool owner_changed{};
+        if (client_sock && !active_owner.empty() && now >= next_owner_check) {
+            next_owner_check = now + 250;
+            owner_changed = trust->Owner().id != active_owner;
+        }
+        if (client_sock && !active_owner.empty() && (owner_changed || (active_remembered &&
+            !trust->IsTrusted(active_id, active_owner, static_cast<bool>(browser_client))))) {
+            close_peer("设备信任已撤销或被控端已切换用户", true);
+        }
         if (client_sock) {
             std::deque<std::pair<std::string, std::string>> outbound;
             {
@@ -600,11 +765,13 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     obj.SetNamedValue(L"type", JsonValue::CreateStringValue(L"accepted"));
                     obj.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
                     obj.SetNamedValue(L"hmac", JsonValue::CreateStringValue(winrt::to_hstring(active_host_mac)));
-                    ok = send_client(obj);
+                    ok = client_tls && !browser_client ? SendLanFrame(*client_tls, payload, stop) : send_client(obj);
+                    active_approved = ok;
                     browser_accepted = ok && static_cast<bool>(browser_client);
                 } else if (kind == "reject") {
                     send_client(TypedMessage("error", "被控端已拒绝连接"));
-                    reset_client();
+                    if (trust) close_peer("被控端已拒绝连接");
+                    else reset_client();
                     break;
                 } else if (browser_client && kind == "minirtc") {
                     ok = send_client(JsonObject::Parse(winrt::to_hstring(payload)));
@@ -612,8 +779,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     ok = send_client(TypedMessage(kind, payload));
                 }
                 if (!ok) {
-                    reset_client();
-                    events_->Push({StreamEventType::signal, "ended", "Viewer 连接已断开"});
+                    close_peer("Viewer 连接已断开");
                     break;
                 }
             }
@@ -649,11 +815,20 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             }
         }
 
-        if (client_idx >= 0 && (browser_client || (fds[client_idx].revents & (POLLIN | POLLERR | POLLHUP)))) {
+        if (client_idx >= 0 && (browser_client || client_tls || (fds[client_idx].revents & (POLLIN | POLLERR | POLLHUP)))) {
             std::vector<JsonObject> frames;
-            if (!(browser_client ? browser_client->Pump(frames) : client_reader.Pump(client_sock.Get(), frames))) {
-                reset_client();
-                events_->Push({StreamEventType::signal, "ended", "Viewer 已结束会话"});
+            bool ok{};
+            if (browser_client) ok = browser_client->Pump(frames);
+            else if (client_tls) {
+                std::string frame;
+                ok = trusted_reader.Next(*client_tls, frame);
+                if (ok && !frame.empty()) {
+                    try { frames.push_back(JsonObject::Parse(winrt::to_hstring(frame))); }
+                    catch (...) { ok = false; }
+                }
+            } else ok = client_reader.Pump(client_sock.Get(), frames);
+            if (!ok) {
+                close_peer("Viewer 已结束会话");
                 continue;
             }
             for (const auto& json : frames) {
@@ -661,8 +836,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     const auto type = winrt::to_string(json.GetNamedString(L"type", L""));
                     const auto payload = browser_client ? std::string{} : winrt::to_string(json.GetNamedString(L"payload", L""));
                     if (type == "ended" || (browser_client && type == "disconnect_peer")) {
-                        reset_client();
-                        events_->Push({StreamEventType::signal, "ended", payload.empty() ? "Viewer 已结束会话" : payload});
+                        close_peer(payload.empty() ? "Viewer 已结束会话" : payload);
                         break;
                     }
                     if (browser_client) {
@@ -673,12 +847,12 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                             RelayMiniRtc(winrt::to_string(json.Stringify()), false, L"viewer-web")});
                         browser_joined = true;
                     } else if (type == "minirtc") {
+                        if (client_tls && !active_approved) throw std::runtime_error("局域网会话尚未授权");
                         events_->Push({StreamEventType::signal, type, RelayMiniRtc(payload, false)});
                     }
                 } catch (...) {
                     send_client(TypedMessage("error", "局域网媒体信令格式无效"));
-                    reset_client();
-                    events_->Push({StreamEventType::signal, "ended", "局域网媒体信令格式无效"});
+                    close_peer("局域网媒体信令格式无效");
                     break;
                 }
             }
@@ -693,9 +867,35 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
 }
 
 DirectSignalClient::DirectSignalClient(std::shared_ptr<StreamEvents> events, std::wstring host_address,
-    std::uint16_t port, std::wstring access_code)
-    : events_(std::move(events)),
-      worker_([this, host_address = std::move(host_address), port, access_code = std::move(access_code)](
+    std::uint16_t port, std::wstring access_code, bool takeover)
+    : events_(std::move(events)) {
+    if (access_code.empty()) {
+        trusted_ = std::make_unique<LanTrustClient>(winrt::to_string(host_address), port ? port : kLanDefaultPort,
+            winrt::to_string(ComputerDisplayName()), WinLanViewerIdentityDirectory(), [this](LanTrustClient::Event event, std::string value) {
+                using Event = LanTrustClient::Event;
+                if (event == Event::confirm_host || event == Event::waiting || event == Event::accepted) {
+                    events_->Push({StreamEventType::signal,
+                        event == Event::confirm_host ? "lan_confirm_host" : event == Event::waiting ? "waiting" : "accepted", std::move(value)});
+                } else if (event == Event::denied || event == Event::lost) {
+                    events_->Push({event == Event::denied ? StreamEventType::error : StreamEventType::signal_lost, {}, std::move(value)});
+                } else {
+                    try {
+                        const WinrtApartment apartment;
+                        const auto json = JsonObject::Parse(winrt::to_hstring(value));
+                        const auto type = winrt::to_string(json.GetNamedString(L"type", L""));
+                        auto payload = winrt::to_string(json.GetNamedString(L"payload", L""));
+                        if (type == "minirtc") payload = RelayMiniRtc(payload, true);
+                        if (type == "minirtc" || type == "ended" || type == "error") {
+                            events_->Push({StreamEventType::signal, type, std::move(payload)});
+                        }
+                    } catch (...) {
+                        events_->Push({StreamEventType::error, {}, "局域网媒体信令格式无效"});
+                    }
+                }
+            }, takeover);
+        return;
+    }
+    worker_ = std::jthread([this, host_address = std::move(host_address), port, access_code = std::move(access_code)](
                   std::stop_token stop) {
           try {
               const WinrtApartment apartment;
@@ -709,7 +909,8 @@ DirectSignalClient::DirectSignalClient(std::shared_ptr<StreamEvents> events, std
                   events_->Push({StreamEventType::signal_lost, {}, "局域网直连失败"});
               }
           }
-      }) {}
+    });
+}
 
 DirectSignalClient::~DirectSignalClient() {
     worker_.request_stop();
@@ -718,9 +919,22 @@ DirectSignalClient::~DirectSignalClient() {
 
 void DirectSignalClient::Send(std::string kind, std::string payload) {
     if (kind == "minirtc") payload = RelayMiniRtc(payload, false);
+    if (trusted_) {
+        trusted_->Send(winrt::to_string(TypedMessage(kind, payload).Stringify()));
+        return;
+    }
     const std::lock_guard lock(mutex_);
     if (pending_.size() >= 128) throw std::runtime_error("局域网信令发送队列已满");
     pending_.emplace_back(std::move(kind), std::move(payload));
+}
+
+void DirectSignalClient::ConfirmLanHost(bool allowed) noexcept {
+    if (trusted_) trusted_->Confirm(allowed);
+}
+
+void DirectSignalClient::EndSession() noexcept {
+    end_session_.store(true);
+    if (trusted_) try { trusted_->End(winrt::to_string(TypedMessage("ended", "Viewer 已结束会话").Stringify())); } catch (...) {}
 }
 
 void DirectSignalClient::Run(std::stop_token stop, std::wstring host_address, std::uint16_t port,

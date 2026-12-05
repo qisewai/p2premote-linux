@@ -71,3 +71,44 @@ const lanAccessProof = (() => {
         return { nonce, viewer: mac(key, message + ":viewer"), host: mac(key, message + ":host") };
     };
 })();
+
+async function loadLanBrowserIdentity() {
+    const db = await new Promise((resolve, reject) => {
+        const open = indexedDB.open("p2premote-lan", 1);
+        open.onupgradeneeded = () => open.result.createObjectStore("identity");
+        open.onerror = () => reject(open.error);
+        open.onblocked = () => reject(new Error("无法打开浏览器身份存储。"));
+        open.onsuccess = () => resolve(open.result);
+    });
+    try {
+        const seed = await new Promise((resolve, reject) => {
+            const transaction = db.transaction("identity", "readwrite");
+            const store = transaction.objectStore("identity");
+            const read = store.get("browser-seed");
+            let value;
+            read.onsuccess = () => {
+                value = read.result;
+                if (!(value instanceof Uint8Array) || value.length !== 32) {
+                    value = crypto.getRandomValues(new Uint8Array(32));
+                    store.put(value, "browser-seed");
+                }
+            };
+            transaction.oncomplete = () => resolve(value);
+            transaction.onabort = () => reject(transaction.error);
+        });
+        const key = nacl.sign.keyPair.fromSeed(seed);
+        const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        return {
+            publicKey: hex(key.publicKey),
+            sign(nonce) {
+                if (typeof nonce !== "string" || !/^[0-9a-f]{64}$/.test(nonce)) {
+                    throw new Error("无效的浏览器认证挑战。");
+                }
+                const message = new TextEncoder().encode("p2premote:lan-browser:v1\n" + nonce);
+                return hex(nacl.sign.detached(message, key.secretKey));
+            },
+        };
+    } finally {
+        db.close();
+    }
+}

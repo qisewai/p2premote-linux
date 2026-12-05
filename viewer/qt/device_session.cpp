@@ -39,7 +39,7 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(surface_->widget());
     const auto target = surface_->target();
-    driver_ = address ? std::make_unique<StreamDriver>(*address, target, options, this)
+    driver_ = address ? std::make_unique<StreamDriver>(*address, target, options, container_.get(), this)
         : std::make_unique<StreamDriver>(account, false, device, target, options, this);
     if (!driver_->handle()) {
         error_ = QString::fromUtf8(p2p_last_error_utf8());

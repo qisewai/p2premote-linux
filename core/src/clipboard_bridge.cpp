@@ -107,7 +107,7 @@ LRESULT CALLBACK ClipboardBridge::WindowProc(HWND window, UINT message, WPARAM w
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-bool ClipboardBridge::SetText(std::string_view text) {
+bool ClipboardBridge::SetText(std::string_view text, bool retry) {
     if (!window_ || text.empty() || text.size() > text_limit || text.find('\0') != std::string_view::npos) return false;
     const auto length = static_cast<int>(text.size());
     const auto chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), length, nullptr, 0);
@@ -125,12 +125,18 @@ bool ClipboardBridge::SetText(std::string_view text) {
         CancelWrite();
         return true;
     }
-    if (result == WriteResult::aborted) {
+    if (result == WriteResult::aborted || !retry) {
         CancelWrite();
         return false;
     }
     write_at_ = now + retry_ms;
     return false;
+}
+
+std::optional<std::string> ClipboardBridge::ReadTextNow() const {
+    if (!window_ || !OpenClipboard(window_)) return std::nullopt;
+    const ClipboardLock clipboard;
+    return UnicodeClipboardText();
 }
 
 void ClipboardBridge::CancelWrite() noexcept {
