@@ -544,7 +544,7 @@ DataChannelConnection::CreateDataChannelConnection(
       std::string data_stream_id = data_stream_id_kv.first;
       dc_transport->AddDataStream(
           data_stream_id,
-          AddData(peer_connection, remote_user_id, callbacks_,
+          AddData(peer_connection, remote_user_id, data_stream_id, callbacks_,
                   [data_stream_id, wc = make_weak_ptr(dc_transport)]() {
                     LOG_INFO("Data stream {} opened", data_stream_id);
                   }));
@@ -656,17 +656,23 @@ std::shared_ptr<Stream> DataChannelConnection::AddAudio(
 std::shared_ptr<::rtc::DataChannel> DataChannelConnection::AddData(
     const std::shared_ptr<::rtc::PeerConnection> peer_connection,
     const std::string remote_user_id,
+    const std::string stream_id,
     const ConnectionCallbacks& callbacks,
     const std::function<void(void)> onOpen) {
   auto dc = peer_connection->createDataChannel("ping-pong");
   dc->onOpen(onOpen);
 
-  dc->onClosed([dc]() { LOG_INFO("DataChannel closed: {}", dc->label()); });
+  dc->onClosed([stream_id]() { LOG_INFO("DataChannel closed: {}", stream_id); });
 
-  dc->onMessage([remote_user_id, callbacks](
+  dc->onMessage([remote_user_id, stream_id, callbacks](
                     std::variant<::rtc::binary, std::string> msg) {
     if (callbacks.on_receive_data_buffer) {
-      if (std::holds_alternative<std::string>(msg)) {
+      if (const auto* bytes = std::get_if<::rtc::binary>(&msg)) {
+        callbacks.on_receive_data_buffer(
+            reinterpret_cast<const char*>(bytes->data()), bytes->size(),
+            remote_user_id.data(), remote_user_id.size(), stream_id.data(),
+            stream_id.size(), callbacks.user_data);
+      } else {
         const auto& str = std::get<std::string>(msg);
         // Legacy browsers send control JSON on whichever channel arrived last.
         // Preserve the generic source instead of routing it as file/clipboard

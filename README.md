@@ -328,6 +328,17 @@ out\minirtc-probe\p2premote_minirtc_probe.exe viewer wss://127.0.0.1:47000/signa
 
 画质回归时，两端把末尾参数改为 `quality-check`，时长建议至少 90 秒。探测器按 60 帧目标配置发送端，以约 50 帧每秒提交 1080p 动态测试图，主控端检查预热后的实际分辨率和解码后的细线对比度。通过时输出 `QUALITY=pass`。
 
+### 局域网浏览器主控原型
+
+沿用上面的 MiniRTC 探测器和信令构建方式。在已登录且解锁的 Windows 被控机运行以下命令，将 `192.168.0.18` 替换为该机的局域网 IPv4 地址。信令启动后，另开一个终端启动探测器，将 `SESSION` 替换为输出的 `STATE_DIR`。
+
+```powershell
+out\minirtc-probe\minirtcsignal.exe -out out\minirtc-probe -web-lan 192.168.0.18 -port 47000
+out\minirtc-probe\p2premote_minirtc_probe.exe host wss://127.0.0.1:47000/signal SESSION\host.txt SESSION\ca.pem direct 120 browser
+```
+
+在同一局域网的主控机上直接打开信令输出的 `WEB` HTTP 地址，并输入 `viewer-web.txt` 中 `@` 后面的连接码。连接后点击画面操作键鼠，在顶部浮动工具栏切换全屏或断开，点击箭头收起或展开工具栏。浏览器页面和信令使用 HTTP 和 WebSocket，视频和输入走 WebRTC 加密直连。探测器继续通过回环 WSS 使用 `ca.pem`。将末尾的 `browser` 改为 `browser-check` 可在专用色块窗口验证鼠标、F8 和断开时的按键释放。结束测试后退出信令和探测器。
+
 ### 账号模式使用 MiniRTC
 
 使用 x64 Visual Studio 开发终端构建库和正式客户端。将完整安装目录复制到两台电脑，并保持相对路径。

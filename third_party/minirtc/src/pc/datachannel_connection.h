@@ -67,6 +67,7 @@ class DataChannelConnection : public ConnectionInterface {
   std::shared_ptr<::rtc::DataChannel> AddData(
       const std::shared_ptr<::rtc::PeerConnection> peer_connection,
       const std::string remote_user_id,
+      const std::string stream_id,
       const ConnectionCallbacks& callbacks,
       const std::function<void(void)> onOpen);
 

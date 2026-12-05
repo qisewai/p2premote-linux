@@ -293,6 +293,7 @@ struct DesktopProbe::Session {
     }
 
     bool CheckInput(const InputPacket& packet, std::uint16_t test_key) {
+        if (packet.kind == InputKind::reset || packet.kind == InputKind::heartbeat) return true;
         if (packet.kind == InputKind::key_down || packet.kind == InputKind::key_up) {
             if (phase != 1 || packet.code != test_key || GetForegroundWindow() != window) return false;
             dispatched_key = true;
@@ -371,6 +372,14 @@ struct DesktopProbe::Session {
         ++phase;
     }
 
+    void ProcessWindowMessages() {
+        MSG message{};
+        while (window && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
     bool Run(PeerPtr* live_peer, std::chrono::seconds duration, const std::function<bool()>& ended) {
         peer = live_peer;
         OpenWindow();
@@ -387,11 +396,7 @@ struct DesktopProbe::Session {
         const auto deadline = next + duration;
         auto heartbeat = next;
         while (window && Clock::now() < deadline && !ended() && !input_failed) {
-            MSG message{};
-            while (window && PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            ProcessWindowMessages();
             if (!window) break;
             const auto now = Clock::now();
             if (host) {
@@ -411,14 +416,21 @@ struct DesktopProbe::Session {
             }
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 10, QS_ALLINPUT);
         }
+        if (host && check) {
+            // The input worker releases held keys when the connection ends.
+            input.reset();
+            ProcessWindowMessages();
+        }
         const bool mouse = check && (host ? phase >= 1 : phase >= 2);
         const bool keyboard = check && (host ? phase >= 2 : phase >= 3);
+        const bool test_key_held = host && check && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
         const bool pass = !input_failed && (host ? captured_frames > 0 : presented_frames > 0) &&
-            (!check || (mouse && keyboard));
+            (!check || (mouse && keyboard && !test_key_held));
         std::cout << "DESKTOP=" << (pass ? "pass" : "fail") << " role=" << (host ? "host" : "viewer")
             << " captured=" << captured_frames << " decoded=" << received_frames << " presented=" << presented_frames
             << " width=" << video_width << " height=" << video_height << " input_sent=" << inputs_sent
             << " input_applied=" << inputs_applied << " mouse_verified=" << mouse << " keyboard_verified=" << keyboard
+            << " test_key_held=" << test_key_held
             << " marker_stage=" << phase << " window_visible=" << !!IsWindowVisible(window)
             << " paint_calls=" << paint_calls << " paint_failures=" << paint_failures << std::endl;
         return pass;

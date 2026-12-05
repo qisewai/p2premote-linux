@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>P2P Remote · 局域网主控</title>
+    <link rel="stylesheet" href="/viewer.css">
+    <script src="/viewer.js" defer></script>
+</head>
+<body>
+    <main id="workspace">
+        <video id="desktop" tabindex="0" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <form id="connect">
+            <h1>局域网主控</h1>
+            <label for="code">连接码</label>
+            <input id="code" name="code" type="password" autocomplete="off" spellcheck="false"
+                   minlength="64" maxlength="64" required>
+            <button id="start" type="submit">连接</button>
+            <p id="status" role="status"></p>
+        </form>
+        <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
+            <div id="toolbar-controls" class="toolbar-controls">
+                <span id="network" aria-label="连接信息">已连接</span>
+                <button id="fullscreen" type="button">全屏</button>
+                <button id="disconnect" type="button">断开</button>
+            </div>
+            <button id="toolbar-toggle" class="toolbar-toggle" type="button" aria-controls="toolbar-controls"
+                    aria-expanded="true" aria-label="收起工具栏" title="收起工具栏"></button>
+        </section>
+    </main>
+</body>
+</html>

@@ -30,7 +30,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
-const hostID, viewerID = "host", "viewer"
+const hostID, viewerID, browserID = "host", "viewer", "viewer-web"
 
 type iceServer struct {
 	URLs       []string `json:"urls"`
@@ -61,9 +61,10 @@ type message struct {
 	ICE            *iceConfiguration `json:"ice,omitempty"`
 }
 
-// A local-only signaling fixture for one pair. The ICE and media sockets are
+// A signaling fixture for one authenticated test pair. The ICE and media sockets are
 // owned by MiniRTC on the two test computers.
 type probeSignal struct {
+	viewer     string
 	identities map[string]string
 	ice        *iceConfiguration
 	mu         sync.Mutex
@@ -94,7 +95,8 @@ func (s *probeSignal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id, _, _ := strings.Cut(login.UserID, "@")
 	identity, known := s.identities[id]
-	if !known || login.Type != "login" || login.IceVersion != 1 ||
+	lan := r.TLS == nil
+	if !known || lan != (id == browserID) || login.Type != "login" || login.IceVersion != 1 ||
 		subtle.ConstantTimeCompare([]byte(login.UserID), []byte(identity)) != 1 {
 		_ = writeMessage(ctx, conn, message{Type: "login", Status: "fail"})
 		return
@@ -114,8 +116,16 @@ func (s *probeSignal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		s.mu.Lock()
 		delete(s.peers, id)
+		var other *websocket.Conn
+		if s.joined {
+			other = s.peers[s.otherPeer(id)]
+		}
 		s.joined = false
 		s.mu.Unlock()
+		if other != nil {
+			_ = writeMessage(context.Background(), other, message{Type: "user_leave_transmission",
+				UserID: id, RemoteUserID: id, TransmissionID: hostID})
+		}
 	}()
 	log.Printf("%s logged in", id)
 	for {
@@ -130,19 +140,23 @@ func (s *probeSignal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *probeSignal) otherPeer(sender string) string {
+	if sender == hostID {
+		return s.viewer
+	}
+	return hostID
+}
+
 func (s *probeSignal) route(ctx context.Context, sender string, msg message) error {
 	if msg.UserID != sender || msg.TransmissionID != hostID {
 		return errors.New("invalid sender or transmission")
 	}
-	recipient := hostID
-	if sender == hostID {
-		recipient = viewerID
-	}
+	recipient := s.otherPeer(sender)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	other := s.peers[recipient]
 	if msg.Type == "join_transmission" {
-		if sender != viewerID || s.joined || other == nil || s.ice.ExpiresAt <= time.Now().Unix()+5 {
+		if sender != s.viewer || s.joined || other == nil || s.ice.ExpiresAt <= time.Now().Unix()+5 {
 			return writeMessage(ctx, s.peers[sender], message{
 				Type: "user_join_transmission", TransmissionID: hostID, Status: "failed", Reason: "test pair unavailable",
 			})
@@ -159,7 +173,7 @@ func (s *probeSignal) route(ctx context.Context, sender string, msg message) err
 	switch msg.Type {
 	case "offer", "answer", "new_candidate", "new_candidate_mid":
 		if msg.RemoteUserID != recipient || (msg.Type == "offer" && sender != hostID) ||
-			(msg.Type == "answer" && sender != viewerID) {
+			(msg.Type == "answer" && sender != s.viewer) {
 			return errors.New("invalid signaling target")
 		}
 		reply.SDP, reply.Candidate, reply.MID, reply.Ufrag = msg.SDP, msg.Candidate, msg.MID, msg.Ufrag
@@ -196,13 +210,26 @@ func sessionCertificate() (tls.Certificate, []byte, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), nil
 }
 
-func run(ctx context.Context, port int, output, stun, turnFile string) error {
+func run(ctx context.Context, port int, output, stun, turnFile, webLAN string) error {
 	id, err := randomHex(16)
 	if err != nil {
 		return err
 	}
-	ice := &iceConfiguration{Version: 1, ID: id, ExpiresAt: time.Now().Add(30 * time.Minute).Unix()}
-	stunAddresses := strings.Split(stun, ",")
+	ice := &iceConfiguration{Version: 1, ID: id, ExpiresAt: time.Now().Add(30 * time.Minute).Unix(), Servers: []iceServer{}}
+	viewer := viewerID
+	var webIP net.IP
+	if webLAN != "" {
+		webIP = net.ParseIP(webLAN).To4()
+		if webIP == nil || !webIP.IsPrivate() || turnFile != "" {
+			return errors.New("web-lan requires a private IPv4 address and uses only direct ICE")
+		}
+		viewer = browserID
+		stun = ""
+	}
+	var stunAddresses []string
+	if stun != "" {
+		stunAddresses = strings.Split(stun, ",")
+	}
 	if len(stunAddresses) > 8 {
 		return errors.New("at most eight STUN addresses are supported")
 	}
@@ -216,7 +243,9 @@ func run(ctx context.Context, port int, output, stun, turnFile string) error {
 		}
 		stunServer.URLs = append(stunServer.URLs, "stun:"+address)
 	}
-	ice.Servers = []iceServer{stunServer}
+	if len(stunServer.URLs) > 0 {
+		ice.Servers = append(ice.Servers, stunServer)
+	}
 	if turnFile != "" {
 		data, err := os.ReadFile(turnFile)
 		if err != nil {
@@ -244,12 +273,23 @@ func run(ctx context.Context, port int, output, stun, turnFile string) error {
 		return err
 	}
 	defer listener.Close()
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	listeners := []net.Listener{tls.NewListener(listener, tlsConfig)}
+	var webListener net.Listener
+	if webIP != nil {
+		webListener, err = net.Listen("tcp4", fmt.Sprintf("%s:%d", webIP, listener.Addr().(*net.TCPAddr).Port))
+		if err != nil {
+			return err
+		}
+		defer webListener.Close()
+		listeners = append(listeners, webListener)
+	}
 	dir, err := os.MkdirTemp(output, "minirtc-")
 	if err != nil {
 		return err
 	}
 	identities := map[string]string{}
-	for _, id := range []string{hostID, viewerID} {
+	for _, id := range []string{hostID, viewer} {
 		secret, err := randomHex(32)
 		if err != nil {
 			return err
@@ -262,10 +302,12 @@ func run(ctx context.Context, port int, output, stun, turnFile string) error {
 	if err := os.WriteFile(filepath.Join(dir, "ca.pem"), publicCert, 0600); err != nil {
 		return err
 	}
-	s := &probeSignal{identities: identities, ice: ice, peers: make(map[string]*websocket.Conn)}
+	s := &probeSignal{viewer: viewer, identities: identities, ice: ice, peers: make(map[string]*websocket.Conn)}
 	mux := http.NewServeMux()
 	mux.Handle("GET /signal", s)
-	tlsConfig := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	if webIP != nil {
+		serveBrowser(mux, webListener.Addr().String())
+	}
 	server := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig,
 		BaseContext: func(net.Listener) context.Context { return ctx },
@@ -273,7 +315,17 @@ func run(ctx context.Context, port int, output, stun, turnFile string) error {
 	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
 	defer stop()
 	fmt.Printf("SIGNAL=wss://%s/signal\nSTATE_DIR=%s\n", listener.Addr(), dir)
-	err = server.Serve(tls.NewListener(listener, tlsConfig))
+	if webListener != nil {
+		fmt.Printf("WEB=http://%s/\n", webListener.Addr())
+	}
+	serveErrors := make(chan error, len(listeners))
+	for _, addr := range listeners {
+		go func(ln net.Listener) {
+			serveErrors <- server.Serve(ln)
+		}(addr)
+	}
+	err = <-serveErrors
+	_ = server.Close()
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
@@ -293,12 +345,13 @@ func main() {
 	output := flag.String("out", ".", "existing directory in which to create session files")
 	stun := flag.String("stun", "103.236.93.69:23969", "comma-separated STUN host:port addresses")
 	turn := flag.String("turn-file", "", "JSON file containing temporary TURN credentials and expiry")
+	webLAN := flag.String("web-lan", "", "private IPv4 address for the direct browser test page over HTTP")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	if err := run(ctx, *port, *output, *stun, *turn); err != nil {
+	if err := run(ctx, *port, *output, *stun, *turn, *webLAN); err != nil {
 		log.Fatal(err)
 	}
 }

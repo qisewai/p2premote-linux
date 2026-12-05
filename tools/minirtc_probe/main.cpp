@@ -258,12 +258,16 @@ void Copy(const std::string& value, char (&destination)[N]) {
 int main(int argc, char** argv) {
     try {
         if (argc != 7 && argc != 8) {
-            throw std::runtime_error("usage: p2premote_minirtc_probe host|viewer wss://127.0.0.1:PORT/signal identity-file ca.pem direct|auto seconds [desktop|desktop-check|quality-check]");
+            throw std::runtime_error("usage: p2premote_minirtc_probe host|viewer wss://127.0.0.1:PORT/signal identity-file ca.pem direct|auto seconds [desktop|desktop-check|quality-check|browser|browser-check]");
         }
         const std::string_view role = argv[1], mode = argv[5], duration = argv[6];
         const std::string_view workload = argc == 8 ? argv[7] : "";
-        if (argc == 8 && workload != "desktop" && workload != "desktop-check" && workload != "quality-check") {
+        const bool browser = workload == "browser" || workload == "browser-check";
+        if (argc == 8 && !browser && workload != "desktop" && workload != "desktop-check" && workload != "quality-check") {
             throw std::runtime_error("invalid probe workload");
+        }
+        if (browser && (role != "host" || mode != "direct")) {
+            throw std::runtime_error("the browser probe uses a direct Windows host");
         }
         int seconds{};
         const auto parsed = std::from_chars(duration.data(), duration.data() + duration.size(), seconds);
@@ -292,9 +296,10 @@ int main(int argc, char** argv) {
         const bool host = role == "host";
         state.quality_check = workload == "quality-check";
         std::unique_ptr<desktop_probe::DesktopProbe> desktop;
-        if (workload == "desktop" || workload == "desktop-check") {
+        if (browser || workload == "desktop" || workload == "desktop-check") {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            desktop = std::make_unique<desktop_probe::DesktopProbe>(host, workload == "desktop-check");
+            desktop = std::make_unique<desktop_probe::DesktopProbe>(host,
+                workload == "desktop-check" || workload == "browser-check");
             state.desktop = desktop.get();
         }
         Params params{};
@@ -322,7 +327,7 @@ int main(int argc, char** argv) {
         }
         Wait(state, &State::signed_in, 12s, "signaling login timed out");
         if (!host && JoinConnection(peer.get(), "host") != 0) throw std::runtime_error("join failed");
-        Wait(state, &State::connected, 35s, "ICE connection did not become usable");
+        Wait(state, &State::connected, browser ? 90s : 35s, "ICE connection did not become usable");
         if (video) {
             const auto duration = std::chrono::seconds(seconds);
             const bool verified = desktop ?
@@ -331,10 +336,14 @@ int main(int argc, char** argv) {
                     return state.failed || state.ended;
                 }) : Quality(peer.get(), state, host, duration);
             const std::lock_guard lock(state.mutex);
-            const bool success = verified && !state.failed && state.path != UnknownMode && state.srtp;
-            std::cout << "RESULT=" << (success ? "pass" : "fail") << " role=" << role << " workload=" << workload
-                << " path=" << PathName(state.path) << " saw_direct=" << state.saw_direct << " saw_relay=" << state.saw_relay
-                << " srtp=" << state.srtp << std::endl;
+            // The browser's PeerConnection reports the selected WebRTC path.
+            const bool success = verified && !state.failed && (browser || (state.path != UnknownMode && state.srtp));
+            std::cout << "RESULT=" << (success ? "pass" : "fail") << " role=" << role << " workload=" << workload;
+            if (!browser) {
+                std::cout << " path=" << PathName(state.path) << " saw_direct=" << state.saw_direct
+                    << " saw_relay=" << state.saw_relay << " srtp=" << state.srtp;
+            }
+            std::cout << std::endl;
             return success ? 0 : 1;
         }
         return Echo(peer.get(), state, host, std::chrono::seconds(seconds));
