@@ -12,6 +12,8 @@ package("libdatachannel")
     -- 0.24 already includes the consent-freshness fix. Its teardown barrier
     -- still detaches callbacks and closes sockets outside the polling context.
     add_patches("v0.24.5", path.join(os.scriptdir(), "patches", "nice_context_teardown_0.24.patch"), "3bb46e4ec2b763cb0d12c9740c42a29313dad5e142ee000707a9ab1c027baee6")
+    add_patches("v0.24.5", path.join(os.scriptdir(), "patches", "nice_initial_relay_nomination_0.24.patch"),
+        "9ffd338d5e442eb8bd595905670f43f63cfd843a0f99dfa7c7e9aa46d785ba68")
 
     add_configs("gnutls", {description = "Use GnuTLS instead of OpenSSL", default = false, type = "boolean", readonly = true})
     add_configs("mbedtls", {description = "Use Mbed TLS instead of OpenSSL", default = false, type = "boolean"})

@@ -14,6 +14,9 @@ package("libnice")
         "a098c4e52379bb8f3067f4c65c1a48748b6dfb515f667a1d1d931744062e381b")
     add_patches("0.1.24", path.join(os.scriptdir(), "patches", "udp_punch_0.1.24.patch"),
         "569870d7fb948c1696bb93cf89cbbd8a189eac6df7631c4b87333e344f7c29e0")
+    add_patches("0.1.24", path.join(os.scriptdir(), "patches", "initial_relay_nomination_0.1.24.patch"),
+        "f419330bb590851e6a914ba2002abaa51b6cdd4b89e3898f170ac6da05fea4c4")
+    add_configs("initial_relay_nomination", {description = "Allow a bounded delay before first relay nomination", default = true, type = "boolean", readonly = true})
     add_configs("udp_punch_revision", {description = "MiniRTC bounded UDP punch backend", default = "1", type = "string", readonly = true})
     add_configs("turn_close_receive", {description = "Receive TURN replies while closing streams", default = true, type = "boolean", readonly = true})
     -- Include the extension in the package identity to invalidate old binaries.

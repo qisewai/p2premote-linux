@@ -1,3 +1,4 @@
 *.sh text eol=lf
 tools/minirtc_probe/archive/*.patch text eol=lf
 third_party/minirtc/build-support/*.patch text eol=lf
+third_party/minirtc/thirdparty/libdatachannel/patches/*.patch text eol=lf -whitespace

@@ -1,0 +1,122 @@
+diff --git a/agent/agent-priv.h b/agent/agent-priv.h
+index 106b632..404f97c 100644
+--- a/agent/agent-priv.h
++++ b/agent/agent-priv.h
+@@ -158,6 +158,7 @@ struct _NiceAgent
+   NiceNominationMode nomination_mode; /* property: Nomination mode */
+   guint64 punch_next_id; /* handles never reused across stream restart */
+   guint relay_upgrade_timeout; /* negotiated MiniRTC extension, milliseconds */
++  guint initial_relay_nomination_delay; /* milliseconds */
+   gboolean support_renomination;  /* property: support RENOMINATION STUN attribute */
+   guint idle_timeout;             /* property: conncheck timeout before stop */
+ 
+diff --git a/agent/agent.c b/agent/agent.c
+index 9ad45f0..ed9e7f7 100644
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -131,6 +131,7 @@ enum
+   PROP_ICE_TRICKLE,
+   PROP_SUPPORT_RENOMINATION,
+   PROP_RELAY_UPGRADE_TIMEOUT,
++  PROP_INITIAL_RELAY_NOMINATION_DELAY,
+   PROP_IDLE_TIMEOUT,
+   PROP_CONSENT_FRESHNESS,
+   PROP_CLOSE_FORCED,
+@@ -534,6 +535,13 @@ nice_agent_class_init (NiceAgentClass *klass)
+           "Background direct-check window after selecting a relay, in ms",
+           0, 60000, 0, G_PARAM_READWRITE));
+ 
++  g_object_class_install_property (gobject_class,
++      PROP_INITIAL_RELAY_NOMINATION_DELAY,
++      g_param_spec_uint ("initial-relay-nomination-delay",
++          "Initial relay nomination delay",
++          "Time to wait for a direct pair before nominating a relay, in ms",
++          0, 60000, 0, G_PARAM_READWRITE));
++
+   /**
+    * NiceAgent:idle-timeout
+    *
+@@ -1512,6 +1520,10 @@ nice_agent_get_property (
+       g_value_set_uint (value, agent->relay_upgrade_timeout);
+       break;
+ 
++    case PROP_INITIAL_RELAY_NOMINATION_DELAY:
++      g_value_set_uint (value, agent->initial_relay_nomination_delay);
++      break;
++
+     case PROP_SUPPORT_RENOMINATION:
+       g_value_set_boolean (value, agent->support_renomination);
+       break;
+@@ -1761,6 +1773,10 @@ nice_agent_set_property (
+       agent->relay_upgrade_timeout = g_value_get_uint (value);
+       break;
+ 
++    case PROP_INITIAL_RELAY_NOMINATION_DELAY:
++      agent->initial_relay_nomination_delay = g_value_get_uint (value);
++      break;
++
+     case PROP_SUPPORT_RENOMINATION:
+       agent->support_renomination = g_value_get_boolean (value);
+       break;
+diff --git a/agent/component.c b/agent/component.c
+index 3dfbfcd..c1359c2 100644
+--- a/agent/component.c
++++ b/agent/component.c
+@@ -525,6 +525,7 @@ nice_component_restart (NiceComponent *cmp, NiceAgent *agent)
+ 
+   /* Reset the priority to 0 to make sure we get a new pair */
+   cmp->selected_pair.priority = 0;
++  cmp->initial_relay_nomination_deadline = 0;
+   cmp->relay_upgrade_deadline = 0;
+   cmp->relay_upgrade_next_retry = 0;
+ 
+diff --git a/agent/component.h b/agent/component.h
+index b79d501..c02364a 100644
+--- a/agent/component.h
++++ b/agent/component.h
+@@ -174,6 +174,7 @@ struct _NiceComponent {
+   GQueue incoming_checks;     /* list of IncomingCheck objs */
+   GList *turn_servers;             /* List of TurnServer objs */
+   GSList *punch_endpoints; /* owned registry, sockets owned by sources */
++  gint64 initial_relay_nomination_deadline; /* zero until relay is eligible */
+   gint64 relay_upgrade_deadline; /* zero until first relay selection */
+   gint64 relay_upgrade_next_retry;
+   CandidatePair selected_pair; /* independent from checklists, 
+diff --git a/agent/conncheck.c b/agent/conncheck.c
+index 8a4f5e4..98a6e97 100644
+--- a/agent/conncheck.c
++++ b/agent/conncheck.c
+@@ -1161,6 +1161,33 @@ priv_conn_check_tick_stream_nominate (NiceAgent *agent, NiceStream *stream)
+                 "no more pairs to check", agent);
+           }
+ 
++          /* Give trickled direct pairs a bounded chance before the first
++           * relay nomination. Once the window starts, nominate a valid direct
++           * pair immediately or fall back to a relay at the deadline, even if
++           * new checks have made the original stopping criterion false. */
++          if (first_nomination && agent->initial_relay_nomination_delay > 0 &&
++              !agent->force_relay) {
++            gboolean relayed =
++                this_component_pair->local->type == NICE_CANDIDATE_TYPE_RELAYED ||
++                this_component_pair->remote->type == NICE_CANDIDATE_TYPE_RELAYED;
++            gint64 now = g_get_monotonic_time ();
++
++            if (relayed && stopping_criterion &&
++                component->initial_relay_nomination_deadline == 0) {
++              component->initial_relay_nomination_deadline = now +
++                  (gint64) agent->initial_relay_nomination_delay * 1000;
++              nice_debug ("Agent %p : deferring first relay nomination for %u ms",
++                  agent, agent->initial_relay_nomination_delay);
++            }
++            if (component->initial_relay_nomination_deadline != 0) {
++              if (relayed && now < component->initial_relay_nomination_deadline) {
++                keep_timer_going = TRUE;
++                continue;
++              }
++              stopping_criterion = TRUE;
++            }
++          }
++
+           if (!stopping_criterion)
+             continue;
+ 

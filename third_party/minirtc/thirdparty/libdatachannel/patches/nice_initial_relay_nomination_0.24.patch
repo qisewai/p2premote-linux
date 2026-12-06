@@ -1,0 +1,23 @@
+diff --git a/src/impl/icetransport.cpp b/src/impl/icetransport.cpp
+index e329b26..fb1d130 100644
+--- a/src/impl/icetransport.cpp
++++ b/src/impl/icetransport.cpp
+@@ -466,6 +466,18 @@ IceTransport::IceTransport(const Configuration &config, candidate_callback candi
+ 	if (!mNiceAgent)
+ 		throw std::runtime_error("Failed to create the nice agent");
+ 
++	// A web peer can discover a public UDP path shortly after TURN starts
++	// responding. Leave regular nomination pending briefly when TURN wins first.
++	constexpr guint relayNominationDelayMs = 1200;
++	if (config.iceTransportPolicy == TransportPolicy::All &&
++	    std::any_of(config.iceServers.begin(), config.iceServers.end(),
++	                [](const IceServer &server) { return server.type == IceServer::Type::Turn; }) &&
++	    g_object_class_find_property(G_OBJECT_GET_CLASS(mNiceAgent.get()),
++	                                 "initial-relay-nomination-delay")) {
++		g_object_set(G_OBJECT(mNiceAgent.get()), "initial-relay-nomination-delay",
++		             relayNominationDelayMs, nullptr);
++	}
++
+ 	mStreamId = nice_agent_add_stream(mNiceAgent.get(), 1);
+ 	if (!mStreamId)
+ 		throw std::runtime_error("Failed to add a stream");
