@@ -360,8 +360,8 @@ std::string ReadLanState(const std::filesystem::path& path, std::size_t limit) {
 }
 
 bool WriteLanState(const std::filesystem::path& path, std::string_view bytes, bool replace) {
-    auto temporary = path;
-    temporary += "." + LanRandomId();
+    // Keep the temporary name short even when the destination includes a long fingerprint.
+    const auto temporary = path.parent_path() / (".tmp-" + LanRandomId().substr(0, 32));
 #if defined(_WIN32)
     const auto file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;

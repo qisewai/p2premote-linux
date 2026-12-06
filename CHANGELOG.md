@@ -2,11 +2,12 @@
 
 All notable changes to P2P Remote are documented in this file.
 
-## 0.6.0
+## 0.6.1
 
 - Connect over the internet without signing in on Windows and Linux. Hosts receive a persistent nine-digit machine number and can use a 24-hour or fixed connection code.
 - Verify connection codes on the host, then issue TURN credentials for the authorized session. Update both endpoints to use the public machine-number service.
 - Pair LAN controllers using a confirmation code and remember trusted devices. Windows provides one host switch for both native and browser connections, and a trusted browser can reconnect or take over.
+- Save paired device identities on Windows profiles with longer paths.
 - Share text between the LAN browser and the remote desktop using the usual copy and paste shortcuts.
 - Add bitrate presets and custom limits up to 30 Mbps, independent 30/60 fps settings, and color-mode negotiation.
 
