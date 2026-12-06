@@ -1013,7 +1013,7 @@ void RemoteWindow::showSession(DeviceSession* connection) {
 
 void RemoteWindow::closeCloudTabs() {
     for (int i = static_cast<int>(sessions_.size()) - 1; i >= 0; --i) {
-        if (!sessions_[i]->connection()->lan) closeTab(i);
+        if (sessions_[i]->connection()->account_bound) closeTab(i);
     }
 }
 

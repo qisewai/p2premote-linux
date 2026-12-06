@@ -34,6 +34,8 @@ struct HostServiceInfo {
     bool cloud_installed{};
     bool needs_cleanup{};
     bool cloud_online{};
+    bool machine_enabled{};
+    QString machine_number;
 #if defined(Q_OS_WIN)
     std::uint16_t lan_browser_port{};
 #endif
@@ -54,10 +56,14 @@ struct HostServiceConfig {
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     bool unattended{};
     int monitor_index{};
+    QString machine_server;
+    QString machine_code;
+    qint64 machine_code_expires_at{};
+    bool machine_relay_only{};
 };
 
 enum class HostConfigUpdate {
-    install, lan, cloud, monitor, unattended, upgrade, port_forward,
+    install, lan, cloud, machine, monitor, unattended, upgrade, port_forward,
 #if defined(Q_OS_LINUX)
     hardware_encoding,
 #endif

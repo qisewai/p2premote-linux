@@ -218,6 +218,33 @@ std::string LanDeviceName(std::string_view name) {
     return std::string(name);
 }
 
+std::string LanTlsContext::PublicKeyDer() const {
+    auto* key = context_ ? SSL_CTX_get0_privatekey(context_.get()) : nullptr;
+    const int size = key ? i2d_PUBKEY(key, nullptr) : 0;
+    if (size <= 0 || size > 256) throw std::runtime_error("Could not encode device public key");
+    std::string der(static_cast<std::size_t>(size), '\0');
+    auto* data = reinterpret_cast<unsigned char*>(der.data());
+    if (i2d_PUBKEY(key, &data) != size) throw std::runtime_error("Could not encode device public key");
+    return der;
+}
+
+std::string LanTlsContext::SignSha256(std::string_view message) const {
+    auto* key = context_ ? SSL_CTX_get0_privatekey(context_.get()) : nullptr;
+    const Handle<EVP_MD_CTX, EVP_MD_CTX_free> md(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    const auto* bytes = reinterpret_cast<const unsigned char*>(message.data());
+    std::size_t size{};
+    if (!key || !md || EVP_DigestSignInit(md.get(), nullptr, EVP_sha256(), nullptr, key) != 1 ||
+        EVP_DigestSign(md.get(), nullptr, &size, bytes, message.size()) != 1 || size == 0 || size > 256) {
+        throw std::runtime_error("Could not sign device challenge");
+    }
+    std::string signature(size, '\0');
+    if (EVP_DigestSign(md.get(), reinterpret_cast<unsigned char*>(signature.data()), &size, bytes, message.size()) != 1) {
+        throw std::runtime_error("Could not sign device challenge");
+    }
+    signature.resize(size);
+    return signature;
+}
+
 LanTlsContext LanTlsContext::Device(const std::filesystem::path& directory) {
     const auto identity = OpenIdentity(directory);
     LanTlsContext result;

@@ -1,4 +1,5 @@
 #include "stream_driver.h"
+#include "credentials.h"
 
 #include <QMessageBox>
 #include <QPushButton>
@@ -89,6 +90,21 @@ void StreamDriver::initTimersAndWaits() {
     });
 #endif
     tick_.start();
+}
+
+StreamDriver::StreamDriver(const MachineConnectOptions& machine, const p2p_render_target_v2& target,
+    const LaunchOptions& options, QObject* parent) : QObject(parent) {
+    const auto ice_trace = QString::fromStdWString(options.ice_trace).toUtf8();
+    const auto latency_trace = QString::fromStdWString(options.latency_trace).toUtf8();
+    const auto server = machine.server.toUtf8();
+    const auto number = machine.number.toUtf8();
+    auto code = machine.code.toUtf8();
+    const p2p_machine_options_v1 access{server.constData(), number.constData(), code.constData(), options.relay_only, 0};
+    const p2p_connection_options_v2 settings{ice_trace.constData(), latency_trace.constData(), options.stun.c_str(),
+        options.stun_only, 0, 0};
+    stream_.reset(p2p_stream_create_machine_v1(0, &target, &access, &settings));
+    SecretStore::eraseTemporary(code);
+    initTimersAndWaits();
 }
 
 StreamDriver::~StreamDriver() {

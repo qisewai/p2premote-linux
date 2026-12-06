@@ -11,5 +11,6 @@ extern "C" P2P_CORE_API int32_t p2p_service_capture_console(const wchar_t* chann
 extern "C" P2P_CORE_API int32_t p2p_service_start_console_host(p2p_stream* stream);
 extern "C" P2P_CORE_API int32_t p2p_service_enable_lan_browser(p2p_stream* stream, int32_t enabled);
 extern "C" P2P_CORE_API uint16_t p2p_service_lan_browser_port(const p2p_stream* stream);
+extern "C" P2P_CORE_API const char* p2p_service_machine_number(const p2p_stream* stream);
 extern "C" P2P_CORE_API int32_t p2p_service_attach_console_capture(p2p_stream* stream, const wchar_t** channel);
 extern "C" P2P_CORE_API int32_t p2p_service_detach_console_capture(p2p_stream* stream);

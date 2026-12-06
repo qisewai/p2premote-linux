@@ -98,6 +98,7 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     QString lan_state;
     QString cloud_state;
     const auto fields = unit->status.split(u' ');
+    const bool machine = fields.contains(QStringLiteral("machine=1"));
     if (fields.size() >= 3 && fields[0] == QStringLiteral("p2premote") &&
         fields[1].startsWith(QStringLiteral("lan=")) && fields[2].startsWith(QStringLiteral("cloud="))) {
         const auto lan_parts = fields[1].mid(4).split(u':');
@@ -111,12 +112,17 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
         if (sep >= 0) {
             cloud_state = cloud_value.left(sep);
             const auto device = cloud_value.mid(sep + 1);
-            if (device != QStringLiteral("-")) info.device_id = device;
+            if (device != QStringLiteral("-")) {
+                if (machine) info.machine_number = device;
+                else info.device_id = device;
+            }
         }
     }
 
     info.lan_enabled = active && !lan_state.isEmpty() && lan_state != QStringLiteral("off");
-    info.cloud_enabled = active && !cloud_state.isEmpty() && cloud_state != QStringLiteral("off");
+    const bool remote_enabled = active && !cloud_state.isEmpty() && cloud_state != QStringLiteral("off");
+    info.machine_enabled = machine && remote_enabled;
+    info.cloud_enabled = !machine && remote_enabled;
 
     if (unit->state == QStringLiteral("activating")) {
         info.lan_status = QStringLiteral("被控服务正在启动");
@@ -146,9 +152,9 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
             : QStringLiteral("同网段设备已可发现此电脑，退出客户端后自动休眠断网");
     }
 
-    if (info.cloud_enabled) {
+    if (remote_enabled) {
         if (cloud_state == QStringLiteral("waiting")) {
-            info.status = QStringLiteral("已上线，等待同账号设备连接");
+            info.status = machine ? QStringLiteral("已上线，等待机器号连接") : QStringLiteral("已上线，等待同账号设备连接");
             info.state = P2P_WAITING;
             info.cloud_online = true;
         } else if (cloud_state == QStringLiteral("viewing")) {
@@ -279,6 +285,14 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
     case HostConfigUpdate::cloud:
         command = enabled ? QStringLiteral("--enable-cloud-service") : QStringLiteral("--disable-cloud-service");
         if (enabled) payload = cloudCredentials(config);
+        break;
+    case HostConfigUpdate::machine:
+        command = enabled ? QStringLiteral("--enable-machine-service") : QStringLiteral("--disable-machine-service");
+        if (enabled) {
+            payload = QJsonDocument(QJsonObject{{"server", config.machine_server},
+                {"accessCode", config.machine_code}, {"codeExpiresAt", config.machine_code_expires_at},
+                {"relayOnly", config.machine_relay_only}}).toJson(QJsonDocument::Compact);
+        }
         break;
     case HostConfigUpdate::unattended:
         command = enabled ? QStringLiteral("--enable-unattended") : QStringLiteral("--disable-unattended");

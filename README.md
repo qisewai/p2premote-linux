@@ -2,13 +2,21 @@
 
 当前实现覆盖[设计文档](windows-remote-desktop-design.md)中的实验 A，并提供实验 B 的 WebRTC 依赖验证和单机双进程串流。`core` 负责采集、渲染、WebRTC 会话和统计，`host` 和 `viewer` 提供 Win32 操作界面。
 
-## 一体化客户端与公网账号服务
+## 一体化客户端与公网信令服务
 
-`p2premote_qt.exe` 可以作为主控和被控端。客户端默认填写 `https://111.170.34.243:8443`，也可选择自己的账号服务。登录后，选中账号下的在线设备并点击「连接设备」即可远控。Qt 客户端在「本机」打开「允许远程控制本机」后可配置局域网接收，登录并添加本机后可启用云端接收。选中设备并点击「移除设备」可撤销该设备的接收资格，正在进行的入站会话也会结束。
+`p2premote_qt.exe` 可以作为主控和被控端。客户端默认服务地址为 `https://111.170.34.243:8443`，也可填写自己的服务地址。公网使用机器号和连接码，旧账号设备连接仅供回环环境测试。
 
 武汉入口使用应用内配置的服务器公钥校验 HTTPS 和 WSS。续签时沿用服务端公钥和签发 CA，更换公钥或 CA 时需要重新构建并更新客户端。
 
-Windows Qt 客户端默认在退出或被强制结束时断开入站会话，服务进入休眠。打开「无人值守」后，客户端退出仍可接收连接。关闭被控总开关会卸载服务。移动或更新客户端后，若「本机」提示「更新被控服务」，点击更新可保留现有通道和凭据。退出账号会先关闭云端接收，取消管理员授权会保留登录状态。
+Windows Qt 客户端默认在退出或被强制结束时断开入站会话，服务进入休眠。打开「无人值守」后，客户端退出仍可接收连接。关闭被控总开关会卸载服务。移动或更新客户端后，若「本机」提示「更新被控服务」，点击更新可保留现有通道和凭据。
+
+### 公网机器号连接
+
+1. 在 Windows 或 Linux 被控端的「本机」开启「允许远程控制本机」，打开「公网接收设置」，填写服务地址并开启接收。被控服务验证设备身份后取得九位机器号。
+2. 默认使用 24 小时有效的随机连接码。可以生成新码并保存，也可以设置固定连接码。刷新连接码后，旧码无法用于新连接。
+3. 主控端打开「机器号连接」，填写同一个服务地址、被控端机器号和连接码。两端均可在未登录账号时使用。
+
+设备密钥存放在被控机上，信令服务为同一设备密钥保留机器号。连接码由被控端核验，信令只转发挑战和证明。验码通过后，本次会话才能取得 TURN 中继凭据。保存或关闭公网接收会更新本机被控服务，当前入站会话会断开。
 
 ### 局域网设备信任
 
@@ -57,9 +65,9 @@ Viewer 的「连接状态」浮层默认位于画面右下角，显示会话时�
 
 日志中的 `event=ice_connection`、`event=peer_connection` 和 `event=selected_pair` 记录 ICE 状态、整体连接状态和选路变化的时间。两端可用 `p2premote_qt.exe --stun stun:103.236.93.69:23969 --stun-only --ice-trace ice-logs` 对照仅直连模式。该模式用于诊断，连接失败时会直接显示错误。日常启动会保留服务配置的 TURN 兜底。
 
-两端都用 `p2premote_qt.exe --relay-only` 启动并连线，可强制通过账号服务提供的 TURN 中继。
+两端都用 `p2premote_qt.exe --relay-only` 启动并连线，可强制通过信令服务提供的 TURN 中继。
 
-账号和设备保存在服务端的数据库文件中。同一 Windows 用户再次登录会沿用本机的设备标识。服务使用 HTTPS/WSS，TURN 使用与登录会话绑定的临时凭据。WebRTC 按 ICE 候选建立连接，可直连时优先直连，也可通过同一服务的 TURN 转发加密视频与键鼠数据。Viewer 面板显示「直连」或「TURN 中继」。
+账号、设备和公网机器号保存在服务端的数据库文件中。服务使用 HTTPS/WSS。WebRTC 按 ICE 候选建立连接，可直连时优先直连，也可通过同一服务的 TURN 转发加密视频与键鼠数据。Viewer 面板显示「直连」或「TURN 中继」。
 
 ### 部署 Go 服务
 
@@ -76,17 +84,17 @@ PUBLIC_IPV4='203.0.113.10'
 
 服务器需要开放 TCP 8443、TCP/UDP 3478 和 UDP 40000–40199。云服务器在使用公网 IPv4 映射时，这些端口都要能到达服务进程。Windows 客户端的服务地址填写证书对应的域名，如 `https://remote.example.com:8443`。数据库 `accounts.db` 应保存在持久磁盘上。
 
-使用 Nginx 提供标准 HTTPS 443 时，可给同一个 Go 服务增加 `-proxy-socket /run/p2premote-web/nginx.sock -proxy-gid <Nginx 的组 ID>`。让 Nginx 通过该 Unix socket 转发 HTTP 和 `/signal` 的 WebSocket，并将 `X-P2PRemote-Client-IP` 覆盖为 Nginx 看到的客户端地址。客户端填写 `https://remote.example.com`。限制 socket 目录和组权限，并为 STUN/TURN 保留各自的监听端口。
+使用 Nginx 提供标准 HTTPS 443 时，可给同一个 Go 服务增加 `-proxy-socket /run/p2premote-web/nginx.sock -proxy-gid <Nginx 的组 ID>`。让 Nginx 通过该 Unix socket 转发 HTTP 和 `/signal/machine` 的 WebSocket，并将 `X-P2PRemote-Client-IP` 覆盖为 Nginx 看到的客户端地址。客户端填写 `https://remote.example.com`。限制 socket 目录和组权限，并为 STUN/TURN 保留各自的监听端口。
 
 ### 本机运行
 
 在 Windows 解压目录中运行以下命令，然后启动同目录的 `p2premote_qt.exe`，服务地址填写 `http://127.0.0.1:8788`。
 
 ```powershell
-.\p2premote_service.exe -bind 127.0.0.1 -port 8788 -managed-db .\accounts.db -turn-ip 127.0.0.1
+.\p2premote_signaling.exe -bind 127.0.0.1 -port 8788 -managed-db .\accounts.db -turn-ip 127.0.0.1
 ```
 
-本机模式的账号接口只监听回环地址。Windows WebRTC 使用网卡地址发起 TURN 连接。单机测试中继时，将 `-turn-bind` 和 `-turn-ip` 都设为本机同一个局域网 IPv4，转发目标仍限于该地址。跨机器测试使用 HTTPS 部署方式。
+本机模式的信令只监听回环地址。需要测试旧账号连接时加上 `-legacy-local-accounts`。Windows WebRTC 使用网卡地址发起 TURN 连接。单机测试中继时，将 `-turn-bind` 和 `-turn-ip` 都设为本机同一个局域网 IPv4，转发目标仍限于该地址。跨机器测试使用 HTTPS 部署方式。
 
 ## 构建与运行
 
@@ -371,7 +379,7 @@ cmake --preset windows-x64-qt -DP2PREMOTE_MINIRTC_DIR=out/minirtc
 cmake --build --preset windows-x64-qt-release
 ```
 
-账号服务使用当前 `signaling` 源码构建，沿用现有数据库、已登记设备、HTTPS 和 TURN 配置。手动设备管理使用 `/api/v2`，需要一起升级账号服务和客户端。两端使用 MiniRTC 建立会话，符合配置时同时尝试公网直连和 TURN 中继。可用 `-stun-urls stun:103.236.93.69:23969` 指定西安 STUN。
+公网信令使用当前 `signaling` 源码构建，沿用现有数据库、HTTPS 和 TURN 配置。升级服务后，两端客户端都需要更新，再用机器号和连接码建立公网会话。两端使用 MiniRTC 尝试直连和 TURN 中继。可用 `-stun-urls stun:103.236.93.69:23969` 指定西安 STUN。
 
 从设备列表发起连接后，状态区显示 `H264 (MiniRTC)` 和实际选中的路径。诊断模式 `--ice-trace <目录>` 会把 MiniRTC 的候选对和握手记录写到该目录的 `minirtc.log`。
 

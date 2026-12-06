@@ -59,27 +59,31 @@ func (s *accountSession) key() installationSession {
 }
 
 type managedService struct {
-	db        *bolt.DB
-	dummyHash []byte
-	relay     *managedRelay
-	signals   *hub
+	db            *bolt.DB
+	dummyHash     []byte
+	relay         *managedRelay
+	signals       *hub
+	localAccounts bool
 
 	mu              sync.Mutex
 	sessions        map[string]*accountSession
 	byInstallation  map[installationSession]*accountSession
 	attempts        map[netip.Addr]int
+	machineAttempts map[netip.Addr]int
+	machineUntil    time.Time
+	machineTotal    int
 	rateUntil       time.Time
 	total           int
 	passwordWorkers chan struct{}
 }
 
-func openManagedService(path string) (*managedService, error) {
+func openManagedService(path string, localAccounts bool) (*managedService, error) {
 	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: time.Second})
 	if err != nil {
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{accountsBucket, devicesBucket} {
+		for _, name := range [][]byte{accountsBucket, devicesBucket, machineKeysBucket, machineNumbersBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -96,9 +100,9 @@ func openManagedService(path string) (*managedService, error) {
 		return nil, err
 	}
 	m := &managedService{
-		db: db, dummyHash: dummy, sessions: make(map[string]*accountSession),
+		db: db, dummyHash: dummy, localAccounts: localAccounts, sessions: make(map[string]*accountSession),
 		byInstallation: make(map[installationSession]*accountSession), attempts: make(map[netip.Addr]int),
-		passwordWorkers: make(chan struct{}, 4),
+		passwordWorkers: make(chan struct{}, 4), machineAttempts: make(map[netip.Addr]int),
 	}
 	m.signals = &hub{managed: m, deviceHosts: make(map[string]*room)}
 	return m, nil
@@ -520,6 +524,17 @@ func (m *managedService) removeDevice(w http.ResponseWriter, r *http.Request) {
 
 func (m *managedService) routes() *http.ServeMux {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /signal/machine", m.signals.serveMachine)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	if !m.localAccounts {
+		retired := func(w http.ResponseWriter, _ *http.Request) {
+			accountError(w, http.StatusGone, "公网接收已改用机器号，请选择「机器号连接」")
+		}
+		mux.HandleFunc("POST /api/v2/register", retired)
+		mux.HandleFunc("POST /api/v2/login", retired)
+		mux.HandleFunc("GET /signal", retired)
+		return mux
+	}
 	mux.HandleFunc("POST /api/v2/register", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, true) })
 	mux.HandleFunc("POST /api/v2/login", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, false) })
 	mux.HandleFunc("GET /api/v2/devices", m.devices)
@@ -534,6 +549,5 @@ func (m *managedService) routes() *http.ServeMux {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /signal", m.signals.serve)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	return mux
 }

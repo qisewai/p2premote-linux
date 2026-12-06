@@ -14,6 +14,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QDateTime>
 #include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
@@ -30,6 +31,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
@@ -38,6 +40,7 @@
 #include <QStackedWidget>
 #include <QStyle>
 #include <QSystemTrayIcon>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #if defined(Q_OS_WIN)
@@ -71,6 +74,25 @@
 #include <vector>
 
 namespace {
+
+const auto machine_host_secret = QStringLiteral("machine-host-access-code");
+
+bool validMachineOrigin(const QString& value) {
+    const QUrl url(value, QUrl::StrictMode);
+    const bool loopback = url.scheme() == "http" && url.host() == "127.0.0.1";
+    return url.isValid() && (url.scheme() == "https" || loopback) && !url.host().isEmpty() &&
+        (url.path().isEmpty() || url.path() == "/") && url.userInfo().isEmpty() &&
+        !url.hasQuery() && !url.hasFragment();
+}
+
+bool validMachineCode(const QString& value) {
+    static const QRegularExpression expression(QStringLiteral("\\A[!-~]{8,64}\\z"));
+    return expression.match(value).hasMatch();
+}
+
+QString randomMachineCode() {
+    return QString::number(QRandomGenerator::system()->generate64(), 16).rightJustified(16, u'0');
+}
 
 constexpr int service_poll_interval_ms = 1500;
 #if defined(Q_OS_WIN)
@@ -512,6 +534,11 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     direct_btn->setFocusPolicy(Qt::NoFocus);
     connect(direct_btn, &QPushButton::clicked, this, &AccountWindow::openLanConnectDialog);
     nav->addWidget(direct_btn);
+    auto* machine_btn = new QPushButton(QStringLiteral("＋  机器号连接…"), nav_body);
+    machine_btn->setObjectName(QStringLiteral("sidebarActionBtn"));
+    machine_btn->setFocusPolicy(Qt::NoFocus);
+    connect(machine_btn, &QPushButton::clicked, this, &AccountWindow::openMachineConnectDialog);
+    nav->addWidget(machine_btn);
 
 
     root->addWidget(nav_body, 1);
@@ -786,6 +813,20 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     lan_off_label->setWordWrap(true);
     lan_off_row->addWidget(lan_off_label, 1);
     lan_vbox->addWidget(lan_off_hint_);
+
+    auto* machine_row = new QHBoxLayout;
+    machine_host_status_ = new QLabel(host_active_area_);
+    machine_host_status_->setWordWrap(true);
+    machine_row->addWidget(machine_host_status_, 1);
+    machine_number_copy_ = new QPushButton(QStringLiteral("复制机器号"), host_active_area_);
+    connect(machine_number_copy_, &QPushButton::clicked, this, [this] {
+        if (!service_info_.machine_number.isEmpty()) QApplication::clipboard()->setText(service_info_.machine_number);
+    });
+    machine_row->addWidget(machine_number_copy_);
+    machine_host_configure_ = new QPushButton(QStringLiteral("公网接收设置"), host_active_area_);
+    connect(machine_host_configure_, &QPushButton::clicked, this, &AccountWindow::configureMachineHost);
+    machine_row->addWidget(machine_host_configure_);
+    lan_vbox->addLayout(machine_row);
 
     auto* unattended_div = new QFrame(host_active_area_);
     unattended_div->setObjectName(QStringLiteral("divider"));
@@ -1473,7 +1514,8 @@ void AccountWindow::updateLocalPage() {
 #endif
         ;
     const bool lan_controlled = service_lan_active && service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING;
-    const bool cloud_controlled = service_cloud_active && service_info_.desktop_control && service_info_.state == P2P_STREAMING;
+    const bool cloud_controlled = (service_cloud_active || service_info_.machine_enabled) &&
+        service_info_.desktop_control && service_info_.state == P2P_STREAMING;
     const bool any_controlled = lan_controlled || cloud_controlled;
 #if defined(Q_OS_LINUX)
     const bool lan_checked = host_enabled && (service_info_.lan_enabled || service_info_.enabled);
@@ -1498,6 +1540,18 @@ void AccountWindow::updateLocalPage() {
             const QSignalBlocker b(host_enable_switch_);
             host_enable_switch_->setChecked(host_enabled);
         }
+    }
+    if (machine_host_status_) {
+        QString text = QStringLiteral("公网接收未开启");
+        if (service_info_.machine_enabled) {
+            text = service_info_.machine_number.isEmpty()
+                ? service_info_.status
+                : QStringLiteral("机器号 %1  ·  %2").arg(service_info_.machine_number, service_info_.status);
+        }
+        if (machine_host_status_->text() != text) machine_host_status_->setText(text);
+        machine_number_copy_->setVisible(!service_info_.machine_number.isEmpty());
+        machine_host_configure_->setEnabled(host_enabled && service_controls_enabled && !service_info_.needs_upgrade &&
+            !service_operation_pending_);
     }
 #if defined(Q_OS_LINUX)
     if (lan_allow_switch_) {
@@ -1790,7 +1844,7 @@ void AccountWindow::setHostServiceEnabled(bool enabled) {
     if (!enabled) {
         const bool lan_controlled = service_info_.running && service_info_.lan_enabled
             && service_info_.lan_desktop_control && service_info_.lan_state == P2P_STREAMING;
-        const bool cloud_controlled = service_info_.running && service_info_.cloud_enabled
+        const bool cloud_controlled = service_info_.running && (service_info_.cloud_enabled || service_info_.machine_enabled)
             && service_info_.desktop_control && service_info_.state == P2P_STREAMING;
         if (lan_controlled || cloud_controlled) {
             const auto reply = QMessageBox::question(this, QStringLiteral("关闭本机被控"),
@@ -2538,6 +2592,145 @@ void AccountWindow::openLanConnectDialog() {
     if (dialog.exec() == QDialog::Accepted) {
         showDesktop(device_sessions_.local(result, display_name, options_));
     }
+}
+
+void AccountWindow::openMachineConnectDialog() {
+    FramelessDialog dialog(QStringLiteral("机器号连接"), false, this);
+    dialog.resize(450, 245);
+    QSettings settings;
+    auto* form = new QFormLayout;
+    auto* server = new QLineEdit(settings.value(QStringLiteral("machine/lastServer"), server_->text()).toString(), &dialog);
+    auto* number = new QLineEdit(settings.value(QStringLiteral("machine/lastNumber")).toString(), &dialog);
+    number->setMaxLength(14);
+    auto* code = new QLineEdit(&dialog);
+    code->setMaxLength(64);
+    code->setEchoMode(QLineEdit::Password);
+    form->addRow(QStringLiteral("服务地址"), server);
+    form->addRow(QStringLiteral("机器号"), number);
+    form->addRow(QStringLiteral("连接码"), code);
+    dialog.contentLayout()->addLayout(form);
+    auto* connect_button = new QPushButton(QStringLiteral("连接"), &dialog);
+    connect_button->setObjectName(QStringLiteral("primary"));
+    dialog.contentLayout()->addWidget(connect_button, 0, Qt::AlignRight);
+    MachineConnectOptions access;
+    const auto accept = [&] {
+        auto target = number->text();
+        target.remove(u' ');
+        static const QRegularExpression id(QStringLiteral("\\A[1-9][0-9]{8}\\z"));
+        access = {server->text().trimmed(), target, code->text()};
+        if (!validMachineOrigin(access.server) || !id.match(access.number).hasMatch() || !validMachineCode(access.code)) {
+            QMessageBox::warning(&dialog, QStringLiteral("机器号连接"),
+                QStringLiteral("请输入 HTTPS 服务地址、九位机器号和 8 至 64 位连接码。"));
+            return;
+        }
+        dialog.accept();
+    };
+    connect(connect_button, &QPushButton::clicked, &dialog, accept);
+    connect(code, &QLineEdit::returnPressed, &dialog, accept);
+    number->setFocus();
+    if (dialog.exec() != QDialog::Accepted) return;
+    settings.setValue(QStringLiteral("machine/lastServer"), access.server);
+    settings.setValue(QStringLiteral("machine/lastNumber"), access.number);
+    code->clear();
+    showDesktop(device_sessions_.machine(access, options_));
+}
+
+void AccountWindow::configureMachineHost() {
+    if (!service_info_.installed || service_operation_pending_) return;
+    FramelessDialog dialog(QStringLiteral("公网接收设置"), false, this);
+    dialog.resize(480, 305);
+    QSettings settings;
+    auto* form = new QFormLayout;
+    auto* server = new QLineEdit(settings.value(QStringLiteral("machine/hostServer"), server_->text()).toString(), &dialog);
+    auto* code_mode = new QComboBox(&dialog);
+    code_mode->addItems({QStringLiteral("临时连接码（24 小时）"), QStringLiteral("固定连接码")});
+    const bool originally_fixed = settings.value(QStringLiteral("machine/fixedCode"), false).toBool();
+    const auto previous_expiry = settings.value(QStringLiteral("machine/codeExpiresAt")).toLongLong();
+    code_mode->setCurrentIndex(originally_fixed ? 1 : 0);
+    const auto saved = SecretStore::readLan(machine_host_secret);
+    const bool expired = !originally_fixed && previous_expiry <= QDateTime::currentSecsSinceEpoch();
+    auto* code = new QLineEdit(expired ? QString{} : saved, &dialog);
+    code->setMaxLength(64);
+    auto* refresh_code = new QPushButton(QStringLiteral("生成新码"), &dialog);
+    auto* code_row = new QHBoxLayout;
+    code_row->addWidget(code, 1);
+    code_row->addWidget(refresh_code);
+    const auto update_mode = [=] {
+        const bool generated = code_mode->currentIndex() == 0;
+        code->setReadOnly(generated);
+        refresh_code->setEnabled(generated);
+        if (generated && !validMachineCode(code->text())) code->setText(randomMachineCode());
+    };
+    connect(code_mode, &QComboBox::currentIndexChanged, &dialog, [=](int selected) {
+        if (selected == 0) code->setText(randomMachineCode());
+        update_mode();
+    });
+    connect(refresh_code, &QPushButton::clicked, &dialog, [code] { code->setText(randomMachineCode()); });
+    update_mode();
+    form->addRow(QStringLiteral("服务地址"), server);
+    form->addRow(QStringLiteral("验证方式"), code_mode);
+    form->addRow(QStringLiteral("连接码"), code_row);
+    dialog.contentLayout()->addLayout(form);
+    auto* buttons = new QHBoxLayout;
+    bool enable = true;
+    if (service_info_.machine_enabled) {
+        auto* disable = new QPushButton(QStringLiteral("关闭公网接收"), &dialog);
+        connect(disable, &QPushButton::clicked, &dialog, [&] { enable = false; dialog.accept(); });
+        buttons->addWidget(disable);
+    }
+    buttons->addStretch();
+    auto* save = new QPushButton(service_info_.machine_enabled ? QStringLiteral("保存") : QStringLiteral("开启公网接收"), &dialog);
+    save->setObjectName(QStringLiteral("primary"));
+    buttons->addWidget(save);
+    dialog.contentLayout()->addLayout(buttons);
+    connect(save, &QPushButton::clicked, &dialog, [&] {
+        if (!validMachineOrigin(server->text().trimmed()) || !validMachineCode(code->text())) {
+            QMessageBox::warning(&dialog, QStringLiteral("公网接收设置"),
+                QStringLiteral("请输入 HTTPS 服务地址和 8 至 64 位连接码。"));
+            return;
+        }
+        dialog.accept();
+    });
+    if (dialog.exec() != QDialog::Accepted) return;
+    const bool fixed = code_mode->currentIndex() != 0;
+    HostServiceConfig config;
+    if (enable) {
+        config.machine_server = server->text().trimmed();
+        config.machine_code = code->text();
+        config.machine_relay_only = options_.relay_only;
+        if (!fixed) {
+            const auto now = QDateTime::currentSecsSinceEpoch();
+            config.machine_code_expires_at = !originally_fixed && previous_expiry > now && code->text() == saved
+                ? previous_expiry : now + 24 * 60 * 60;
+        }
+    }
+    code->clear();
+    service_operation_pending_ = true;
+    ++service_status_generation_;
+    updateControls();
+    HostServiceAdapter::configure(this, HostConfigUpdate::machine, enable, config,
+        [this, enable, fixed, origin = config.machine_server, code = config.machine_code,
+            expiry = config.machine_code_expires_at](const QString& error) {
+            service_operation_pending_ = false;
+            if (!error.isEmpty()) {
+                setHostServiceError(error);
+            } else if (enable) {
+                QSettings().setValue(QStringLiteral("machine/hostServer"), origin);
+                QSettings().setValue(QStringLiteral("machine/fixedCode"), fixed);
+                QSettings().setValue(QStringLiteral("machine/codeExpiresAt"), expiry);
+                if (SecretStore::saveLan(machine_host_secret, code)) {
+                    setStatus(QStringLiteral("公网接收已开启，正在获取机器号。"));
+                } else {
+                    setStatus(QStringLiteral("公网接收已开启，系统凭据库未能保存连接码。"));
+                }
+            } else {
+                SecretStore::deleteLan(machine_host_secret);
+                QSettings().remove(QStringLiteral("machine/codeExpiresAt"));
+                setStatus(QStringLiteral("已关闭公网接收。"));
+            }
+            refreshServiceStatus();
+            updateControls();
+        });
 }
 
 bool AccountWindow::canConnectSelectedDevice() const {

@@ -1,6 +1,8 @@
 #include <p2premote/core_api.h>
 
-#include <QCoreApplication>
+#include "video_surface.h"
+
+#include <QApplication>
 #include <QEventLoop>
 #include <QHostAddress>
 #include <QJsonDocument>
@@ -10,6 +12,9 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QWebSocket>
+#include <QWebSocketServer>
+#include <QWidget>
 
 #include <cstring>
 #include <iostream>
@@ -20,13 +25,64 @@ bool check(bool passed, const char* description) {
     if (!passed) std::cerr << description << '\n';
     return passed;
 }
+
+bool checkMachineConnection() {
+    QWebSocketServer server(QStringLiteral("Machine signaling test"), QWebSocketServer::NonSecureMode);
+    if (!server.listen(QHostAddress::LocalHost)) return false;
+    const QString nonce = QStringLiteral("XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV0");
+    const QString number = QStringLiteral("123456789");
+    bool joined{}, proved{};
+    QObject::connect(&server, &QWebSocketServer::newConnection, &server, [&] {
+        auto* socket = server.nextPendingConnection();
+        socket->setParent(&server);
+        QObject::connect(socket, &QWebSocket::textMessageReceived, socket, [&, socket](const QString& text) {
+            const auto message = QJsonDocument::fromJson(text.toUtf8()).object();
+            const auto type = message.value("type").toString();
+            const auto payload = message.value("payload").toString();
+            if (type == "join_machine" && payload == number && socket->requestUrl().path() == "/signal/machine" &&
+                !socket->request().hasRawHeader("Authorization")) {
+                joined = true;
+                socket->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
+                    {"type", "machine_challenge"}, {"payload", nonce}}).toJson(QJsonDocument::Compact)));
+            } else if (type == "machine_proof" &&
+                payload == nonce + "\nQ1CqWVcy_I_kBynYszCyz6CZNbvUsHyCi6je62USLzs") {
+                proved = true;
+                socket->sendTextMessage(QStringLiteral(R"({"type":"accepted","payload":"control"})"));
+            }
+        });
+    });
+
+    const auto origin = QByteArray("http://127.0.0.1:") + QByteArray::number(server.serverPort());
+    const p2p_machine_options_v1 options{origin.constData(), "123456789", "PreviousCode", 0, 0};
+    const std::unique_ptr<QWidget> video(createVideoSurface(nullptr));
+    const p2p_render_target_v2 renderer{P2P_RENDER_TARGET_QT_VIDEO_SURFACE,
+        reinterpret_cast<uintptr_t>(video.get()), nullptr, nullptr};
+    const std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
+        p2p_stream_create_machine_v1(0, &renderer, &options, nullptr), p2p_stream_destroy);
+    if (!stream || p2p_stream_set_machine_code(stream.get(), "LoopbackMachineCode") != P2P_OK ||
+        p2p_stream_start(stream.get(), nullptr, 0) != P2P_OK) return false;
+
+    QEventLoop loop;
+    QTimer poll;
+    QObject::connect(&poll, &QTimer::timeout, &loop, [&] {
+        if (p2p_stream_state(stream.get()) == P2P_STOPPED) loop.quit();
+    });
+    poll.start(10);
+    QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+    loop.exec();
+    p2p_stream_snapshot_v2 snapshot{};
+    return joined && proved && p2p_stream_state(stream.get()) == P2P_STOPPED &&
+        p2p_stream_snapshot_v2_read(stream.get(), &snapshot) == P2P_OK &&
+        QString::fromUtf8(snapshot.status) == QStringLiteral("公网连接缺少已授权的媒体配置");
+}
 }
 
 int main(int argc, char** argv) {
     QTemporaryDir config;
     if (!config.isValid()) return 1;
     qputenv("XDG_CONFIG_HOME", config.path().toUtf8());
-    QCoreApplication application(argc, argv);
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    QApplication application(argc, argv);
     QCoreApplication::setApplicationName("p2premote-core-test");
 
     std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> account(p2p_account_create(), p2p_account_destroy);
@@ -130,5 +186,6 @@ int main(int argc, char** argv) {
         *p2p_last_error_utf8() &&
         p2p_stream_tunnel_remove(stream.get(), 1) == P2P_ERROR,
         "Tunnel C API null/idle stream checks failed");
+    passed &= check(checkMachineConnection(), "Machine viewer did not send the expected proof or reject premature media");
     return passed ? 0 : 1;
 }

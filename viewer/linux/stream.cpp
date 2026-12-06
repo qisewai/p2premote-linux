@@ -5,6 +5,7 @@
 #include "plugin_platform.h"
 #include <p2premote/core_api.h>
 #include <p2premote/lan_trust.h>
+#include <p2premote/machine_auth.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -12,6 +13,8 @@
 #include <QSaveFile>
 #include <QTextStream>
 #include <QWidget>
+
+#include <openssl/crypto.h>
 
 #include <deque>
 #include <utility>
@@ -57,6 +60,7 @@ struct p2p_stream {
     QWidget* video{};
     ViewerSession session;
     std::optional<Lan> lan;
+    std::optional<CloudConnection> machine;
     const p2p_account* account{};
     QString device;
     std::string stun;
@@ -88,36 +92,6 @@ int fail(const QString& message) {
 }
 
 QString fromWide(const wchar_t* text) { return text ? QString::fromWCharArray(text) : QString{}; }
-
-std::optional<CloudConnection> tuneIce(const CloudConnection& original, const std::string& stun, bool stun_only) {
-    auto result = original;
-    QJsonArray servers;
-    bool replaced{}, has_relay{};
-    if (result.relay_only && stun_only) return {};
-    for (const auto& item : original.ice_servers) {
-        auto server = item.toObject();
-        const auto value = server.value("urls");
-        QJsonArray urls;
-        for (const auto& entry : value.isString() ? QJsonArray{value} : value.toArray()) {
-            const auto url = entry.toString();
-            if (url.startsWith("stun:")) {
-                urls.append(stun.empty() ? url : QString::fromStdString(stun));
-                replaced = true;
-            } else if (!stun_only && url.startsWith("turn:")) {
-                urls.append(url);
-                has_relay = true;
-            }
-        }
-        if (!urls.isEmpty()) {
-            server.insert("urls", urls);
-            servers.append(server);
-        }
-    }
-    if (!stun.empty() && !replaced) servers.append(QJsonObject{{"urls", QJsonArray{QString::fromStdString(stun)}}});
-    if (servers.isEmpty() || (result.relay_only && !has_relay)) return {};
-    result.ice_servers = servers;
-    return result;
-}
 
 } // namespace
 
@@ -211,6 +185,38 @@ const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
     return stream->session.lanPairingCode().c_str();
 }
 
+p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
+    QWidget* video{};
+    if (!resolveVideoParent(target, video)) return nullptr;
+    if (host || !machine || !video) {
+        fail(QStringLiteral("请选择机器号和视频窗口"));
+        return nullptr;
+    }
+    const std::string_view number = machine->machine_number ? machine->machine_number : "";
+    const std::string_view code = machine->access_code ? machine->access_code : "";
+    const auto url = machineSignalUrl(QUrl(QString::fromUtf8(machine->server), QUrl::StrictMode));
+    if (!ValidMachineNumber(number) || !ValidMachineCode(code) || url.isEmpty()) {
+        fail(QStringLiteral("请输入 HTTPS 服务地址、九位机器号和 8 至 64 位连接码"));
+        return nullptr;
+    }
+    if (machine->relay_only && options && options->stun_only) {
+        fail(QStringLiteral("强制中继不能同时启用仅 STUN"));
+        return nullptr;
+    }
+    auto stream = std::make_unique<p2p_stream>(video);
+    stream->device = QString::fromUtf8(machine->machine_number);
+    auto& connection = stream->machine.emplace();
+    connection.signal_url = url;
+    connection.machine_code = code;
+    connection.relay_only = machine->relay_only != 0;
+    if (options) {
+        if (options->stun_url) connection.stun_override = options->stun_url;
+        connection.stun_only = options->stun_only != 0;
+    }
+    return bindFullscreen(stream.release(), target);
+}
+
 int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified) {
     return stream && stream->session.confirmLanHost(verified != 0) ? P2P_OK : P2P_PENDING;
 }
@@ -236,13 +242,26 @@ int32_t p2p_stream_start(p2p_stream* stream, void*, uint32_t) {
     if (stream->lan) {
         const auto& target = *stream->lan;
         stream->session.open(target.host, target.port, target.code);
+    } else if (stream->machine) {
+        stream->session.openCloud(*stream->machine, stream->device, false);
     } else {
         const auto* connection = cloudConnection(stream->account);
         if (!connection) return fail(QStringLiteral("登录已失效，请重新登录"));
-        auto options = tuneIce(*connection, stream->stun, stream->stun_only);
+        auto options = tuneCloudIce(*connection, stream->stun, stream->stun_only);
         if (!options) return fail(QStringLiteral("云端会话缺少可用的 STUN 或 TURN 配置"));
         stream->session.openCloud(std::move(*options), stream->device, stream->diagnostics);
     }
+    return P2P_OK;
+}
+
+int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {
+    const std::string_view code = access_code ? access_code : "";
+    if (!stream || !stream->machine || stream->session.isOpen() || !ValidMachineCode(code)) {
+        return fail(QStringLiteral("只能更新已断开的机器号连接的连接码"));
+    }
+    auto& previous = stream->machine->machine_code;
+    OPENSSL_cleanse(previous.data(), previous.size());
+    previous.assign(code);
     return P2P_OK;
 }
 

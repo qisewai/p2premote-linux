@@ -7,6 +7,7 @@
 #include "win_user_plugin_pipe.h"
 
 #include <p2premote/core_api.h>
+#include <p2premote/machine_auth.h>
 
 #include <windows.h>
 #include <sddl.h>
@@ -47,6 +48,10 @@ struct HostConfig {
     std::wstring installation_id;
     std::wstring device_id;
     bool relay_only{};
+    std::wstring machine_server;
+    std::string machine_code;
+    std::int64_t machine_code_expires_at{};
+    bool machine_relay_only{};
 
     bool lan_enabled{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
@@ -64,7 +69,12 @@ struct HostConfig {
         return lan_enabled;
     }
 
+    bool HasMachine() const noexcept {
+        return !machine_server.empty() && !machine_code.empty();
+    }
+
     ~HostConfig() {
+        if (!machine_code.empty()) SecureZeroMemory(machine_code.data(), machine_code.size());
         if (!password.empty()) {
             SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
         }
@@ -166,6 +176,14 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
         cfg.device_id = obj.GetNamedString(L"device_id", L"").c_str();
         cfg.monitor_index = static_cast<int>(obj.GetNamedNumber(L"monitor_index", 0));
         cfg.relay_only = obj.GetNamedBoolean(L"relay_only", false);
+        cfg.machine_server = obj.GetNamedString(L"machine_server", L"").c_str();
+        cfg.machine_code = winrt::to_string(obj.GetNamedString(L"machine_code", L""));
+        const auto expiry = obj.GetNamedNumber(L"machine_code_expires_at", 0);
+        if (expiry < 0 || expiry > 4'102'444'800.0) return std::nullopt;
+        cfg.machine_code_expires_at = static_cast<std::int64_t>(expiry);
+        cfg.machine_relay_only = obj.GetNamedBoolean(L"machine_relay_only", false);
+        if ((!cfg.machine_server.empty() || !cfg.machine_code.empty()) &&
+            (!cfg.HasMachine() || !p2premote::ValidMachineCode(cfg.machine_code))) return std::nullopt;
         cfg.lan_enabled = obj.GetNamedBoolean(L"lan_enabled", false);
         const double raw_port = obj.GetNamedNumber(L"lan_port", static_cast<double>(P2P_LAN_DEFAULT_PORT));
         cfg.lan_port = (raw_port >= 1.0 && raw_port <= 65535.0)
@@ -186,6 +204,7 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
 struct WorkerSharedStatus {
     std::mutex mutex;
     bool cloud_enabled{};
+    bool machine_enabled{};
     int state{P2P_IDLE};
     bool desktop_control{};
     bool lan_enabled{};
@@ -214,6 +233,7 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     }
     obj.SetNamedValue(L"running", JsonValue::CreateBooleanValue(true));
     obj.SetNamedValue(L"cloud_enabled", JsonValue::CreateBooleanValue(shared.cloud_enabled));
+    obj.SetNamedValue(L"machine_enabled", JsonValue::CreateBooleanValue(shared.machine_enabled));
     obj.SetNamedValue(L"state", JsonValue::CreateNumberValue(shared.state));
     obj.SetNamedValue(L"desktop_control", JsonValue::CreateBooleanValue(shared.desktop_control));
     obj.SetNamedValue(L"lan_enabled", JsonValue::CreateBooleanValue(shared.lan_enabled));
@@ -225,8 +245,9 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     obj.SetNamedValue(L"unattended", JsonValue::CreateBooleanValue(shared.unattended));
     obj.SetNamedValue(L"monitor_index", JsonValue::CreateNumberValue(shared.monitor_index));
     obj.SetNamedValue(L"user", JsonValue::CreateStringValue(shared.user));
-    obj.SetNamedValue(L"device_id", JsonValue::CreateStringValue(shared.device_id));
-    const auto& summary = (!shared.cloud_enabled && shared.lan_enabled && !shared.lan_status.empty())
+    obj.SetNamedValue(L"device_id", JsonValue::CreateStringValue(shared.machine_enabled ? L"" : shared.device_id));
+    obj.SetNamedValue(L"machine_number", JsonValue::CreateStringValue(shared.machine_enabled ? shared.device_id : L""));
+    const auto& summary = (!shared.cloud_enabled && !shared.machine_enabled && shared.lan_enabled && !shared.lan_status.empty())
         ? shared.lan_status : shared.status;
     obj.SetNamedValue(L"status", JsonValue::CreateStringValue(summary));
     obj.SetNamedValue(L"lan_status", JsonValue::CreateStringValue(shared.lan_status));
@@ -571,6 +592,29 @@ bool WaitAccountComplete(p2p_account* account, WorkerExit exit, std::wstring& er
     }
 }
 
+void RunMachineHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExit exit) {
+    const auto endpoint = winrt::to_string(cfg.machine_server);
+    const p2p_machine_options_v1 machine{endpoint.c_str(), nullptr, cfg.machine_code.c_str(), cfg.machine_relay_only,
+        cfg.machine_code_expires_at};
+    while (!exit.Pending()) {
+        SetWorkerStatus(shared, P2P_WAITING, L"正在向公网服务注册本机…");
+        std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
+            p2p_stream_create_machine_v1(1, nullptr, &machine, nullptr), p2p_stream_destroy);
+        if (!stream || p2p_service_start_console_host(stream.get()) != P2P_OK) {
+            SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"无法启动公网接收"));
+            exit.Pending(5000);
+            continue;
+        }
+        PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool control) {
+            const auto* number = p2p_service_machine_number(stream.get());
+            SetWorkerStatus(shared, state, status, control,
+                number ? std::optional<std::wstring>{winrt::to_hstring(number).c_str()} : std::nullopt);
+        });
+        stream.reset();
+        exit.Pending(3000);
+    }
+}
+
 void RunCloudHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExit exit) {
     const auto sleep_interruptible = [&](DWORD ms) {
         exit.Pending(ms);
@@ -726,10 +770,11 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             continue;
         }
 
-        const bool watch_client = !cfg->unattended || cfg->HasCloud();
+        const bool account_cloud = cfg->HasCloud() && !cfg->HasMachine();
+        const bool watch_client = !cfg->unattended || account_cloud;
         const auto client = watch_client ? watch.Refresh() : ClientPresence{};
-        const bool foreground = cfg->HasCloud() && client.diagnostics;
-        const bool run_cloud = cfg->HasCloud() && !foreground;
+        const bool foreground = account_cloud && client.diagnostics;
+        const bool run_cloud = cfg->HasMachine() || (account_cloud && !foreground);
         const bool run_lan = cfg->HasLan();
         // The worker owns the mutex until this configuration is revoked. An
         // abandoned mutex also wakes the GUI stream if the worker is killed.
@@ -751,7 +796,9 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             const std::lock_guard lock(shared.mutex);
             shared.client_path = cfg->client_path;
             shared.client_hash = cfg->client_hash;
-            shared.cloud_enabled = cfg->HasCloud();
+            shared.cloud_enabled = account_cloud;
+            shared.machine_enabled = cfg->HasMachine();
+            if (shared.machine_enabled) shared.device_id.clear();
             shared.foreground_pid = foreground ? client.pid : 0;
             shared.foreground_lease = lease_name;
             shared.lan_enabled = run_lan;
@@ -793,7 +840,7 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
                 if (!watch_client) continue;
                 const auto presence = watch.Refresh();
                 if ((!cfg->unattended && !presence.pid) || (foreground && presence.pid != client.pid)) break;
-                if (cfg->HasCloud() && presence.diagnostics != foreground) {
+                if (account_cloud && presence.diagnostics != foreground) {
                     const std::lock_guard lock(shared.mutex);
                     const auto busy = [](int state) {
                         return state == P2P_APPROVAL || state == P2P_NEGOTIATING || state == P2P_STREAMING;
@@ -812,17 +859,21 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             shared.foreground_lease.clear();
             shared.foreground_pid = 0;
         };
+        const auto run_remote = [&] {
+            if (cfg->HasMachine()) RunMachineHostLoop(*cfg, shared, stream_exit);
+            else RunCloudHostLoop(*cfg, shared, stream_exit);
+        };
         if (run_cloud && run_lan) {
             std::jthread lan_thread([&] {
                 winrt::init_apartment(winrt::apartment_type::single_threaded);
                 RunLanHostLoop(*cfg, shared, stream_exit);
             });
-            RunCloudHostLoop(*cfg, shared, stream_exit);
+            run_remote();
             if (lan_thread.joinable()) lan_thread.join();
         } else if (run_lan) {
             RunLanHostLoop(*cfg, shared, stream_exit);
         } else if (run_cloud) {
-            RunCloudHostLoop(*cfg, shared, stream_exit);
+            run_remote();
         } else if (foreground) {
             stream_exit.Pending(INFINITE);
         } else {
@@ -1073,6 +1124,7 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             else if (field == L"monitor") merge({L"monitor_index"});
             else if (field == L"cloud") merge({L"server", L"user", L"password", L"installation_id",
                 L"device_id", L"relay_only"});
+            else if (field == L"machine") merge({L"machine_server", L"machine_code", L"machine_relay_only", L"machine_code_expires_at"});
             else return 2;
             obj = std::move(stored);
         } else if (mode == L"--install") {

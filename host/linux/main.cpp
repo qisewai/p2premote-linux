@@ -68,6 +68,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--disable-cloud-service") {
         return ManageCloudHostService(false, ValidCloudHostConfig);
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--enable-machine-service") {
+        return ManageMachineHostService(true, ValidMachineHostConfig);
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--disable-machine-service") {
+        return ManageMachineHostService(false, ValidMachineHostConfig);
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--enable-unattended") return SetUnattended(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-unattended") return SetUnattended(false);
     if (argc == 2 && std::string_view(argv[1]) == "--install-host-service") {

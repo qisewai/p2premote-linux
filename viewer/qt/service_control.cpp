@@ -109,6 +109,8 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
             info.user = obj.value(QStringLiteral("user")).toString();
             info.device_id = obj.value(QStringLiteral("device_id")).toString();
             info.cloud_enabled = obj.value(QStringLiteral("cloud_enabled")).toBool();
+            info.machine_enabled = obj.value(QStringLiteral("machine_enabled")).toBool();
+            info.machine_number = obj.value(QStringLiteral("machine_number")).toString();
             info.state = obj.value(QStringLiteral("state")).toInt();
             info.desktop_control = obj.value(QStringLiteral("desktop_control")).toBool();
             info.lan_enabled = obj.value(QStringLiteral("lan_enabled")).toBool();
@@ -139,6 +141,7 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     switch (update) {
     case HostConfigUpdate::lan: obj.insert(QStringLiteral("update"), QStringLiteral("lan")); break;
     case HostConfigUpdate::cloud: obj.insert(QStringLiteral("update"), QStringLiteral("cloud")); break;
+    case HostConfigUpdate::machine: obj.insert(QStringLiteral("update"), QStringLiteral("machine")); break;
     case HostConfigUpdate::monitor: obj.insert(QStringLiteral("update"), QStringLiteral("monitor")); break;
     case HostConfigUpdate::install:
         obj.insert(QStringLiteral("port_forward_enabled"), AppSettings::portForwardEnabled());
@@ -156,6 +159,12 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
         obj.insert(QStringLiteral("installation_id"), config.installation_id);
         obj.insert(QStringLiteral("device_id"), config.device_id);
         obj.insert(QStringLiteral("relay_only"), config.relay_only);
+    }
+    if (!config.machine_server.isEmpty() && !config.machine_code.isEmpty()) {
+        obj.insert(QStringLiteral("machine_server"), config.machine_server);
+        obj.insert(QStringLiteral("machine_code"), config.machine_code);
+        obj.insert(QStringLiteral("machine_code_expires_at"), config.machine_code_expires_at);
+        obj.insert(QStringLiteral("machine_relay_only"), config.machine_relay_only);
     }
     obj.insert(QStringLiteral("lan_enabled"), config.lan_enabled);
     obj.insert(QStringLiteral("lan_port"), static_cast<int>(config.lan_port ? config.lan_port : P2P_LAN_DEFAULT_PORT));
@@ -205,6 +214,7 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
     case HostConfigUpdate::upgrade:
         return runElevatedAndWait(serviceExePath(), L"--upgrade", error);
     case HostConfigUpdate::lan:
+    case HostConfigUpdate::machine:
     case HostConfigUpdate::monitor:
         return installHostService(config, update, error);
     }

@@ -21,12 +21,12 @@ class DeviceSession final : public QObject {
     Q_OBJECT
 public:
     DeviceSession(const QString& device, QString name, p2p_account* account, const LanConnectOptions* lan,
-        const LaunchOptions& options, QWidget* owner);
+        const MachineConnectOptions* machine, const LaunchOptions& options, QWidget* owner);
     ~DeviceSession() override;
 
     const QString name;
     const QString& error() const { return error_; }
-    const bool lan;
+    const bool account_bound;
     StreamDriver* driver() const { return driver_.get(); }
     bool active() const;
     bool stopping() const { return stopping_; }
@@ -38,6 +38,7 @@ public:
     void openTool(DeviceAction action);
     bool hasPortForwardWindow() const;
     bool needsConnection() const;
+    void updateMachineCode(const QString& code);
 
 signals:
     void fullscreenRequested();
@@ -73,6 +74,7 @@ public:
     explicit DeviceSessions(QWidget* owner);
     DeviceSession* cloud(p2p_account* account, const QString& id, const QString& name, const LaunchOptions& options);
     DeviceSession* local(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options);
+    DeviceSession* machine(const MachineConnectOptions& machine, const LaunchOptions& options);
     bool activeCloud(const QString& id) const;
     bool busy() const;
     void clearCloud();
@@ -83,7 +85,7 @@ signals:
 
 private:
     DeviceSession* acquire(const QString& device, const QString& name, p2p_account* account,
-        const LanConnectOptions* lan, const LaunchOptions& options);
+        const LanConnectOptions* lan, const MachineConnectOptions* machine, const LaunchOptions& options);
     QWidget* owner_;
     std::map<QString, std::unique_ptr<DeviceSession>> sessions_;
 };

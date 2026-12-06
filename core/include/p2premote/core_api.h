@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define P2P_CORE_ABI_VERSION 9u
+#define P2P_CORE_ABI_VERSION 10u
 #define P2P_LAN_DEFAULT_PORT 27887u
 #define P2P_LAN_DISCOVERY_PORT 27888u
 
@@ -223,6 +223,14 @@ typedef struct p2p_lan_options_v2 {
     const char* latency_trace_directory;
 } p2p_lan_options_v2;
 
+typedef struct p2p_machine_options_v1 {
+    const char* server; /* HTTPS origin. */
+    const char* machine_number; /* Viewer only. */
+    const char* access_code;
+    int32_t relay_only;
+    int64_t code_expires_at; /* Host only, Unix seconds. Zero selects a fixed code. */
+} p2p_machine_options_v1;
+
 typedef struct p2p_device_v2 {
     const char *id, *name, *platform, *state;
 } p2p_device_v2;
@@ -270,6 +278,10 @@ P2P_CORE_API p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_
     const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options);
 P2P_CORE_API p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
     const p2p_lan_options_v2* options);
+P2P_CORE_API p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
+/* Update the code before retrying a stopped machine viewer. Call on the stream's owning thread. */
+P2P_CORE_API int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code);
 /* Borrowed code for the UI thread. Null when no host verification is pending. */
 P2P_CORE_API const char* p2p_stream_lan_pairing_code(const p2p_stream* stream);
 P2P_CORE_API int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified);

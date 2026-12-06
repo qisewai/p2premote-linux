@@ -96,6 +96,8 @@ public:
     bool DesktopControl() const noexcept;
     void EnableLanBrowser(bool enabled);
     std::uint16_t LanBrowserPort() const noexcept;
+    const char* MachineNumber() const noexcept;
+    void SetMachineCode(std::string_view code);
     const char* LanPairingCode() const noexcept;
     bool ConfirmLanHost(bool verified) noexcept;
     bool SubmitInput(InputPacket input);

@@ -1,4 +1,5 @@
 #include "port_forward_policy.h"
+#include <p2premote/machine_auth.h>
 #include <p2premote/session_policy.h>
 #include <p2premote/stream_session.h>
 
@@ -102,6 +103,9 @@ struct ActiveStream {
     EXECUTION_STATE previous_execution_state{};
     std::unique_ptr<ISignalTransport> signal;
     std::string lan_pairing_code;
+    std::unique_ptr<MachineHostAuth> machine_auth;
+    bool machine_challenge_seen{};
+    bool machine_verified{};
     std::unique_ptr<MiniRtcCall> rtc;
     std::unique_ptr<PluginHost> overlay_plugin;
     std::shared_ptr<PluginOverlays> overlays;
@@ -236,6 +240,7 @@ struct StreamSession::Impl {
     };
 
     bool agent_prompt_input_blocked{};
+    std::string machine_number;
 
     Impl(bool is_host, ConnectionOptions options) : host(is_host), connection(std::move(options)) {
         if (connection.signal_url.empty()) connection.signal_url = L"ws://127.0.0.1:8787/signal";
@@ -352,6 +357,7 @@ struct StreamSession::Impl {
         if (tunnel) tunnel->SetTransport({}, false);
         if (active && active->rtc) active->rtc->SetTunnelReceiver({});
         active.reset();
+        if (!connection.machine_code.empty()) SecureZeroMemory(connection.machine_code.data(), connection.machine_code.size());
         tunnel.reset();
         if (attached_desktop) CloseDesktop(attached_desktop);
     }
@@ -377,6 +383,20 @@ void StreamSession::EnableLanBrowser(bool enabled) {
         throw std::logic_error("浏览器访问只能在启动局域网被控前配置");
     }
     impl_->connection.lan_browser_enabled = enabled;
+}
+
+const char* StreamSession::MachineNumber() const noexcept {
+    return impl_->machine_number.empty() ? nullptr : impl_->machine_number.c_str();
+}
+
+void StreamSession::SetMachineCode(std::string_view code) {
+    auto& previous = impl_->connection.machine_code;
+    if (impl_->host || previous.empty() || !ValidMachineCode(code) ||
+        (impl_->state != StreamState::idle && impl_->state != StreamState::stopped)) {
+        throw std::invalid_argument("只能更新已断开的机器号连接的连接码");
+    }
+    SecureZeroMemory(previous.data(), previous.size());
+    previous.assign(code);
 }
 
 std::uint16_t StreamSession::LanBrowserPort() const noexcept {
@@ -437,7 +457,8 @@ void StreamSession::UpdateConsoleOptions() {
 
 void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate,
     std::unique_ptr<DirectSignalServer> listener) {
-    const auto& connection = impl_->connection;
+    auto& connection = impl_->connection;
+    if (!connection.machine_code.empty()) connection.ice_servers.clear();
     if (!MiniRtcCall::Available(connection)) {
         throw std::runtime_error("MiniRTC 模块不可用或包含不支持的 turns: 地址");
     }
@@ -464,6 +485,11 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
                 connection.lan_port, connection.lan_access_code, !impl_->reconnect);
         }
+    } else if (!connection.machine_code.empty()) {
+        if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(connection.machine_identity);
+        active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
+            impl_->host ? "listen_machine" : "join_machine",
+            impl_->host ? active->machine_auth->PublicKey() : target);
     } else {
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
             impl_->host ? "listen_internet" : active->diagnostics ? "join_diagnostics" : "join_internet",
@@ -762,6 +788,54 @@ void StreamSession::ProcessEvents() {
             Stop(winrt::to_hstring(event.payload).c_str());
             return;
         case StreamEventType::signal: {
+            auto& connection = impl_->connection;
+            if (!connection.machine_code.empty() && impl_->state == StreamState::waiting) {
+                if (event.name == "machine_identity_challenge" && active.machine_auth && !active.machine_challenge_seen) {
+                    const auto proof = active.machine_auth->SignChallenge(event.payload);
+                    if (proof.empty()) { Stop(L"公网设备身份挑战无效"); return; }
+                    active.machine_challenge_seen = true;
+                    active.signal->Send("machine_identity_proof", proof);
+                    break;
+                }
+                if (event.name == "machine_challenge" && !impl_->host && !active.machine_challenge_seen) {
+                    const auto proof = MachineAccessProof(winrt::to_string(connection.remote_device), event.payload,
+                        connection.machine_code);
+                    if (proof.empty()) { Stop(L"公网连接挑战无效"); return; }
+                    active.machine_challenge_seen = true;
+                    active.signal->Send("machine_proof", proof);
+                    impl_->detail = L"等待被控端验证连接码";
+                    break;
+                }
+                if (event.name == "machine_verify" && active.machine_auth && active.host_registered) {
+                    const auto nonce = event.payload.substr(0, event.payload.find('\n'));
+                    if (!ValidMachineNonce(nonce)) { Stop(L"公网连接挑战无效"); return; }
+                    active.machine_verified = active.machine_auth->Verify(impl_->machine_number,
+                        event.payload, connection.machine_code, connection.machine_code_expires_at);
+                    active.signal->Send(active.machine_verified ? "machine_allow" : "machine_deny", nonce);
+                    break;
+                }
+                if (event.name == "machine_ice") {
+                    if (!active.machine_challenge_seen || (impl_->host && !active.machine_verified)) {
+                        Stop(L"公网连接尚未授权");
+                        return;
+                    }
+                    connection.ice_servers = ParseMachineIce(event.payload, connection.relay_only);
+                    ApplyIceOverrides(connection, connection.stun_override, connection.stun_only);
+                    if (!MiniRtcCall::Available(connection)) { Stop(L"公网中继配置不受支持"); return; }
+                    break;
+                }
+                if (impl_->host && event.name == "ready") {
+                    if (!active.machine_challenge_seen || !ValidMachineNumber(event.payload)) {
+                        Stop(L"服务器返回的机器号无效");
+                        return;
+                    }
+                    impl_->machine_number = event.payload;
+                } else if ((event.name == "request" || event.name == "accepted") &&
+                    connection.ice_servers.empty()) {
+                    Stop(L"公网连接缺少已授权的媒体配置");
+                    return;
+                }
+            }
             if (!impl_->host && impl_->state == StreamState::waiting && event.name == "lan_confirm_host") {
                 active.lan_pairing_code = event.payload;
                 impl_->detail = L"请核对局域网配对码 · " + std::wstring(winrt::to_hstring(event.payload));
@@ -803,6 +877,8 @@ void StreamSession::ProcessEvents() {
                 impl_->reconnect.reset();
                 if (impl_->connection.lan_direct) {
                     impl_->detail = L"局域网无人值守等待连接 · 端口 " + std::to_wstring(impl_->connection.lan_port);
+                } else if (!connection.machine_code.empty()) {
+                    impl_->detail = L"公网接收已上线 · 机器号 " + std::wstring(winrt::to_hstring(impl_->machine_number));
                 } else {
                     impl_->detail = L"等待同账号设备连接";
                 }
@@ -821,7 +897,9 @@ void StreamSession::ProcessEvents() {
                 if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
                 else impl_->detail = L"收到同账号设备连接请求，请确认授权";
             } else if (signal == ViewerSignal::waiting) {
-                impl_->detail = L"等待被控端确认 · 核对码 " + std::wstring(winrt::to_hstring(event.payload));
+                impl_->detail = connection.machine_code.empty()
+                    ? L"等待被控端确认 · 核对码 " + std::wstring(winrt::to_hstring(event.payload))
+                    : L"验证码已通过，正在建立公网连接";
             } else if (signal == ViewerSignal::accepted) {
                 const auto mode = ParseSessionMode(event.payload);
                 if (mode == SessionMode::invalid || active.diagnostics != (mode == SessionMode::diagnostics)) {

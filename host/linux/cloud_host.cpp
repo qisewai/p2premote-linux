@@ -6,6 +6,7 @@
 #include "update/update_archive.h"
 #include "backend_factory.h"
 #include "virtual_desktop.h"
+#include <p2premote/machine_auth.h>
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -45,18 +46,32 @@ struct CloudConfig {
     QUrl origin;
     QString user, password, installation, device, activation;
     bool relay_only{};
+    std::string machine_code;
+    std::int64_t machine_code_expires_at{};
 };
 
 std::optional<CloudConfig> ParseConfig(std::string_view data) {
     const auto json = QJsonDocument::fromJson(QByteArray(data.data(), data.size())).object();
     CloudConfig cfg{QUrl(json.value("server").toString(), QUrl::StrictMode), json.value("user").toString(),
         json.value("password").toString(), json.value("installationId").toString(),
-        json.value("deviceId").toString(), json.value("activation").toString(), json.value("relayOnly").toBool()};
+        json.value("deviceId").toString(), json.value("activation").toString(), json.value("relayOnly").toBool(), {}, 0};
     static const QRegularExpression account_name(QStringLiteral("\\A[A-Za-z0-9._-]{3,32}\\z"));
     const auto password_size = cfg.password.toUtf8().size();
     if (!isCloudOrigin(cfg.origin) || !account_name.match(cfg.user).hasMatch() ||
         password_size < 8 || password_size > 72 || !validIdentifier(cfg.installation, 43) ||
         !validIdentifier(cfg.device, 24)) return std::nullopt;
+    return cfg;
+}
+
+std::optional<CloudConfig> ParseMachineConfig(std::string_view data) {
+    const auto json = QJsonDocument::fromJson(QByteArray(data.data(), data.size())).object();
+    CloudConfig cfg;
+    cfg.origin = QUrl(json.value("server").toString(), QUrl::StrictMode);
+    cfg.machine_code = json.value("accessCode").toString().toStdString();
+    cfg.machine_code_expires_at = json.value("codeExpiresAt").toInteger();
+    if (cfg.machine_code_expires_at < 0 || cfg.machine_code_expires_at > 4'102'444'800) return std::nullopt;
+    cfg.relay_only = json.value("relayOnly").toBool();
+    if (!isCloudOrigin(cfg.origin) || !ValidMachineCode(cfg.machine_code)) return std::nullopt;
     return cfg;
 }
 
@@ -126,8 +141,10 @@ public:
         socket_.setMaxAllowedIncomingFrameSize(max_packet_bytes);
         connect(&socket_, &QWebSocket::connected, this, [this] {
             if (state_ != State::opening) return;
+            const auto kind = machine_auth_ ? "listen_machine" : "listen_internet";
+            const auto identity = machine_auth_ ? QString::fromStdString(machine_auth_->PublicKey()) : QString{};
             if (!cloudPeerMatches(socket_.requestUrl(), socket_.sslConfiguration().peerCertificate()) ||
-                !send("listen_internet", {})) {
+                !send(kind, identity)) {
                 reconnect(true);
                 return;
             }
@@ -152,11 +169,11 @@ public:
 
     void start(bool active) {
         if (active) {
-            if (!publish_) NotifyCloudState("login", device_, false);
+            if (!publish_) Publish("login");
             login();
         } else {
             state_ = State::standby;
-            NotifyCloudState("standby", device_, false);
+            Publish("standby");
         }
     }
 
@@ -240,10 +257,14 @@ private:
 
     void Publish(std::string_view status) {
         if (publish_) publish_(status);
-        else NotifyCloudState(status, device_);
+        else NotifyCloudState(status, device_, false, !config_.machine_code.empty());
     }
 
     void login() {
+        if (!config_.machine_code.empty()) {
+            listen();
+            return;
+        }
         state_ = State::login;
         Publish("login");
         auto url = config_.origin;
@@ -296,8 +317,22 @@ private:
     void listen() {
         state_ = State::opening;
         auto url = config_.origin;
-        url.setScheme(url.scheme() == "https" ? "wss" : "ws");
-        url.setPath("/signal");
+        if (!config_.machine_code.empty()) {
+            try {
+                if (!machine_auth_) machine_auth_ = std::make_unique<MachineHostAuth>("/var/lib/p2premote/machine-identity");
+            } catch (...) {
+                state_ = State::locked;
+                Publish("error");
+                return;
+            }
+            url = machineSignalUrl(url);
+            machine_challenge_seen_ = machine_verified_ = false;
+            ice_ = {};
+            Publish("login");
+        } else {
+            url.setScheme(url.scheme() == "https" ? "wss" : "ws");
+            url.setPath("/signal");
+        }
         const auto request = cloudRequest(url, token_);
         if (url.scheme() == "wss") socket_.setSslConfiguration(request.sslConfiguration());
         deadline_.start(12000);
@@ -331,6 +366,37 @@ private:
 
     void handle(const QJsonObject& message) {
         const auto type = message.value("type").toString();
+        if (machine_auth_) {
+            const auto payload = message.value("payload").toString().toStdString();
+            if (type == "machine_identity_challenge" && state_ == State::opening && !machine_challenge_seen_) {
+                try {
+                    const auto proof = machine_auth_->SignChallenge(payload);
+                    if (!proof.empty() && send("machine_identity_proof", QString::fromStdString(proof))) {
+                        machine_challenge_seen_ = true;
+                        return;
+                    }
+                } catch (...) {}
+                reconnect(true);
+                return;
+            }
+            if (type == "machine_verify" && state_ == State::waiting) {
+                const auto nonce = payload.substr(0, payload.find('\n'));
+                if (!ValidMachineNonce(nonce)) { reconnect(true); return; }
+                machine_verified_ = machine_auth_->Verify(device_, payload, config_.machine_code, config_.machine_code_expires_at);
+                if (!send(machine_verified_ ? "machine_allow" : "machine_deny", QString::fromStdString(nonce))) reconnect(true);
+                return;
+            }
+            if (type == "machine_ice" && state_ == State::waiting && machine_verified_) {
+                ice_ = QJsonDocument::fromJson(QByteArray::fromStdString(payload)).array();
+                if (!parseIceServers(ice_) || (config_.relay_only && TravelMode(ice_, false) == TurnDisabled)) reconnect(true);
+                return;
+            }
+            if (type == "ready" && state_ == State::opening) {
+                if (!machine_challenge_seen_ || !ValidMachineNumber(payload)) { reconnect(true); return; }
+                device_ = payload;
+            }
+            if (type == "request" && (!machine_verified_ || ice_.isEmpty())) { reconnect(true); return; }
+        }
         if (type == "error" || type == "ended") {
             reconnect(type == "error" && !message.value("retryable").toBool());
             return;
@@ -378,6 +444,9 @@ private:
     }
 
     CloudConfig config_;
+    std::unique_ptr<MachineHostAuth> machine_auth_;
+    bool machine_challenge_seen_{};
+    bool machine_verified_{};
     std::string device_;
     HostConfig media_config_;
     CreateMediaDesktop create_desktop_;
@@ -537,6 +606,7 @@ private:
 } // namespace
 
 bool ValidCloudHostConfig(std::string_view data) { return ParseConfig(data).has_value(); }
+bool ValidMachineHostConfig(std::string_view data) { return ParseMachineConfig(data).has_value(); }
 
 int RunVirtualDesktop(int argc, char** argv, HostConfig config, std::string_view profile, bool controlled) {
     std::signal(SIGINT, [](int) { stopping = 1; });
@@ -636,14 +706,15 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
     }
     const bool lan_configured = lan_cfg.lan_trust;
 
+    std::optional<std::string> saved_machine;
     std::optional<std::string> saved_cloud;
-    if (!LoadCloudServiceConfig(saved_cloud)) {
+    if (!LoadMachineServiceConfig(saved_machine) || (!saved_machine && !LoadCloudServiceConfig(saved_cloud))) {
         std::cerr << "[host] Could not read the protected P2P Remote cloud configuration\n";
         return 1;
     }
     std::optional<CloudConfig> cloud_cfg;
-    if (saved_cloud) {
-        cloud_cfg = ParseConfig(*saved_cloud);
+    if (saved_machine || saved_cloud) {
+        cloud_cfg = saved_machine ? ParseMachineConfig(*saved_machine) : ParseConfig(*saved_cloud);
         if (!cloud_cfg) {
             std::cerr << "[host] Invalid cloud service configuration\n";
             return 1;

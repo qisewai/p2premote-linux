@@ -29,6 +29,8 @@ public:
     LanTlsContext() = default;
     static LanTlsContext Device(const std::filesystem::path& directory);
     const std::string& DeviceId() const noexcept { return id_; }
+    std::string PublicKeyDer() const;
+    std::string SignSha256(std::string_view message) const;
     explicit operator bool() const noexcept { return static_cast<bool>(context_); }
 
 private:

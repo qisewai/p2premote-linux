@@ -7,6 +7,7 @@
 #include "service_worker_api.h"
 #include "win_desktop_capture.h"
 #include "win_lan_trust.h"
+#include "../../host/service_storage.h"
 
 #include <commctrl.h>
 #include <objbase.h>
@@ -16,6 +17,7 @@
 
 #include <p2premote/plugin_protocol.h>
 #include <p2premote/core_api.h>
+#include <p2premote/machine_auth.h>
 
 using namespace p2premote;
 using namespace p2premote::abi;
@@ -256,6 +258,54 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
     return stream;
 }
 
+p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
+    p2p_stream* stream{};
+    Guard([&] {
+        const auto& config = Required(machine);
+        const auto video_parent = VideoParent(target);
+        const std::string_view number = config.machine_number ? config.machine_number : "";
+        const std::string_view code = config.access_code ? config.access_code : "";
+        if ((!host && (!video_parent || !ValidMachineNumber(number))) || !ValidMachineCode(code)) {
+            throw std::invalid_argument("请输入九位机器号和 8 至 64 位连接码");
+        }
+        ConnectionOptions connection;
+        connection.signal_url = MachineSignalUrl(FromUtf8(config.server));
+        connection.remote_device = FromUtf8(config.machine_number);
+        connection.machine_code = code;
+        connection.machine_code_expires_at = config.code_expires_at;
+        connection.relay_only = config.relay_only != 0;
+        connection.auto_control = host != 0;
+        if (host) {
+            const auto root = service::ServiceDirectory();
+            connection.machine_identity = root / L"machine-identity";
+            if (root.empty() || !service::IsProtectedDirectory(root) ||
+                !service::EnsureProtectedDirectory(connection.machine_identity)) {
+                throw std::runtime_error("无法保护公网被控设备密钥");
+            }
+        }
+        if (options) {
+            connection.stun_only = options->stun_only != 0;
+            if (connection.relay_only && connection.stun_only) throw std::invalid_argument("强制中继不能同时启用仅 STUN");
+            connection.stun_override = options->stun_url ? options->stun_url : "";
+            if (options->ice_trace_directory && *options->ice_trace_directory) {
+                connection.ice_trace_dir = std::filesystem::absolute(FromUtf8(options->ice_trace_directory));
+                std::filesystem::create_directories(connection.ice_trace_dir);
+            }
+            if (options->latency_trace_directory && *options->latency_trace_directory) {
+                connection.latency_trace_dir = std::filesystem::absolute(FromUtf8(options->latency_trace_directory));
+                std::filesystem::create_directories(connection.latency_trace_dir);
+            }
+        }
+        stream = new p2p_stream(host != 0, std::move(connection), video_parent, target);
+    });
+    return stream;
+}
+
+int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {
+    return Guard([&] { Required(stream).session.SetMachineCode(access_code ? access_code : ""); });
+}
+
 const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
     return stream ? stream->session.LanPairingCode() : nullptr;
 }
@@ -414,6 +464,10 @@ int32_t p2p_service_enable_lan_browser(p2p_stream* stream, int32_t enabled) {
 
 uint16_t p2p_service_lan_browser_port(const p2p_stream* stream) {
     return stream ? stream->session.LanBrowserPort() : 0;
+}
+
+const char* p2p_service_machine_number(const p2p_stream* stream) {
+    return stream ? stream->session.MachineNumber() : nullptr;
 }
 
 int32_t p2p_service_attach_console_capture(p2p_stream* stream, const wchar_t** channel) {

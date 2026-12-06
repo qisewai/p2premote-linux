@@ -67,6 +67,9 @@ type room struct {
 	expiration   *time.Timer
 	miniJoined   bool
 	diagnostics  bool
+	machine      bool
+	machineNonce string
+	machineTurn  [2]string
 }
 
 type hub struct {
@@ -83,6 +86,9 @@ func (h *hub) remove(r *room) {
 	delete(h.deviceHosts, r.deviceID)
 	if r.expiration != nil {
 		r.expiration.Stop()
+	}
+	if r.machineTurn[0] != "" {
+		h.managed.relay.revokeMachine(r.machineTurn)
 	}
 }
 
@@ -118,6 +124,12 @@ func (h *hub) enter(c *client, first message) (*room, error) {
 func (h *hub) relay(r *room, from *client, m message) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if r.machineNonce != "" {
+		return h.relayMachineAuth(r, from, m)
+	}
+	if r.machine && from == r.host && (m.Type == "machine_allow" || m.Type == "machine_deny") {
+		return true // The viewer may have disconnected before the host finished verification.
+	}
 	if !h.contains(r) {
 		return false
 	}
@@ -149,7 +161,14 @@ func (h *hub) relay(r *room, from *client, m message) bool {
 func (h *hub) leave(r *room, c *client, interrupted bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if r.machine && r.host == nil && r.expiration != nil {
+		r.expiration.Stop()
+	}
 	if !h.contains(r) || (c != r.host && c != r.viewer) {
+		return
+	}
+	if r.machineNonce != "" && c == r.viewer {
+		h.resetMachineRequest(r)
 		return
 	}
 	h.remove(r)
@@ -187,10 +206,28 @@ func write(ctx context.Context, ws *websocket.Conn, m message) error {
 }
 
 func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
-	identity := h.managed.authenticate(r)
-	if identity == nil {
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
-		return
+	h.serveSignal(w, r, false)
+}
+
+func (h *hub) serveMachine(w http.ResponseWriter, r *http.Request) {
+	h.serveSignal(w, r, true)
+}
+
+func (h *hub) serveSignal(w http.ResponseWriter, r *http.Request, machine bool) {
+	address, _ := netip.ParseAddrPort(r.RemoteAddr)
+	ip := address.Addr().Unmap()
+	var identity *accountSession
+	if machine {
+		if !h.managed.allowMachineAttempt(ip) {
+			http.Error(w, "Too many connection attempts", http.StatusTooManyRequests)
+			return
+		}
+	} else {
+		identity = h.managed.authenticate(r)
+		if identity == nil {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
 	}
 	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
@@ -200,8 +237,10 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(messageLimit)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	unwatch := context.AfterFunc(identity.ctx, cancel)
-	defer unwatch()
+	if identity != nil {
+		unwatch := context.AfterFunc(identity.ctx, cancel)
+		defer unwatch()
+	}
 
 	initial, timeout := context.WithTimeout(ctx, 5*time.Second)
 	first, err := read(initial, ws)
@@ -209,9 +248,13 @@ func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	address, _ := netip.ParseAddrPort(r.RemoteAddr)
-	c := &client{out: make(chan message, 64), cancel: cancel, ip: address.Addr().Unmap(), identity: identity}
-	session, err := h.enter(c, first)
+	c := &client{out: make(chan message, 64), cancel: cancel, ip: ip, identity: identity}
+	var session *room
+	if machine {
+		session, err = h.enterMachine(ctx, ws, c, first)
+	} else {
+		session, err = h.enter(c, first)
+	}
 	if err != nil {
 		retry := errors.Is(err, errDirectUnavailable) || errors.Is(err, errDirectHostInUse)
 		_ = write(ctx, ws, message{Type: "error", Payload: err.Error(), Retryable: retry})
@@ -300,6 +343,7 @@ func main() {
 	bind := flag.String("bind", "127.0.0.1", "IPv4 address to listen on")
 	port := flag.Int("port", 8788, "TCP port")
 	managedDB := flag.String("managed-db", "", "Persistent accounts and devices database")
+	legacyLocalAccounts := flag.Bool("legacy-local-accounts", false, "Enable the old account protocol for loopback tests")
 	cert := flag.String("tls-cert", "", "HTTPS certificate chain")
 	key := flag.String("tls-key", "", "HTTPS private key")
 	proxySocket := flag.String("proxy-socket", "", "Private Unix socket for a trusted reverse proxy")
@@ -330,7 +374,7 @@ func main() {
 		}
 	}
 	log.Fatal(runManaged(managedConfig{db: *managedDB, cert: *cert, key: *key, bind: ip, port: *port,
-		proxySocket: *proxySocket, proxyGID: *proxyGID,
+		proxySocket: *proxySocket, proxyGID: *proxyGID, legacyLocalAccounts: *legacyLocalAccounts,
 		turnBind: relayBind, turnIP: relay, turnPort: *turnPort, relayMin: *relayMin, relayMax: *relayMax,
 		stunURLs: stunURLs}))
 }

@@ -44,6 +44,7 @@ constexpr char config_name[] = "host.conf";
 constexpr char service_name[] = "p2premote-host.service";
 constexpr std::size_t max_config_size = 40;
 constexpr char cloud_config_name[] = "cloud-host.conf";
+constexpr char machine_config_name[] = "machine-host.conf";
 constexpr std::size_t max_cloud_config_size = 4096;
 constexpr auto max_install_payload_size = max_cloud_config_size;
 
@@ -184,6 +185,12 @@ bool LoadCloudServiceConfig(std::optional<std::string>& config) {
     return TrustedDirectory(directory.get()) && ReadConfig(directory.get(), cloud_config_name, max_cloud_config_size, config);
 }
 
+bool LoadMachineServiceConfig(std::optional<std::string>& config) {
+    const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (directory.get() < 0) return errno == ENOENT;
+    return TrustedDirectory(directory.get()) && ReadConfig(directory.get(), machine_config_name, max_cloud_config_size, config);
+}
+
 namespace {
 
 int ManageChannel(const char* name, std::size_t limit, bool enable,
@@ -248,6 +255,7 @@ struct CombinedNotifyState {
     std::uint16_t lan_port = 0;
     std::string cloud_state = "off";
     std::string cloud_device = "-";
+    bool machine{};
     bool ready_sent = false;
 };
 
@@ -270,12 +278,12 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
     if (fd.get() < 0) return;
     char message[256];
     const auto length = std::snprintf(message, sizeof(message),
-        "%sSTATUS=p2premote lan=%s:%u cloud=%s:%s",
+        "%sSTATUS=p2premote lan=%s:%u cloud=%s:%s machine=%u",
         send_ready ? "READY=1\n" : "",
         state.lan_state.c_str(),
         static_cast<unsigned>(state.lan_port),
         state.cloud_state.c_str(),
-        state.cloud_device.empty() ? "-" : state.cloud_device.c_str());
+        state.cloud_device.empty() ? "-" : state.cloud_device.c_str(), static_cast<unsigned>(state.machine));
     if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(message)) return;
     const auto address_size = offsetof(sockaddr_un, sun_path) + size + (*endpoint == '/' ? 1 : 0);
     sendto(fd.get(), message, static_cast<std::size_t>(length), MSG_NOSIGNAL,
@@ -291,6 +299,10 @@ int ManageHostService(bool enable) {
 
 int ManageCloudHostService(bool enable, const std::function<bool(std::string_view)>& validate) {
     return ManageChannel(cloud_config_name, max_cloud_config_size, enable, validate);
+}
+
+int ManageMachineHostService(bool enable, const std::function<bool(std::string_view)>& validate) {
+    return ManageChannel(machine_config_name, max_cloud_config_size, enable, validate);
 }
 
 int InstallHostServices(const std::function<bool(std::string_view)>& validate_cloud) {
@@ -454,7 +466,7 @@ int UninstallHostServices() {
 
     if (config.get() < 0) return 0;
     for (auto name : {"port-forward.disabled", unattended_marker, hardware_encoding_marker,
-             config_name, cloud_config_name, enabled_marker, changing_marker}) {
+             config_name, cloud_config_name, machine_config_name, enabled_marker, changing_marker}) {
         if (!RemoveFile(config.get(), name)) return 1;
     }
     // Preserve any unrelated administrator-owned files.
@@ -732,11 +744,12 @@ void NotifyHostState(std::string_view state, std::uint16_t port, bool ready) noe
     if (store.ready_sent) SendCombinedNotifyLocked(store, emit_ready);
 }
 
-void NotifyCloudState(std::string_view state, std::string_view device, bool ready) noexcept {
+void NotifyCloudState(std::string_view state, std::string_view device, bool ready, bool machine) noexcept {
     auto& store = NotifyStore();
     std::lock_guard<std::mutex> guard(store.mutex);
     store.cloud_state.assign(state);
     store.cloud_device.assign(device.empty() ? std::string_view("-") : device);
+    store.machine = machine;
     const bool emit_ready = ready && !store.ready_sent;
     if (emit_ready) store.ready_sent = true;
     if (store.ready_sent) SendCombinedNotifyLocked(store, emit_ready);

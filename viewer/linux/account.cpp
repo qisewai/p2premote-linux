@@ -249,7 +249,7 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         auto signal_url = account->origin;
         signal_url.setScheme(signal_url.scheme() == "https" ? "wss" : "ws");
         signal_url.setPath("/signal");
-        account->connection = CloudConnection{signal_url, access_token.toLatin1(), servers, account->relay_only};
+        account->connection = CloudConnection{signal_url, access_token.toLatin1(), servers, account->relay_only, {}, {}, false};
         account->device_id = device_id.toUtf8();
     } else if (operation == p2p_account::Operation::refresh) {
         const auto device_id = json.value("currentDeviceId").toString();

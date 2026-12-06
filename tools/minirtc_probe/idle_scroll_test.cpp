@@ -421,12 +421,31 @@ int CheckLanVideo(bool check_native_raster = false) {
         ? "LAN media connected but no video frame was decoded" : "LAN signaling did not establish the media connection");
 }
 
-int CheckMediaSettings() {
+int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = false) {
+    constexpr auto machine_code = "MachineLoopback2026";
     ConnectionOptions options;
-    options.lan_direct = true;
-    options.lan_host = L"127.0.0.1";
-    options.lan_port = 39890;
-    options.lan_access_code = L"MediaLoopback2026";
+    struct TestIdentity {
+        std::filesystem::path path;
+        ~TestIdentity() {
+            if (path.empty()) return;
+            std::error_code error;
+            std::filesystem::remove(path / "identity.dat", error);
+            std::filesystem::remove(path, error);
+        }
+    } identity;
+    if (machine_server.empty()) {
+        options.lan_direct = true;
+        options.lan_host = L"127.0.0.1";
+        options.lan_port = 39890;
+        options.lan_access_code = L"MediaLoopback2026";
+    } else {
+        identity.path = std::filesystem::temp_directory_path() /
+            (L"p2premote-test-machine-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        options.signal_url = MachineSignalUrl(machine_server);
+        options.machine_identity = identity.path;
+        options.machine_code = machine_code;
+        options.relay_only = relay_only;
+    }
     const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO monitor_info{sizeof(monitor_info)};
     winrt::check_bool(GetMonitorInfoW(monitor, &monitor_info));
@@ -438,13 +457,37 @@ int CheckMediaSettings() {
     winrt::check_pointer(surface);
     const std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)> window(surface, DestroyWindow);
 
-    StreamSession host(true, options), viewer(false, options);
+    StreamSession host(true, options);
     const std::array settings{
         MediaSettings{30'000'000, 60, VideoColor::standard},
         MediaSettings{19'000'000, 30, VideoColor::standard},
         MediaSettings{8'000'000, 60, VideoColor::standard}
     };
     host.Start(monitor, nullptr, StreamFrameRate::fps60);
+    if (!machine_server.empty()) {
+        const auto registration_deadline = Clock::now() + 8s;
+        while (!host.MachineNumber() && host.State() != StreamState::stopped && Clock::now() < registration_deadline) {
+            if (host.Event() && WaitForSingleObject(host.Event(), 50) == WAIT_OBJECT_0) host.ProcessEvents();
+        }
+        if (!host.MachineNumber()) throw std::runtime_error("Machine registration failed: " + winrt::to_string(host.Status()));
+        options.remote_device = winrt::to_hstring(host.MachineNumber()).c_str();
+        options.machine_code = "WrongMachineCode";
+    }
+    StreamSession viewer(false, options);
+    if (!machine_server.empty()) {
+        viewer.Start(nullptr, surface);
+        const auto deny_deadline = Clock::now() + 8s;
+        while (viewer.State() != StreamState::stopped && Clock::now() < deny_deadline) {
+            if (host.Event() && WaitForSingleObject(host.Event(), 0) == WAIT_OBJECT_0) host.ProcessEvents();
+            if (viewer.Event() && WaitForSingleObject(viewer.Event(), 25) == WAIT_OBJECT_0) viewer.ProcessEvents();
+        }
+        if (viewer.State() != StreamState::stopped || host.State() != StreamState::waiting ||
+            viewer.Status().find(L"验证码不正确") == std::wstring::npos) {
+            throw std::runtime_error("Machine host did not reject the wrong connection code");
+        }
+        viewer.SetMachineCode(machine_code);
+        std::puts("Machine registration and wrong-code rejection verified, retrying with the updated code");
+    }
     viewer.SetMediaSettings(settings.front());
     viewer.Start(nullptr, surface);
     viewer.SetAudioOptions({.speaker_enabled = false});
@@ -466,6 +509,10 @@ int CheckMediaSettings() {
         const auto media = viewer.CurrentMediaState();
         const auto stats = viewer.Statistics();
         if (media.applied == settings[current] && stats.presented > presented_before) {
+            if (relay_only && stats.ice_path != IcePath::relay) {
+                std::this_thread::sleep_for(2ms);
+                continue;
+            }
             if (stats.width != source_width || stats.height != source_height ||
                 host.Statistics().target_fps != settings[current].fps ||
                 media.colors_at_30_fps != ColorMask(VideoColor::standard) ||
@@ -488,6 +535,10 @@ int CheckMediaSettings() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && (std::string_view(argv[1]) == "--machine-video" || std::string_view(argv[1]) == "--machine-relay")) {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            return CheckMediaSettings(winrt::to_hstring(argv[2]), std::string_view(argv[1]) == "--machine-relay");
+        }
         const std::string_view mode = argc == 2 ? argv[1] : "";
         if (mode == "--capture-pacing") return CheckDesktopCapturePacing();
         if (argc != 1 && mode != "--continuous" && mode != "--static-repeat" &&

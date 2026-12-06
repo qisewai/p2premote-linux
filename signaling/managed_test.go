@@ -65,7 +65,7 @@ func TestManagedProxyRequests(t *testing.T) {
 
 func TestManagedAccountsAndOwnedSignaling(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "accounts.db")
-	m, err := openManagedService(db)
+	m, err := openManagedService(db, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestManagedAccountsAndOwnedSignaling(t *testing.T) {
 	expect(open(service.Token, "listen_internet", ""), "error")
 	server.Close()
 	m.close()
-	reopened, err := openManagedService(db)
+	reopened, err := openManagedService(db, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestManagedAccountsAndOwnedSignaling(t *testing.T) {
 }
 
 func TestManagedTURNForwardsUDPAndTCPClients(t *testing.T) {
-	m, err := openManagedService(filepath.Join(t.TempDir(), "turn.db"))
+	m, err := openManagedService(filepath.Join(t.TempDir(), "turn.db"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +341,7 @@ func TestManagedTURNForwardsUDPAndTCPClients(t *testing.T) {
 }
 
 func TestManagedOfflineOwnedDeviceRetryable(t *testing.T) {
-	m, err := openManagedService(filepath.Join(t.TempDir(), "retryable.db"))
+	m, err := openManagedService(filepath.Join(t.TempDir(), "retryable.db"), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestSignalingPingMissTolerance(t *testing.T) {
 		signalMaxMisses = origMaxMisses
 	})
 
-	m, err := openManagedService(filepath.Join(t.TempDir(), "ping.db"))
+	m, err := openManagedService(filepath.Join(t.TempDir(), "ping.db"), true)
 	if err != nil {
 		t.Fatal(err)
 	}

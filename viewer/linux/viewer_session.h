@@ -169,6 +169,7 @@ private:
     bool control_allowed_{};
     bool transport_ready_{};
     bool diagnostics_{};
+    bool machine_proof_sent_{};
     std::optional<CloudConnection> cloud_;
     QString cloud_device_;
     bool plugin_channel_{};

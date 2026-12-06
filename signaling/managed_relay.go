@@ -9,11 +9,14 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/pion/turn/v4"
 )
 
 const turnRealm = "p2premote"
+const machineTURNIdle = 15 * time.Minute
 
 type managedIceServer struct {
 	URLs       []string `json:"urls"`
@@ -26,6 +29,8 @@ type managedRelay struct {
 	address  string
 	stunURLs []string
 	secret   string
+	mu       sync.Mutex
+	grants   map[string]time.Time
 }
 
 func (r *managedRelay) password(username string) string {
@@ -35,6 +40,10 @@ func (r *managedRelay) password(username string) string {
 }
 
 func (r *managedRelay) iceServers(s *accountSession) []managedIceServer {
+	return r.iceServersFor(s.digest)
+}
+
+func (r *managedRelay) iceServersFor(username string) []managedIceServer {
 	stun := r.stunURLs
 	if len(stun) == 0 {
 		stun = []string{"stun:" + r.address}
@@ -42,8 +51,48 @@ func (r *managedRelay) iceServers(s *accountSession) []managedIceServer {
 	return []managedIceServer{
 		{URLs: stun},
 		{URLs: []string{"turn:" + r.address + "?transport=udp", "turn:" + r.address + "?transport=tcp"},
-			Username: s.digest, Credential: r.password(s.digest)},
+			Username: username, Credential: r.password(username)},
 	}
+}
+
+func (r *managedRelay) grantMachine() ([2]string, error) {
+	var users [2]string
+	for i := range users {
+		token, err := makeToken(32)
+		if err != nil {
+			return users, err
+		}
+		users[i] = "machine-" + token
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.grants == nil {
+		r.grants = make(map[string]time.Time)
+	}
+	expiry := time.Now().Add(machineTURNIdle)
+	for _, user := range users {
+		r.grants[user] = expiry
+	}
+	return users, nil
+}
+
+func (r *managedRelay) revokeMachine(users [2]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, user := range users {
+		delete(r.grants, user)
+	}
+}
+
+func (r *managedRelay) validMachineGrant(user string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	if !now.Before(r.grants[user]) {
+		return false
+	}
+	r.grants[user] = now.Add(machineTURNIdle)
+	return true
 }
 
 var nonPublicRelayNetworks = []netip.Prefix{
@@ -114,7 +163,8 @@ func startManagedRelay(m *managedService, bind, advertise netip.Addr, port, minP
 	r.server, err = turn.NewServer(turn.ServerConfig{
 		Realm: turnRealm,
 		AuthHandler: func(username, realm string, _ net.Addr) ([]byte, bool) {
-			if realm != turnRealm || m.sessionByDigest(username) == nil {
+			if realm != turnRealm ||
+				(!r.validMachineGrant(username) && (!m.localAccounts || m.sessionByDigest(username) == nil)) {
 				return nil, false
 			}
 			return turn.GenerateAuthKey(username, realm, r.password(username)), true

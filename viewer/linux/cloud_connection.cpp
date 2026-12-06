@@ -24,6 +24,43 @@ bool isCloudOrigin(const QUrl& origin) {
         !origin.hasQuery() && !origin.hasFragment();
 }
 
+QUrl machineSignalUrl(QUrl origin) {
+    if (!isCloudOrigin(origin)) return {};
+    origin.setScheme(origin.scheme() == "https" ? "wss" : "ws");
+    origin.setPath("/signal/machine");
+    return origin;
+}
+
+std::optional<CloudConnection> tuneCloudIce(const CloudConnection& original, const std::string& stun, bool stun_only) {
+    auto result = original;
+    QJsonArray servers;
+    bool replaced{}, has_relay{};
+    if (result.relay_only && stun_only) return {};
+    for (const auto& item : original.ice_servers) {
+        auto server = item.toObject();
+        const auto value = server.value("urls");
+        QJsonArray urls;
+        for (const auto& entry : value.isString() ? QJsonArray{value} : value.toArray()) {
+            const auto url = entry.toString();
+            if (url.startsWith("stun:")) {
+                urls.append(stun.empty() ? url : QString::fromStdString(stun));
+                replaced = true;
+            } else if (!stun_only && (url.startsWith("turn:") || url.startsWith("turns:"))) {
+                urls.append(url);
+                has_relay = true;
+            }
+        }
+        if (!urls.isEmpty()) {
+            server.insert("urls", urls);
+            servers.append(server);
+        }
+    }
+    if (!stun.empty() && !replaced) servers.append(QJsonObject{{"urls", QJsonArray{QString::fromStdString(stun)}}});
+    if (servers.isEmpty() || (result.relay_only && !has_relay)) return {};
+    result.ice_servers = servers;
+    return result;
+}
+
 bool validIdentifier(QStringView value, qsizetype length) {
     if (value.size() != length) return false;
     return std::ranges::all_of(value, [](QChar c) {

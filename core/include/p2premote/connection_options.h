@@ -19,6 +19,11 @@ struct ConnectionOptions {
     std::wstring signal_url;
     std::wstring access_token;
     std::wstring remote_device;
+    std::string machine_code;
+    std::int64_t machine_code_expires_at{};
+    std::filesystem::path machine_identity;
+    std::string stun_override;
+    bool stun_only{};
     std::filesystem::path latency_trace_dir;
     std::filesystem::path ice_trace_dir;
     std::vector<IceServerOptions> ice_servers;
@@ -34,6 +39,8 @@ struct ConnectionOptions {
 };
 
 ConnectionOptions ParseInternetConfig(std::wstring_view text);
+std::wstring MachineSignalUrl(std::wstring_view server);
+std::vector<IceServerOptions> ParseMachineIce(std::string_view text, bool relay_only);
 void ApplyIceOverrides(ConnectionOptions& connection, const std::string& stun_url, bool stun_only);
 
 } // namespace p2premote

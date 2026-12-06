@@ -21,6 +21,7 @@ type managedConfig struct {
 	bind, turnBind, turnIP             netip.Addr
 	port, turnPort, relayMin, relayMax int
 	stunURLs                           []string
+	legacyLocalAccounts                bool
 }
 
 func runManaged(config managedConfig) error {
@@ -29,12 +30,15 @@ func runManaged(config managedConfig) error {
 	}
 	local := config.cert == "" && config.key == ""
 	if (local && !config.bind.IsLoopback()) || (config.cert == "") != (config.key == "") {
-		return errors.New("managed accounts on a network interface require both -tls-cert and -tls-key")
+		return errors.New("managed signaling on a network interface requires both -tls-cert and -tls-key")
 	}
 	if config.proxySocket != "" && (!filepath.IsAbs(config.proxySocket) || config.proxyGID < 0) {
 		return errors.New("-proxy-socket requires an absolute path and a nonnegative -proxy-gid")
 	}
-	m, err := openManagedService(config.db)
+	if config.legacyLocalAccounts && (!local || config.proxySocket != "") {
+		return errors.New("-legacy-local-accounts is only available on a private loopback test server")
+	}
+	m, err := openManagedService(config.db, config.legacyLocalAccounts)
 	if err != nil {
 		return err
 	}

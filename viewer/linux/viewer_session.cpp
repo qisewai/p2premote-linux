@@ -1,5 +1,6 @@
 #include "port_forward_policy.h"
 #include "viewer_session.h"
+#include <p2premote/machine_auth.h>
 #include "audio.h"
 
 #include "minirtc_desktop_video.h"
@@ -132,7 +133,8 @@ ViewerSession::ViewerSession() : api_(P2PRemoteMiniRtcApi(p2premote::native_mini
             stop(QStringLiteral("云端信令服务身份校验失败"));
             return;
         }
-        if (!sendFrame({{"type", diagnostics_ ? "join_diagnostics" : "join_internet"}, {"payload", cloud_device_}})) {
+        const auto kind = !cloud_->machine_code.empty() ? "join_machine" : diagnostics_ ? "join_diagnostics" : "join_internet";
+        if (!sendFrame({{"type", kind}, {"payload", cloud_device_}})) {
             recover(QStringLiteral("无法请求远程会话"));
             return;
         }
@@ -319,6 +321,8 @@ void ViewerSession::openCloudInternal(CloudConnection connection, const QString&
     }
     diagnostics_ = diagnostics;
     cloud_ = std::move(connection);
+    machine_proof_sent_ = false;
+    if (!cloud_->machine_code.empty()) cloud_->ice_servers = {};
     cloud_device_ = device;
     metrics_ = {};
     decoded_frames_.store(0, std::memory_order_relaxed);
@@ -549,6 +553,30 @@ void ViewerSession::receiveFrames() {
 void ViewerSession::handleFrame(const QJsonObject& message) {
     const auto type = message.value("type").toString();
     const auto payload = message.value("payload").toString();
+    if (cloud_ && !cloud_->machine_code.empty() && state_ == State::approval) {
+        if (type == "machine_challenge" && !machine_proof_sent_) {
+            const auto proof = p2premote::MachineAccessProof(cloud_device_.toStdString(), payload.toStdString(), cloud_->machine_code);
+            if (proof.empty() || !sendFrame({{"type", "machine_proof"}, {"payload", QString::fromStdString(proof)}})) {
+                stop(QStringLiteral("公网连接挑战无效"));
+                return;
+            }
+            machine_proof_sent_ = true;
+            if (statusChanged) statusChanged(QStringLiteral("等待被控端验证连接码"));
+            return;
+        }
+        if (type == "machine_ice" && machine_proof_sent_) {
+            cloud_->ice_servers = QJsonDocument::fromJson(payload.toUtf8()).array();
+            const auto ice = parseIceServers(cloud_->ice_servers)
+                ? tuneCloudIce(*cloud_, cloud_->stun_override, cloud_->stun_only) : std::nullopt;
+            if (!ice) { stop(QStringLiteral("公网中继配置无效")); return; }
+            cloud_->ice_servers = ice->ice_servers;
+            return;
+        }
+        if (type == "accepted" && cloud_->ice_servers.isEmpty()) {
+            stop(QStringLiteral("公网连接缺少已授权的媒体配置"));
+            return;
+        }
+    }
     if (type == "error" || type == "ended") {
         const bool retryable = message.value("retryable").toBool();
         if (ClassifySignalTermination(type.toStdString(), payload.toStdString(), retryable, reconnect_.has_value())
@@ -571,7 +599,8 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
     }
     const auto action = ClassifyViewerSignal(stage, type.toStdString());
     if (action == ViewerSignal::waiting) {
-        if (statusChanged) statusChanged(QStringLiteral("等待被控端授权…"));
+        if (statusChanged) statusChanged(cloud_ && !cloud_->machine_code.empty()
+            ? QStringLiteral("验证码已通过，正在建立公网连接") : QStringLiteral("等待被控端授权…"));
         timeout_.start(60000);
         return;
     }

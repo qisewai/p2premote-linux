@@ -98,6 +98,8 @@ private:
     void syncCloudHostIfEnabled(bool enable_cloud, std::function<void(bool)> completed = {});
     void copyLanConnectionInfo();
     void openLanConnectDialog();
+    void openMachineConnectDialog();
+    void configureMachineHost();
     bool canConnectSelectedDevice() const;
     void connectSelectedDevice(DeviceAction action = DeviceAction::desktop);
     void refreshServiceStatus();
@@ -176,6 +178,9 @@ private:
     QWidget *host_active_area_{}, *host_off_hint_{};
     ToggleSwitch* lan_allow_switch_{};
     QLabel* local_lan_desc_{};
+    QLabel* machine_host_status_{};
+    QPushButton* machine_host_configure_{};
+    QPushButton* machine_number_copy_{};
     QWidget *lan_info_area_{}, *lan_off_hint_{};
     QCheckBox* unattended_check_{};
 #if defined(Q_OS_LINUX)
