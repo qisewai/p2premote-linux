@@ -30,6 +30,7 @@ struct HostServiceInfo {
     QString foreground_lease;
     QString status;
     QString lan_status;
+    QString lan_access_code;
     bool enabled{};
     bool cloud_installed{};
     bool needs_cleanup{};
@@ -38,6 +39,7 @@ struct HostServiceInfo {
     QString machine_number;
 #if defined(Q_OS_WIN)
     std::uint16_t lan_browser_port{};
+    QString lan_browser_authority;
 #endif
 #if defined(Q_OS_LINUX)
     bool hardware_encoding{};
@@ -53,6 +55,7 @@ struct HostServiceConfig {
     QString device_id;
     bool relay_only{};
     bool lan_enabled{};
+    QString lan_access_code;
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     bool unattended{};
     int monitor_index{};

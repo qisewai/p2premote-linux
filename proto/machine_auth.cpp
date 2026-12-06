@@ -23,11 +23,6 @@ std::string Base64Url(std::string_view bytes) {
 
 } // namespace
 
-bool ValidMachineNumber(std::string_view number) noexcept {
-    return number.size() == 9 && number.front() != '0' &&
-        number.find_first_not_of("0123456789") == std::string_view::npos;
-}
-
 bool ValidMachineNonce(std::string_view nonce) noexcept {
     constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     return nonce.size() == 43 && nonce.find_first_not_of(alphabet) == std::string_view::npos &&

@@ -102,15 +102,17 @@ QJsonObject IceConfiguration(const QJsonArray& entries) {
     return {{"version", 1}, {"id", QString::number(expires)}, {"expires_at", expires}, {"servers", servers}};
 }
 
-bool EncryptedControl(const QString& sdp) {
-    bool encrypted{}, fingerprint{}, control{};
+bool EncryptedControl(const QString& sdp, bool browser) {
+    bool encrypted{}, fingerprint{}, control{}, sctp{};
     for (const auto& line : sdp.split(u'\n')) {
         const auto field = line.trimmed();
         encrypted |= field == "a=x-minirtc-audio-data-srtp:1";
         fingerprint |= field.startsWith("a=fingerprint:sha-256 ");
         control |= field.startsWith("a=ssrc:") && field.endsWith(" name:control-v3");
+        sctp |= field.startsWith("m=application ") && !field.startsWith("m=application 0 ") &&
+            field.contains("DTLS/SCTP");
     }
-    return encrypted && fingerprint && control;
+    return fingerprint && (browser ? sctp : encrypted && control);
 }
 
 class CloudHost final : public QObject {
@@ -141,7 +143,7 @@ public:
         socket_.setMaxAllowedIncomingFrameSize(max_packet_bytes);
         connect(&socket_, &QWebSocket::connected, this, [this] {
             if (state_ != State::opening) return;
-            const auto kind = machine_auth_ ? "listen_machine" : "listen_internet";
+            const auto kind = machine_auth_ ? "listen_machine_web" : "listen_internet";
             const auto identity = machine_auth_ ? QString::fromStdString(machine_auth_->PublicKey()) : QString{};
             if (!cloudPeerMatches(socket_.requestUrl(), socket_.sslConfiguration().peerCertificate()) ||
                 !send(kind, identity)) {
@@ -395,7 +397,10 @@ private:
                 if (!machine_challenge_seen_ || !ValidMachineNumber(payload)) { reconnect(true); return; }
                 device_ = payload;
             }
-            if (type == "request" && (!machine_verified_ || ice_.isEmpty())) { reconnect(true); return; }
+            if ((type == "request" || type == "request_browser") && (!machine_verified_ || ice_.isEmpty())) {
+                reconnect(true);
+                return;
+            }
         }
         if (type == "error" || type == "ended") {
             reconnect(type == "error" && !message.value("retryable").toBool());
@@ -412,9 +417,10 @@ private:
             if (!send("reject", {})) reconnect(false);
             return;
         }
-        if (type == "request" && state_ == State::waiting) {
+        if ((type == "request" || (machine_auth_ && type == "request_browser")) && state_ == State::waiting) {
+            browser_ = type == "request_browser";
             const bool control = ensureMedia() && media_->SupportsControl();
-            if (!media_ || !media_->StartCloudPeer(TravelMode(ice_, config_.relay_only), control)) {
+            if (!media_ || !media_->StartCloudPeer(TravelMode(ice_, config_.relay_only), control, browser_)) {
                 endRoom();
                 return;
             }
@@ -436,7 +442,7 @@ private:
         auto signal = QJsonDocument::fromJson(payload).object();
         const auto kind = signal.value("type").toString();
         if (kind == "user_join_transmission") signal.insert("ice", IceConfiguration(ice_));
-        if ((kind == "answer" && !EncryptedControl(signal.value("sdp").toString())) ||
+        if ((kind == "answer" && !EncryptedControl(signal.value("sdp").toString(), browser_)) ||
             (kind != "user_join_transmission" && kind != "answer" && kind != "new_candidate" && kind != "new_candidate_mid") ||
             !media_->ReceiveCloudSignal(QJsonDocument(signal).toJson(QJsonDocument::Compact).toStdString())) {
             endRoom();
@@ -447,6 +453,7 @@ private:
     std::unique_ptr<MachineHostAuth> machine_auth_;
     bool machine_challenge_seen_{};
     bool machine_verified_{};
+    bool browser_{};
     std::string device_;
     HostConfig media_config_;
     CreateMediaDesktop create_desktop_;
@@ -704,7 +711,7 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
         std::cerr << "[host] Could not read the protected P2P Remote LAN configuration\n";
         return 1;
     }
-    const bool lan_configured = lan_cfg.lan_trust;
+    const bool lan_configured = !lan_cfg.access_code.empty();
 
     std::optional<std::string> saved_machine;
     std::optional<std::string> saved_cloud;

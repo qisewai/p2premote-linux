@@ -58,7 +58,7 @@ public:
     bool DesktopRevoked() const { return desktop_ && desktop_->State() == DesktopSessionState::revoked; }
     bool SupportsControl() const { return desktop_access_.CanInject(); }
     bool PeerActive() const noexcept { return peer_active_.load(std::memory_order_acquire); }
-    bool StartCloudPeer(TurnMode turn, bool control);
+    bool StartCloudPeer(TurnMode turn, bool control, bool browser = false);
     bool ReceiveCloudSignal(const std::string& payload);
     void StopCloudPeer();
     std::uint64_t PeerGeneration() const noexcept { return peer_generation_.load(); }
@@ -68,7 +68,8 @@ private:
     void OnMiniRtcSignal(const std::string& payload);
     void OnClientEnded(const std::string& reason);
 
-    bool StartPeer(TurnMode turn, bool control);
+    bool StartPeer(TurnMode turn, bool control, bool browser = false);
+    std::string_view RemotePeerId() const noexcept;
     void StopPeer();
     void PublishState(std::string_view state);
     void CaptureLoop(std::stop_token stop);
@@ -101,6 +102,7 @@ private:
     MediaCapabilities media_caps_;
     int console_lock_{-1};
     std::atomic_bool peer_active_{false};
+    std::atomic_bool browser_peer_{false};
     std::atomic_bool connected_{false};
     std::atomic_bool cursor_ready_{false};
     std::atomic_bool force_cursor_{false};

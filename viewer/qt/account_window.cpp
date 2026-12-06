@@ -1,12 +1,14 @@
 #include "account_window.h"
+#include "address_book_dialog.h"
 #include "app_settings.h"
 #include "app_theme.h"
 #include "event_log.h"
 #include "frameless_chrome.h"
-#include "lan_trust_ui.h"
 #include "settings_dialog.h"
 #include "single_instance.h"
 #include "update_client.h"
+
+#include <p2premote/session_policy.h>
 
 #include <QAbstractButton>
 #include <QApplication>
@@ -14,16 +16,21 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QEvent>
+#include <QFileDialog>
 #include <QFormLayout>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QHostAddress>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QLinearGradient>
 #include <QListWidget>
 #include <QMenu>
+#include <QSaveFile>
 #include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
@@ -324,7 +331,6 @@ AccountWindow::AccountWindow(LaunchOptions options)
     resize(960, 640);
     setMinimumSize(820, 540);
 
-    lan_trust_ = new LanTrustUi(this);
 
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
@@ -522,6 +528,10 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     cloud_list_->setIconSize(QSize(28, 18));
     cloud_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     nav->addWidget(cloud_list_, 1);
+    address_book_btn_ = new QPushButton(QStringLiteral("我的设备"), nav_body);
+    address_book_btn_->setObjectName(QStringLiteral("sidebarActionBtn"));
+    connect(address_book_btn_, &QPushButton::clicked, this, &AccountWindow::openAddressBook);
+    nav->addWidget(address_book_btn_);
 
     // Second Section: 远程直连 (LAN discovery + direct connect in dedicated dialog)
     auto* direct_lbl = new QLabel(QStringLiteral("远程直连"), nav_body);
@@ -690,7 +700,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     lan_title->setObjectName(QStringLiteral("summaryValue"));
     lan_title_col->addWidget(lan_title);
     local_lan_desc_ = new QLabel(
-        QStringLiteral("开启后，同网段设备可请求控制本机，首次连接需本机确认"), host_active_area_);
+        QStringLiteral("开启后，同网段设备可凭局域网验证码连接"), host_active_area_);
     local_lan_desc_->setObjectName(QStringLiteral("muted"));
     local_lan_desc_->setWordWrap(true);
     lan_title_col->addWidget(local_lan_desc_);
@@ -743,10 +753,10 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     connect(lan_copy_btn_, &QPushButton::clicked, this, &AccountWindow::copyLanConnectionInfo);
     lan_actions->addWidget(lan_copy_btn_);
 
-    auto* trusted_devices = new QPushButton(QStringLiteral("已信任设备"), lan_info_area_);
-    trusted_devices->setMinimumHeight(30);
-    connect(trusted_devices, &QPushButton::clicked, lan_trust_, &LanTrustUi::showDevices);
-    lan_actions->addWidget(trusted_devices);
+    auto* lan_code = new QPushButton(QStringLiteral("局域网验证码"), lan_info_area_);
+    lan_code->setMinimumHeight(30);
+    connect(lan_code, &QPushButton::clicked, this, &AccountWindow::configureLanCode);
+    lan_actions->addWidget(lan_code);
 
     lan_actions->addStretch(1);
 
@@ -774,13 +784,18 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     browser_title->setObjectName(QStringLiteral("summaryValue"));
     browser_row->addWidget(browser_title, 1);
     lan_browser_copy_ = new QPushButton(QStringLiteral("复制网页地址"), lan_info_area_);
-    lan_browser_copy_->setToolTip(QStringLiteral("复制本机局域网网页的 HTTP 地址"));
+    lan_browser_copy_->setToolTip(QStringLiteral("复制本机局域网网页的 HTTPS 地址"));
     connect(lan_browser_copy_, &QPushButton::clicked, this, [this] {
-        const auto ips = winText(p2p_lan_local_addresses()).split(QLatin1Char(','), Qt::SkipEmptyParts);
+        QStringList ips;
+        for (const auto& value : winText(p2p_lan_local_addresses()).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const auto ip = value.trimmed();
+            if (p2premote::IsLanBrowserIpv4(QHostAddress(ip).toIPv4Address())) ips.push_back(ip);
+        }
+        if (ips.isEmpty()) ips.push_back(QStringLiteral("127.0.0.1"));
         const auto port = service_info_.lan_browser_port;
-        if (ips.isEmpty() || !port) return;
+        if (!port) return;
         const auto address = [port](const QString& ip) {
-            return QStringLiteral("http://%1:%2/").arg(ip.trimmed()).arg(port);
+            return QStringLiteral("https://%1:%2/").arg(ip).arg(port);
         };
         if (ips.size() == 1) {
             QApplication::clipboard()->setText(address(ips.front()));
@@ -794,6 +809,21 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
         setStatus(QStringLiteral("已复制浏览器访问地址。"));
     });
     browser_row->addWidget(lan_browser_copy_);
+    lan_browser_export_ = new QPushButton(QStringLiteral("导出证书"), lan_info_area_);
+    connect(lan_browser_export_, &QPushButton::clicked, this, [this] {
+        if (service_info_.lan_browser_authority.isEmpty()) return;
+        const auto file = QFileDialog::getSaveFileName(this, QStringLiteral("导出局域网 HTTPS CA 证书"),
+            QStringLiteral("P2PRemote-LAN-CA.crt"), QStringLiteral("CA 证书 (*.crt *.pem)"));
+        if (file.isEmpty()) return;
+        QSaveFile output(file);
+        const auto pem = service_info_.lan_browser_authority.toUtf8();
+        if (!output.open(QIODevice::WriteOnly) || output.write(pem) != pem.size() || !output.commit()) {
+            setStatus(QStringLiteral("无法保存证书。"), true);
+            return;
+        }
+        setStatus(QStringLiteral("证书已导出。首次连接时，请在主控端核对来源并导入信任。"));
+    });
+    browser_row->addWidget(lan_browser_export_);
     info_vbox->addLayout(browser_row);
     lan_browser_hint_ = new QLabel(QStringLiteral("网页入口尚未开始监听，请检查被控服务状态。"), lan_info_area_);
     lan_browser_hint_->setObjectName(QStringLiteral("muted"));
@@ -942,7 +972,7 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     ch_row->addWidget(add_device_);
     info_card_vbox->addWidget(cloud_host_section_);
     cloud_guest_hint_ = new QLabel(
-        QStringLiteral("云端跨网访问：未登录账号 · 登录并添加本机后，开启「允许远程控制本机」即可自动支持云端远控。"),
+        QStringLiteral("登录账号后可连接公网设备，并同步保存的设备。"),
         info_card);
     cloud_guest_hint_->setObjectName(QStringLiteral("muted"));
     cloud_guest_hint_->setWordWrap(true);
@@ -1086,7 +1116,7 @@ void AccountWindow::makeLoginPopup() {
     layout->addWidget(title);
 
     auto* notice = new QLabel(
-        QStringLiteral("登录后可跨外网管理云端设备；局域网直连无需登录。"), login_popup_);
+        QStringLiteral("登录后可同步云端地址簿。"), login_popup_);
     notice->setObjectName(QStringLiteral("muted"));
     notice->setWordWrap(true);
     layout->addWidget(notice);
@@ -1479,7 +1509,9 @@ void AccountWindow::showAccountMenu() {
     menu->setAttribute(Qt::WA_DeleteOnClose);
 
     const bool has_local = p2p_account_device_id_v2(account_.get()) != nullptr;
-    if (!has_local) {
+    if (p2p_account_address_book_enabled(account_.get())) {
+        menu->addAction(QStringLiteral("我的设备"), this, &AccountWindow::openAddressBook);
+    } else if (!has_local) {
         menu->addAction(QStringLiteral("添加本机到云端设备"), this, &AccountWindow::addLocalDevice);
     }
     if (!menu->isEmpty()) menu->addSeparator();
@@ -1565,6 +1597,7 @@ void AccountWindow::updateLocalPage() {
 #if defined(Q_OS_WIN)
     if (lan_browser_copy_) {
         lan_browser_copy_->setEnabled(service_info_.lan_browser_port != 0 && !service_info_.needs_upgrade);
+        lan_browser_export_->setEnabled(!service_info_.lan_browser_authority.isEmpty() && !service_info_.needs_upgrade);
         lan_browser_hint_->setVisible(lan_active && !service_info_.lan_browser_port);
     }
 #endif
@@ -1606,9 +1639,9 @@ void AccountWindow::updateLocalPage() {
 #endif
         if (any_controlled) {
             local_status_pill_->setText(QStringLiteral("● 正在被控"));
-        } else if (host_enabled && lan_active && service_cloud_active) {
+        } else if (host_enabled && service_lan_active && service_cloud_active) {
             local_status_pill_->setText(QStringLiteral("● 局域网与云端就绪"));
-        } else if (host_enabled && lan_active) {
+        } else if (host_enabled && service_lan_active) {
             local_status_pill_->setText(QStringLiteral("● 局域网可连接"));
         } else if (host_enabled && service_cloud_active) {
             local_status_pill_->setText(QStringLiteral("● 云端在线"));
@@ -1664,22 +1697,23 @@ void AccountWindow::updateLocalPage() {
         if (lan_controlled) {
             local_lan_desc_->setText(QStringLiteral("远程主控正通过局域网直连控制本机"));
         } else if (lan_active) {
-            local_lan_desc_->setText(QStringLiteral("同网段可通过客户端或网页连接，首次连接需本机确认"));
+            local_lan_desc_->setText(QStringLiteral("同网段可通过客户端或 HTTPS 网页输入验证码连接"));
         } else {
-            local_lan_desc_->setText(QStringLiteral("开启后，同网段设备可请求控制本机，首次连接需本机确认"));
+            local_lan_desc_->setText(QStringLiteral("开启后，同网段设备可凭局域网验证码连接"));
         }
 #else
         if (!service_info_.lan_status.isEmpty()) {
             local_lan_desc_->setText(service_info_.lan_status);
+        } else if (lan_active && !service_info_.lan_enabled) {
+            local_lan_desc_->setText(QStringLiteral("设置局域网验证码后即可接收连接"));
         } else {
-            local_lan_desc_->setText(QStringLiteral("开启后，同网段设备可请求控制本机，首次连接需本机确认"));
+            local_lan_desc_->setText(QStringLiteral("开启后，同网段设备可凭局域网验证码连接"));
         }
 #endif
     }
 
     if (lan_info_area_) lan_info_area_->setVisible(host_enabled && lan_active);
     if (lan_off_hint_) lan_off_hint_->setVisible(host_enabled && !lan_active);
-    lan_trust_->setWatching(host_enabled && lan_active);
 
     if (host_enabled && lan_active) {
         if (screens_) {
@@ -1773,6 +1807,7 @@ void AccountWindow::updateControls() {
     if (!account_) return;
     const auto* local = p2p_account_device_id_v2(account_.get());
     const bool signed_in = p2p_account_signed_in(account_.get()) != 0;
+    const bool book = p2p_account_address_book_enabled(account_.get()) != 0;
     const bool busy = request_ != Request::none;
     const bool changing_account = busy && request_ != Request::devices;
 
@@ -1782,9 +1817,11 @@ void AccountWindow::updateControls() {
             : QStringLiteral("登录账号 ▾"));
     }
     if (cloud_refresh_btn_) {
-        cloud_refresh_btn_->setVisible(signed_in);
+        cloud_refresh_btn_->setVisible(signed_in && !book);
         cloud_refresh_btn_->setEnabled(!changing_account && !add_device_after_refresh_);
     }
+    if (address_book_btn_) address_book_btn_->setVisible(book);
+    if (cloud_list_) cloud_list_->setVisible(!book);
     if (login_popup_) login_popup_->setEnabled(!busy);
     if (busy && !account_event_.isActive()) account_event_.start();
     if (!busy) account_event_.stop();
@@ -1792,7 +1829,7 @@ void AccountWindow::updateControls() {
 #if defined(Q_OS_WIN)
     const bool host_enabled = service_info_.installed;
     const bool service_cloud_active = host_enabled && service_info_.running && service_info_.cloud_enabled;
-    if (cloud_host_section_) cloud_host_section_->setVisible(signed_in);
+    if (cloud_host_section_) cloud_host_section_->setVisible(signed_in && !book);
     if (cloud_guest_hint_) cloud_guest_hint_->setVisible(!signed_in);
     if (add_device_) {
         add_device_->setText(local ? QStringLiteral("启用云端接收") : QStringLiteral("添加到云端"));
@@ -1819,7 +1856,7 @@ void AccountWindow::updateControls() {
 #else
     const bool host_enabled = service_info_.installed;
     const bool receiving = host_enabled && !service_info_.needs_cleanup && service_info_.cloud_enabled;
-    cloud_host_section_->setVisible(signed_in || receiving);
+    cloud_host_section_->setVisible(!book && (signed_in || receiving));
     add_device_->setText(local ? QStringLiteral("启用云端接收") : QStringLiteral("添加到云端"));
     add_device_->setVisible(signed_in && (!local || (host_enabled && !service_info_.cloud_enabled)));
     add_device_->setEnabled(signed_in && !changing_account && !add_device_after_refresh_ && !service_info_.needs_cleanup);
@@ -2294,8 +2331,9 @@ void AccountWindow::stopVirtualDesktopCloud() {
 
 void AccountWindow::updateVirtualDesktopCloud() {
     if (!virtual_desktop_cloud_button_) return;
-    virtual_desktop_cloud_button_->setVisible(virtual_desktop_ready_);
-    virtual_desktop_cloud_status_->setVisible(virtual_desktop_ready_);
+    const bool visible = virtual_desktop_ready_ && !p2p_account_address_book_enabled(account_.get());
+    virtual_desktop_cloud_button_->setVisible(visible);
+    virtual_desktop_cloud_status_->setVisible(visible);
     if (!virtual_desktop_ready_) return;
     const bool signed_in = active_credentials_ && p2p_account_signed_in(account_.get());
     if (virtual_desktop_account_) {
@@ -2330,16 +2368,23 @@ void AccountWindow::setLanAllowEnabled(bool enabled) {
     changeLinuxHostService(enabled);
 }
 
-void AccountWindow::changeLinuxHostService(bool enabled) {
+void AccountWindow::changeLinuxHostService(bool enabled, QString code) {
     if (service_operation_pending_) return;
     service_operation_pending_ = true;
     ++service_status_generation_;
     updateLocalPage();
     HostServiceConfig config;
     config.lan_port = lan_host_port_;
-    HostServiceAdapter::configure(this, HostConfigUpdate::lan, enabled, config, [this, enabled](const QString& error) {
+    if (enabled && code.isEmpty()) code = SecretStore::readLan(QStringLiteral("lan-host-access-code"));
+    if (enabled && !p2premote::ValidLanAccessCode(code.toStdString())) code = randomMachineCode();
+    config.lan_access_code = code;
+    HostServiceAdapter::configure(this, HostConfigUpdate::lan, enabled, config, [this, enabled, code](const QString& error) {
         service_operation_pending_ = false;
         if (error.isEmpty()) {
+            if (enabled && !SecretStore::saveLan(QStringLiteral("lan-host-access-code"), code)) {
+                QMessageBox::information(this, QStringLiteral("局域网验证码"),
+                    QStringLiteral("系统凭据库无法保存此验证码，请先记录。\n\n%1").arg(code));
+            }
             service_info_.enabled = enabled;
             if (!enabled) {
                 service_info_.running = service_info_.cloud_enabled;
@@ -2364,6 +2409,39 @@ void AccountWindow::copyLanConnectionInfo() {
     const auto target = port == P2P_LAN_DEFAULT_PORT ? first : QStringLiteral("%1:%2").arg(first).arg(port);
     if (auto* cb = QApplication::clipboard()) cb->setText(target);
     setStatus(QStringLiteral("已复制本机局域网连接地址。"));
+}
+
+void AccountWindow::configureLanCode() {
+    if (!service_info_.installed || service_operation_pending_) return;
+#if defined(Q_OS_WIN)
+    const auto previous = service_info_.lan_access_code;
+#else
+    const auto previous = SecretStore::readLan(QStringLiteral("lan-host-access-code"));
+#endif
+    bool accepted{};
+    const auto code = QInputDialog::getText(this, QStringLiteral("局域网验证码"),
+        QStringLiteral("查看当前验证码，或输入 6 至 32 位字母、数字或符号。"), QLineEdit::Normal,
+        previous.isEmpty() ? randomMachineCode() : previous, &accepted);
+    if (!accepted || (code == previous && service_info_.lan_enabled)) return;
+    if (!p2premote::ValidLanAccessCode(code.toStdString())) {
+        setStatus(QStringLiteral("验证码须为 6 至 32 位英文字母、数字或符号。"), true);
+        return;
+    }
+#if defined(Q_OS_WIN)
+    HostServiceConfig config;
+    config.lan_enabled = true;
+    config.lan_port = service_info_.lan_port;
+    config.lan_access_code = code;
+    QString error;
+    if (HostServiceAdapter::configureSync(HostConfigUpdate::lan, true, config, &error)) {
+        setStatus(QStringLiteral("已保存局域网验证码。"));
+    } else {
+        setHostServiceError(error);
+    }
+    refreshServiceStatus();
+#else
+    changeLinuxHostService(true, code);
+#endif
 }
 
 void AccountWindow::openLanConnectDialog() {
@@ -2416,25 +2494,15 @@ void AccountWindow::openLanConnectDialog() {
     host_edit->setMaxLength(128);
     form->addRow(QStringLiteral("目标地址"), host_edit);
 
-    auto* code_mode = new QCheckBox(QStringLiteral("使用独立桌面或测试主机的验证码"), &dialog);
-    form->addRow(QString{}, code_mode);
     auto* code_edit = new QLineEdit(&dialog);
     code_edit->setPlaceholderText(QStringLiteral("输入 6 至 32 位连接验证码"));
     code_edit->setMaxLength(32);
     code_edit->setEchoMode(QLineEdit::Password);
-    form->addRow(QString{}, code_edit);
-    code_edit->hide();
-    connect(code_mode, &QCheckBox::toggled, &dialog, [code_edit](bool checked) {
-        code_edit->setVisible(checked);
-        if (checked) code_edit->setFocus();
-    });
+    form->addRow(QStringLiteral("验证码"), code_edit);
 
     dialog.contentLayout()->addLayout(form);
 
     auto* btns = new QHBoxLayout;
-    auto* forget = new QPushButton(QStringLiteral("清除设备身份"), &dialog);
-    forget->setToolTip(QStringLiteral("被控端重装或更换后，清除当前地址保存的身份并重新核对配对数字"));
-    btns->addWidget(forget);
     btns->addStretch(1);
     auto* cancel = new QPushButton(QStringLiteral("取消"), &dialog);
     auto* go = new QPushButton(QStringLiteral("立即连接"), &dialog);
@@ -2525,14 +2593,15 @@ void AccountWindow::openLanConnectDialog() {
         return true;
     };
     connect(peer_list, &QListWidget::itemClicked, &dialog, [&](QListWidgetItem* item) {
-        if (select(item) && code_mode->isChecked()) code_edit->setFocus();
+        if (select(item)) code_edit->setFocus();
     });
     connect(peer_list, &QListWidget::itemDoubleClicked, &dialog, [&](QListWidgetItem* item) {
         if (select(item)) go->click();
     });
 
     connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
-    connect(host_edit, &QLineEdit::returnPressed, go, &QPushButton::click);
+    connect(host_edit, &QLineEdit::returnPressed, &dialog, [code_edit] { code_edit->setFocus(); });
+    connect(code_edit, &QLineEdit::returnPressed, go, &QPushButton::click);
 
     LanConnectOptions result;
     QString display_name;
@@ -2559,21 +2628,12 @@ void AccountWindow::openLanConnectDialog() {
         }
         return std::pair{host, port};
     };
-    connect(forget, &QPushButton::clicked, &dialog, [&] {
-        const auto target = endpoint();
-        if (!target || QMessageBox::question(&dialog, QStringLiteral("清除设备身份"),
-                QStringLiteral("下次连接 %1 时需要重新核对配对数字。确定清除？").arg(target->first),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
-        if (p2p_lan_forget_host(target->first.toUtf8().constData(), target->second) != P2P_OK) {
-            QMessageBox::warning(&dialog, QStringLiteral("清除设备身份"), QString::fromUtf8(p2p_last_error_utf8()));
-        }
-    });
     connect(go, &QPushButton::clicked, &dialog, [&] {
         const auto target = endpoint();
         if (!target) return;
         const auto& [host, port] = *target;
-        const auto code = code_mode->isChecked() ? code_edit->text() : QString{};
-        if (code_mode->isChecked() && (code.size() < 6 || code.size() > 32)) {
+        const auto code = code_edit->text();
+        if (!p2premote::ValidLanAccessCode(code.toStdString())) {
             QMessageBox::warning(&dialog, QStringLiteral("局域网直连"), QStringLiteral("请输入 6 至 32 位连接验证码。"));
             code_edit->setFocus();
             return;
@@ -2595,11 +2655,16 @@ void AccountWindow::openLanConnectDialog() {
 }
 
 void AccountWindow::openMachineConnectDialog() {
+    if (!active_credentials_ || !p2p_account_signed_in(account_.get())) {
+        showLoginPopup();
+        return;
+    }
     FramelessDialog dialog(QStringLiteral("机器号连接"), false, this);
     dialog.resize(450, 245);
     QSettings settings;
     auto* form = new QFormLayout;
-    auto* server = new QLineEdit(settings.value(QStringLiteral("machine/lastServer"), server_->text()).toString(), &dialog);
+    auto* server = new QLineEdit(active_credentials_->server, &dialog);
+    server->setReadOnly(true);
     auto* number = new QLineEdit(settings.value(QStringLiteral("machine/lastNumber")).toString(), &dialog);
     number->setMaxLength(14);
     auto* code = new QLineEdit(&dialog);
@@ -2609,6 +2674,9 @@ void AccountWindow::openMachineConnectDialog() {
     form->addRow(QStringLiteral("机器号"), number);
     form->addRow(QStringLiteral("连接码"), code);
     dialog.contentLayout()->addLayout(form);
+    auto* save_to_book = new QCheckBox(QStringLiteral("连接成功后保存设备"), &dialog);
+    save_to_book->setVisible(p2p_account_address_book_enabled(account_.get()));
+    dialog.contentLayout()->addWidget(save_to_book);
     auto* connect_button = new QPushButton(QStringLiteral("连接"), &dialog);
     connect_button->setObjectName(QStringLiteral("primary"));
     dialog.contentLayout()->addWidget(connect_button, 0, Qt::AlignRight);
@@ -2629,10 +2697,62 @@ void AccountWindow::openMachineConnectDialog() {
     connect(code, &QLineEdit::returnPressed, &dialog, accept);
     number->setFocus();
     if (dialog.exec() != QDialog::Accepted) return;
-    settings.setValue(QStringLiteral("machine/lastServer"), access.server);
     settings.setValue(QStringLiteral("machine/lastNumber"), access.number);
     code->clear();
-    showDesktop(device_sessions_.machine(access, options_));
+    auto* session = device_sessions_.machine(account_.get(), access, options_);
+    const QPointer<AddressBookDialog> book = save_to_book->isChecked() ? addressBook() : nullptr;
+    if (book && !session->active() && session->driver()->handle()) {
+        auto connection = std::make_shared<QMetaObject::Connection>();
+        *connection = connect(session->driver(), &StreamDriver::changed, session,
+            [this, connection, book, access](const p2p_stream_snapshot_v2& snapshot) {
+                if (snapshot.state != P2P_STREAMING && snapshot.state != P2P_STOPPED) return;
+                QObject::disconnect(*connection);
+                if (snapshot.state == P2P_STREAMING && book && book == address_book_) {
+                    book->saveDevice(access.number, {}, access.code, true);
+                }
+            });
+    }
+    showDesktop(session);
+}
+
+AddressBookDialog* AccountWindow::addressBook() {
+    if (!active_credentials_ || !p2p_account_address_book_enabled(account_.get())) return nullptr;
+    if (!address_book_) {
+        auto password = QString::fromStdWString(active_credentials_->password).toUtf8();
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(QByteArrayLiteral("p2premote:account-book-key:v1\n") + active_credentials_->user.trimmed().toLower().toUtf8() + '\n');
+        hash.addData(password);
+        auto secret = hash.result();
+        password.fill('\0');
+        auto submit = [this](unsigned kind, const QByteArray& body) {
+            if (request_ != Request::none) return false;
+            if (p2p_account_address_book_request(account_.get(), kind, body.constData()) != P2P_OK) {
+                setStatus(QString::fromUtf8(p2p_last_error_utf8()), true);
+                return false;
+            }
+            request_ = Request::address_book;
+            updateControls();
+            return true;
+        };
+        auto reconnect = [this](const QString& number, const QString& code) {
+            if (!active_credentials_) return;
+            const MachineConnectOptions machine{active_credentials_->server, number, code};
+            showDesktop(device_sessions_.machine(account_.get(), machine, options_));
+        };
+        address_book_ = new AddressBookDialog(active_credentials_->user, std::move(secret),
+            std::move(submit), std::move(reconnect), this);
+        address_book_->load();
+    }
+    return address_book_;
+}
+
+void AccountWindow::openAddressBook() {
+    if (auto* book = addressBook()) {
+        if (!book->unlocked()) book->load();
+        book->show();
+        book->raise();
+        book->activateWindow();
+    }
 }
 
 void AccountWindow::configureMachineHost() {
@@ -2808,6 +2928,7 @@ void AccountWindow::refresh() {
     refreshServiceStatus();
 #endif
     if (request_ != Request::none || !p2p_account_signed_in(account_.get())) return;
+    if (p2p_account_address_book_enabled(account_.get())) return;
     if (p2p_account_refresh(account_.get()) != P2P_OK) {
         setStatus(QString::fromUtf8(p2p_last_error_utf8()));
         return;
@@ -2863,6 +2984,14 @@ void AccountWindow::completeRequest() {
     const auto result = p2p_account_poll_events(account_.get());
     if (result == P2P_PENDING) return;
     const auto request = std::exchange(request_, Request::none);
+    if (request == Request::address_book && result != P2P_LOGIN_EXPIRED) {
+        if (address_book_) {
+            address_book_->complete(QByteArray(p2p_account_address_book_result(account_.get())),
+                result == P2P_OK ? QString{} : QString::fromUtf8(p2p_last_error_utf8()));
+        }
+        updateControls();
+        return;
+    }
     if (result == P2P_OK) {
         if (request == Request::login) {
             const bool saved = pending_->remember && SecretStore::saveAccount(*pending_);
@@ -2882,8 +3011,12 @@ void AccountWindow::completeRequest() {
             refreshServiceStatus();
 #endif
             right_stack_->setCurrentWidget(viewing_local_ || !selected_.valid() ? local_page_ : detail_page_);
-            refresh_.start();
-            refresh();
+            if (p2p_account_address_book_enabled(account_.get())) {
+                fillDevices();
+            } else {
+                refresh_.start();
+                refresh();
+            }
         } else if (request == Request::devices || request == Request::add_device || request == Request::remove_device) {
             const auto current_local = QString::fromUtf8(p2p_account_device_id_v2(account_.get()));
             if (!registered_device.isEmpty() && current_local.isEmpty()) {
@@ -2915,6 +3048,7 @@ void AccountWindow::completeRequest() {
     } else {
         const auto error = QString::fromUtf8(p2p_last_error_utf8());
         if (result == P2P_LOGIN_EXPIRED) {
+            delete address_book_.data();
 #if defined(Q_OS_LINUX)
             stopVirtualDesktopCloud();
 #endif
@@ -2970,6 +3104,7 @@ void AccountWindow::finishSignOut() {
     closeCloudSessions();
     refresh_.stop();
     p2p_account_cancel(account_.get());
+    delete address_book_.data();
     request_ = Request::none;
     add_device_after_refresh_ = false;
     active_credentials_.reset();
@@ -3135,6 +3270,7 @@ bool AccountWindow::installOrUpdateHostService(HostConfigUpdate update, bool ena
 
     if (enable_lan) {
         config.lan_enabled = true;
+        config.lan_access_code = service_info_.lan_access_code;
         config.lan_port = lan_host_port_ ? lan_host_port_ : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
     }
 

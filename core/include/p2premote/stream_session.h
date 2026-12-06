@@ -94,8 +94,9 @@ public:
 
     bool InputReady() const noexcept;
     bool DesktopControl() const noexcept;
-    void EnableLanBrowser(bool enabled);
+    void EnableLanBrowser(bool enabled, std::filesystem::path certificate_dir = {});
     std::uint16_t LanBrowserPort() const noexcept;
+    const char* LanBrowserAuthority() const noexcept;
     const char* MachineNumber() const noexcept;
     void SetMachineCode(std::string_view code);
     const char* LanPairingCode() const noexcept;

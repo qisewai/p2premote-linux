@@ -1,4 +1,5 @@
 #include <p2premote/lan_tls.h>
+#include <p2premote/session_policy.h>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -17,6 +18,7 @@
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <algorithm>
 #include <array>
@@ -86,7 +88,14 @@ struct Identity {
     Key key{nullptr, EVP_PKEY_free};
 };
 
-Identity IssueIdentity() {
+void AddCertificateExtension(X509* cert, int id, const char* value) {
+    const Handle<X509_EXTENSION, X509_EXTENSION_free> extension(X509V3_EXT_conf_nid(nullptr, nullptr, id, value), X509_EXTENSION_free);
+    if (!extension || X509_add_ext(cert, extension.get(), -1) != 1) {
+        throw std::runtime_error("Could not set LAN certificate extension");
+    }
+}
+
+Identity IssueIdentity(bool authority = false, const char* common_name = "P2P Remote LAN Device") {
     Identity identity;
     identity.key.reset(EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"));
     identity.certificate.reset(X509_new());
@@ -97,22 +106,36 @@ Identity IssueIdentity() {
     serial[0] = (serial[0] & 0x7f) | 1;
     const Handle<BIGNUM, BN_free> number(BN_bin2bn(serial, sizeof(serial), nullptr), BN_free);
     auto* name = X509_get_subject_name(cert);
-    constexpr char common_name[] = "P2P Remote LAN Device";
     if (!number || !name || !BN_to_ASN1_INTEGER(number.get(), X509_get_serialNumber(cert)) ||
         X509_set_version(cert, 2) != 1 || !X509_gmtime_adj(X509_getm_notBefore(cert), -86400) ||
         !X509_gmtime_adj(X509_getm_notAfter(cert), 10L * 365 * 86400) ||
         X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
             reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) != 1 ||
-        X509_set_issuer_name(cert, name) != 1 || X509_set_pubkey(cert, key) != 1 ||
-        X509_sign(cert, key, EVP_sha256()) <= 0) throw std::runtime_error("Could not sign LAN device identity");
+        X509_set_issuer_name(cert, name) != 1 || X509_set_pubkey(cert, key) != 1) {
+        throw std::runtime_error("Could not encode LAN device identity");
+    }
+    if (authority) {
+        AddCertificateExtension(cert, NID_basic_constraints, "critical,CA:TRUE,pathlen:0");
+        AddCertificateExtension(cert, NID_key_usage, "critical,keyCertSign,cRLSign");
+        const auto dotted = [](std::uint32_t value) {
+            return std::to_string(value >> 24) + "." + std::to_string((value >> 16) & 255) + "." +
+                std::to_string((value >> 8) & 255) + "." + std::to_string(value & 255);
+        };
+        std::string constraints = "critical,permitted;DNS:.p2premote.invalid";
+        for (const auto& network : lan_browser_networks) {
+            constraints += ",permitted;IP:" + dotted(network.prefix) + "/" + dotted(network.mask);
+        }
+        AddCertificateExtension(cert, NID_name_constraints, constraints.c_str());
+    }
+    if (X509_sign(cert, key, EVP_sha256()) <= 0) throw std::runtime_error("Could not sign LAN device identity");
     return identity;
 }
 
-Identity OpenIdentity(const std::filesystem::path& directory) {
+Identity OpenIdentity(const std::filesystem::path& directory, bool authority = false) {
     std::filesystem::create_directories(directory);
     const auto file = directory / "identity.dat";
     if (!std::filesystem::exists(file)) {
-        auto identity = IssueIdentity();
+        auto identity = IssueIdentity(authority, authority ? "P2P Remote LAN HTTPS CA" : "P2P Remote LAN Device");
         const Handle<BIO, BIO_free> buffer(BIO_new(BIO_s_mem()), BIO_free);
         if (!buffer || PEM_write_bio_X509(buffer.get(), identity.certificate.get()) != 1 ||
             PEM_write_bio_PrivateKey(buffer.get(), identity.key.get(), nullptr, nullptr, 0, nullptr, nullptr) != 1) {
@@ -260,6 +283,41 @@ LanTlsContext LanTlsContext::Device(const std::filesystem::path& directory) {
             return valid || (X509_STORE_CTX_get_error_depth(check) == 0 &&
                 X509_STORE_CTX_get_error(check) == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT) ? 1 : 0;
         });
+    return result;
+}
+
+LanTlsContext LanTlsContext::Browser(const std::filesystem::path& directory, std::span<const std::string> addresses) {
+    const auto issuer = OpenIdentity(directory, true);
+    const auto leaf = IssueIdentity(false, "P2P Remote LAN HTTPS");
+    const auto cert = leaf.certificate.get();
+    std::string names = "IP:127.0.0.1";
+    for (const auto& address : addresses) {
+        if (address == "127.0.0.1") continue;
+        const Handle<ASN1_OCTET_STRING, ASN1_OCTET_STRING_free> parsed(a2i_IPADDRESS(address.c_str()), ASN1_OCTET_STRING_free);
+        if (!parsed || ASN1_STRING_length(parsed.get()) != 4) continue;
+        std::uint32_t ip{};
+        for (int i = 0; i < 4; ++i) ip = (ip << 8) | ASN1_STRING_get0_data(parsed.get())[i];
+        if (IsLanBrowserIpv4(ip)) names += ",IP:" + address;
+    }
+    AddCertificateExtension(cert, NID_basic_constraints, "critical,CA:FALSE");
+    AddCertificateExtension(cert, NID_key_usage, "critical,digitalSignature");
+    AddCertificateExtension(cert, NID_ext_key_usage, "serverAuth");
+    AddCertificateExtension(cert, NID_subject_alt_name, names.c_str());
+    LanTlsContext result;
+    result.context_ = Context();
+    const Handle<BIO, BIO_free> pem(BIO_new(BIO_s_mem()), BIO_free);
+    if (!pem || X509_check_ca(issuer.certificate.get()) <= 0 ||
+        !X509_gmtime_adj(X509_getm_notAfter(cert), 365L * 86400) ||
+        X509_set_issuer_name(cert, X509_get_subject_name(issuer.certificate.get())) != 1 ||
+        X509_sign(cert, issuer.key.get(), EVP_sha256()) <= 0 ||
+        SSL_CTX_use_certificate(result.context_.get(), cert) != 1 ||
+        SSL_CTX_use_PrivateKey(result.context_.get(), leaf.key.get()) != 1 ||
+        PEM_write_bio_X509(pem.get(), issuer.certificate.get()) != 1) {
+        throw std::runtime_error("Could not configure LAN HTTPS identity");
+    }
+    char* data{};
+    const auto length = BIO_get_mem_data(pem.get(), &data);
+    result.ca_pem_.assign(data, static_cast<std::size_t>(length));
     return result;
 }
 

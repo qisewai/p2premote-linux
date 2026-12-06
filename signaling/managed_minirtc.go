@@ -27,6 +27,9 @@ func relayMiniRTC(r *room, from *client, m message) bool {
 		return false
 	}
 	sender, target := "viewer", r.host
+	if r.webViewer {
+		sender = "viewer-web"
+	}
 	if from == r.host {
 		sender, target = "host", r.viewer
 	}

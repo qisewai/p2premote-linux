@@ -715,12 +715,12 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                 } else if (failure != failures.end() && failure->second.count >= kMaxAuthFailures &&
                     failure->second.expires > now) {
                     SendTyped(incoming.Get(), "error", "验证码错误次数过多，请稍后再试", 0);
-                } else if (client_fd || pending.size() >= kMaxPendingClients) {
+                } else if (pending.size() >= kMaxPendingClients) {
                     SendTyped(incoming.Get(), "error", "设备正在处理其他主控连接", 0);
                 } else {
                     auto nonce = RandomHex(32);
                     const std::string challenge = "{\"type\":\"challenge\",\"nonce\":\"" + nonce +
-                        "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"version\":1}";
+                        "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"version\":1,\"code_takeover\":true}";
                     if (SendFramedJson(incoming.Get(), challenge, 0)) {
                         pending.push_back({std::move(incoming), std::move(ip), std::move(nonce),
                             NowMs() + kAuthTimeoutMs, {}});
@@ -731,19 +731,19 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
 
         std::erase_if(pending, [&](PendingClient& candidate) {
             if (NowMs() >= candidate.deadline) return true;
-            if (client_fd) {
-                SendTyped(candidate.socket.Get(), "error", "设备正在被其他主控连接", 0);
-                return true;
-            }
             std::vector<std::string> frames;
             if (!candidate.reader.Pump(candidate.socket.Get(), frames)) return true;
             if (frames.empty()) return false;
             const auto& auth = frames.front();
             const auto viewer_nonce = ExtractJsonString(auth, "nonce");
             const auto viewer_hmac = ExtractJsonString(auth, "hmac");
-            if (ExtractJsonString(auth, "type") != "auth" || viewer_nonce.size() > 128 ||
-                !VerifyLanProof(candidate.nonce, viewer_nonce, LanProofRole::viewer, viewer_hmac,
-                    [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual)) {
+            const auto matches = [&](LanProofRole role) {
+                return ExtractJsonString(auth, "type") == "auth" && viewer_nonce.size() <= 128 &&
+                    VerifyLanProof(candidate.nonce, viewer_nonce, role, viewer_hmac,
+                        [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual);
+            };
+            const bool takeover = matches(LanProofRole::viewer_takeover);
+            if (!takeover && !matches(LanProofRole::viewer)) {
                 if (failures.size() < 4096 || failures.contains(candidate.ip)) {
                     auto& fail = failures[candidate.ip];
                     const auto failed_at = NowMs();
@@ -754,6 +754,10 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                 SendTyped(candidate.socket.Get(), "error", "连接验证码错误", 0);
                 return true;
             }
+            if (client_fd && !takeover) {
+                SendTyped(candidate.socket.Get(), "error", "设备正在被其他主控连接", 0);
+                return true;
+            }
 
             const auto host_mac = HmacSha256Hex(key, LanProofMessage(candidate.nonce, viewer_nonce, LanProofRole::host));
             const bool control = callbacks_.allow_control && callbacks_.allow_control();
@@ -761,6 +765,10 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             const std::string accept = std::string{"{\"type\":\"accepted\",\"payload\":\""} + mode + "\",\"hmac\":\"" + host_mac + "\"}";
             if (SendFramedJson(candidate.socket.Get(), accept, 0)) {
                 failures.erase(candidate.ip);
+                if (client_fd) {
+                    send_client("ended", "另一台主控已接管连接");
+                    close_client("另一台主控已接管连接");
+                }
                 client_fd = std::move(candidate.socket);
                 media_connected_.store(false, std::memory_order_release);
                 media_deadline = NowMs() + kMediaConnectTimeoutMs;

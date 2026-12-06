@@ -34,14 +34,6 @@ constexpr char motion_name[] = "pointer";
 constexpr char cursor_name[] = "cursor";
 constexpr char plugin_name[] = "plugin";
 
-bool BrowserClipboardPacket(const PluginPacket& packet, bool incoming) noexcept {
-    if (packet.id != "clipboard-sync") return false;
-    const auto type = packet.type;
-    if (incoming) return type == "manual_hello" || type == "read_text" || type == "write_text" || type == "watch_copy";
-    return type == "manual_ready" || type == "text_result" || type == "text_written" ||
-        type == "text_error" || type == "unavailable" || type == "copy_supported" || type == "copy_armed";
-}
-
 struct SdpChannels {
     bool control{}, data_srtp{}, fingerprint{}, plugin{}, tunnel{}, other_sender{}, sctp{};
 };

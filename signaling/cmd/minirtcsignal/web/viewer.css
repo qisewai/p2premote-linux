@@ -16,7 +16,7 @@ body { margin: 0; }
     height: 100dvh;
 }
 
-form {
+form, .account-panel {
     width: min(360px, calc(100% - 32px));
     display: grid;
     gap: 10px;
@@ -54,6 +54,26 @@ form button {
 }
 
 form button:enabled:hover { background: #b6d2ff; }
+
+.account-panel { width: min(520px, calc(100% - 32px)); }
+.account-panel:has(#web-devices[hidden]) { width: min(360px, calc(100% - 32px)); }
+.account-panel form { width: 100%; padding: 0; border: 0; background: transparent; }
+.account-panel .web-connect-machine { margin-top: 12px; padding-top: 12px; border-top: 1px solid #323b4b; }
+.device-heading, .device-actions, .device-list li { display: flex; align-items: center; gap: 10px; }
+.device-heading, .device-list li { justify-content: space-between; }
+.device-heading h1 { margin: 0; }
+.device-actions button, .device-list button {
+    flex: none;
+    padding: 6px 10px;
+    border: 1px solid #414b5e;
+    border-radius: 6px;
+    color: inherit;
+    background: #10151e;
+}
+.device-list { max-height: min(50dvh, 480px); overflow: auto; margin: 12px 0 0; padding: 0; list-style: none; }
+.device-list li { padding: 10px 0; border-top: 1px solid #323b4b; overflow-wrap: anywhere; }
+.device-list small { display: block; margin-top: 4px; color: #c0cad8; }
+#web-device-empty { margin: 12px 0 0; color: #c0cad8; }
 
 #status { margin: 2px 0 0; color: #c0cad8; }
 
@@ -101,19 +121,24 @@ form button:enabled:hover { background: #b6d2ff; }
     align-items: center;
     gap: 4px;
     min-width: 0;
-    padding: 5px 4px 5px 12px;
+    padding: 5px 4px 5px 8px;
 }
 
 #network {
-    width: 174px;
-    min-width: 0;
-    padding-right: 8px;
-    overflow: hidden;
-    color: #cbd5e4;
+    position: absolute;
+    right: max(12px, env(safe-area-inset-right));
+    bottom: max(12px, env(safe-area-inset-bottom));
+    max-width: calc(100% - 24px);
+    padding: 8px 10px;
+    border: 1px solid #ffffff29;
+    border-radius: 8px;
+    background: #10151cdd;
+    color: #edf2fa;
     font-size: 12px;
+    line-height: 1.5;
     font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    white-space: pre-wrap;
+    pointer-events: none;
 }
 
 .session-tools button {
@@ -212,6 +237,17 @@ form button:enabled:hover { background: #b6d2ff; }
 .custom-quality output { color: #cbd5e4; font-variant-numeric: tabular-nums; }
 #quality-status { margin: 12px 0 0; color: #cbd5e4; font-size: 12px; }
 #control-center[aria-expanded="true"] { background: #ffffff14; }
+
+.connection-info-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--toolbar-border);
+    cursor: pointer;
+}
+.connection-info-option input { margin: 0; accent-color: #a0c4fc; }
 
 #clipboard-controls { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--toolbar-border); }
 #clipboard-controls summary { cursor: pointer; }

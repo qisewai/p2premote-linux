@@ -18,6 +18,7 @@
 #include <p2premote/plugin_protocol.h>
 #include <p2premote/core_api.h>
 #include <p2premote/machine_auth.h>
+#include <p2premote/session_policy.h>
 
 using namespace p2premote;
 using namespace p2premote::abi;
@@ -194,6 +195,15 @@ HWND VideoParent(const p2p_render_target_v2* target) {
     return reinterpret_cast<HWND>(target->native_target);
 }
 
+void SetMachineIdentity(ConnectionOptions& connection) {
+    const auto root = service::ServiceDirectory();
+    connection.machine_identity = root / L"machine-identity";
+    if (root.empty() || !service::IsProtectedDirectory(root) ||
+        !service::EnsureProtectedDirectory(connection.machine_identity)) {
+        throw std::runtime_error("无法保护公网被控设备密钥");
+    }
+}
+
 } // namespace
 
 p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host,
@@ -233,8 +243,8 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         const auto video_parent = VideoParent(target);
         const auto& opt = Required(options);
         const auto code = FromUtf8(opt.access_code);
-        if (!code.empty() && (code.size() < 6 || code.size() > 32)) {
-            throw std::invalid_argument("局域网被控码长度需为 6 至 32 位");
+        if (!ValidLanAccessCode(opt.access_code ? opt.access_code : "")) {
+            throw std::invalid_argument("请输入 6 至 32 位局域网验证码");
         }
         if (!host && (!opt.host_address || !*opt.host_address || !video_parent)) {
             throw std::invalid_argument("请输入目标 IP 地址并创建视频窗口");
@@ -258,7 +268,7 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
     return stream;
 }
 
-p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+static p2p_stream* CreateMachineStream(const p2p_account* account, bool host, const p2p_render_target_v2* target,
     const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
     p2p_stream* stream{};
     Guard([&] {
@@ -271,19 +281,13 @@ p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v
         }
         ConnectionOptions connection;
         connection.signal_url = MachineSignalUrl(FromUtf8(config.server));
+        if (!host) connection.access_token = GetMachineAccessToken(account, connection.signal_url);
         connection.remote_device = FromUtf8(config.machine_number);
         connection.machine_code = code;
         connection.machine_code_expires_at = config.code_expires_at;
         connection.relay_only = config.relay_only != 0;
         connection.auto_control = host != 0;
-        if (host) {
-            const auto root = service::ServiceDirectory();
-            connection.machine_identity = root / L"machine-identity";
-            if (root.empty() || !service::IsProtectedDirectory(root) ||
-                !service::EnsureProtectedDirectory(connection.machine_identity)) {
-                throw std::runtime_error("无法保护公网被控设备密钥");
-            }
-        }
+        if (host) SetMachineIdentity(connection);
         if (options) {
             connection.stun_only = options->stun_only != 0;
             if (connection.relay_only && connection.stun_only) throw std::invalid_argument("强制中继不能同时启用仅 STUN");
@@ -300,6 +304,16 @@ p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v
         stream = new p2p_stream(host != 0, std::move(connection), video_parent, target);
     });
     return stream;
+}
+
+p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
+    return CreateMachineStream(nullptr, host != 0, target, machine, options);
+}
+
+p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
+    return CreateMachineStream(account, false, target, machine, options);
 }
 
 int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {
@@ -459,11 +473,25 @@ int32_t p2p_service_start_console_host(p2p_stream* stream) {
 }
 
 int32_t p2p_service_enable_lan_browser(p2p_stream* stream, int32_t enabled) {
-    return Guard([&] { Required(stream).session.EnableLanBrowser(enabled != 0); });
+    return Guard([&] {
+        std::filesystem::path directory;
+        if (enabled) {
+            const auto root = service::ServiceDirectory();
+            directory = root / L"lan-web-ca";
+            if (root.empty() || !service::IsProtectedDirectory(root) || !service::EnsureProtectedDirectory(directory)) {
+                throw std::runtime_error("无法保护局域网 HTTPS 证书密钥");
+            }
+        }
+        Required(stream).session.EnableLanBrowser(enabled != 0, std::move(directory));
+    });
 }
 
 uint16_t p2p_service_lan_browser_port(const p2p_stream* stream) {
     return stream ? stream->session.LanBrowserPort() : 0;
+}
+
+const char* p2p_service_lan_browser_authority(const p2p_stream* stream) {
+    return stream ? stream->session.LanBrowserAuthority() : "";
 }
 
 const char* p2p_service_machine_number(const p2p_stream* stream) {

@@ -8,8 +8,10 @@
 
 #include <p2premote/core_api.h>
 #include <p2premote/machine_auth.h>
+#include <p2premote/session_policy.h>
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <userenv.h>
@@ -54,6 +56,7 @@ struct HostConfig {
     bool machine_relay_only{};
 
     bool lan_enabled{};
+    std::string lan_access_code;
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     bool unattended{};
     std::wstring client_path, client_hash;
@@ -66,7 +69,7 @@ struct HostConfig {
     }
 
     bool HasLan() const noexcept {
-        return lan_enabled;
+        return lan_enabled && ValidLanAccessCode(lan_access_code);
     }
 
     bool HasMachine() const noexcept {
@@ -75,6 +78,7 @@ struct HostConfig {
 
     ~HostConfig() {
         if (!machine_code.empty()) SecureZeroMemory(machine_code.data(), machine_code.size());
+        if (!lan_access_code.empty()) SecureZeroMemory(lan_access_code.data(), lan_access_code.size());
         if (!password.empty()) {
             SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
         }
@@ -185,6 +189,7 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
         if ((!cfg.machine_server.empty() || !cfg.machine_code.empty()) &&
             (!cfg.HasMachine() || !p2premote::ValidMachineCode(cfg.machine_code))) return std::nullopt;
         cfg.lan_enabled = obj.GetNamedBoolean(L"lan_enabled", false);
+        cfg.lan_access_code = winrt::to_string(obj.GetNamedString(L"lan_access_code", L""));
         const double raw_port = obj.GetNamedNumber(L"lan_port", static_cast<double>(P2P_LAN_DEFAULT_PORT));
         cfg.lan_port = (raw_port >= 1.0 && raw_port <= 65535.0)
             ? static_cast<std::uint16_t>(raw_port) : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
@@ -211,6 +216,8 @@ struct WorkerSharedStatus {
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     int lan_state{P2P_IDLE};
     std::uint16_t lan_browser_port{};
+    std::string lan_access_code, lan_browser_authority;
+    DWORD lan_client_pid{};
     bool lan_desktop_control{};
     bool unattended{};
     int monitor_index{};
@@ -240,6 +247,10 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     obj.SetNamedValue(L"lan_port", JsonValue::CreateNumberValue(shared.lan_port));
     obj.SetNamedValue(L"lan_browser_enabled", JsonValue::CreateBooleanValue(shared.lan_enabled));
     obj.SetNamedValue(L"lan_browser_port", JsonValue::CreateNumberValue(shared.lan_browser_port));
+    obj.SetNamedValue(L"lan_browser_authority", JsonValue::CreateStringValue(winrt::to_hstring(shared.lan_browser_authority)));
+    if (shared.lan_client_pid == client_pid && client_pid) {
+        obj.SetNamedValue(L"lan_access_code", JsonValue::CreateStringValue(winrt::to_hstring(shared.lan_access_code)));
+    }
     obj.SetNamedValue(L"lan_state", JsonValue::CreateNumberValue(shared.lan_state));
     obj.SetNamedValue(L"lan_desktop_control", JsonValue::CreateBooleanValue(shared.lan_desktop_control));
     obj.SetNamedValue(L"unattended", JsonValue::CreateBooleanValue(shared.unattended));
@@ -268,12 +279,13 @@ void SetWorkerStatus(WorkerSharedStatus& shared, int state, const std::wstring& 
 
 void SetLanWorkerStatus(WorkerSharedStatus& shared, int state, const std::wstring& status,
     bool desktop_control = false, std::optional<std::uint16_t> port = std::nullopt,
-    std::optional<int> monitor_index = std::nullopt, std::uint16_t browser_port = 0) {
+    std::optional<int> monitor_index = std::nullopt, std::uint16_t browser_port = 0, std::string_view authority = {}) {
     const std::lock_guard lock(shared.mutex);
     shared.lan_state = state;
     shared.lan_desktop_control = desktop_control;
     shared.lan_status = status;
     shared.lan_browser_port = browser_port;
+    shared.lan_browser_authority = authority;
     if (port) shared.lan_port = *port;
     if (monitor_index) shared.monitor_index = *monitor_index;
 }
@@ -559,7 +571,7 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
     SetLanWorkerStatus(shared, P2P_WAITING, L"[系统服务] 正在启动局域网直连监听 (SYSTEM)…",
         false, cfg.lan_port, cfg.monitor_index);
     while (!exit.Pending()) {
-        const p2p_lan_options_v2 settings{nullptr, cfg.lan_port, nullptr, 1, nullptr, nullptr};
+        const p2p_lan_options_v2 settings{nullptr, cfg.lan_port, cfg.lan_access_code.c_str(), 1, nullptr, nullptr};
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
             p2p_stream_create_lan_v2(1, nullptr, &settings), p2p_stream_destroy);
         if (!stream || p2p_service_enable_lan_browser(stream.get(), 1) != P2P_OK ||
@@ -572,7 +584,7 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
 
         PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool desktop_control) {
             SetLanWorkerStatus(shared, state, L"[系统服务] " + status, desktop_control, cfg.lan_port,
-                std::nullopt, p2p_service_lan_browser_port(stream.get()));
+                std::nullopt, p2p_service_lan_browser_port(stream.get()), p2p_service_lan_browser_authority(stream.get()));
         });
         stream.reset();
         exit.Pending(1500);
@@ -771,7 +783,7 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
         }
 
         const bool account_cloud = cfg->HasCloud() && !cfg->HasMachine();
-        const bool watch_client = !cfg->unattended || account_cloud;
+        const bool watch_client = !cfg->unattended || account_cloud || cfg->HasLan();
         const auto client = watch_client ? watch.Refresh() : ClientPresence{};
         const bool foreground = account_cloud && client.diagnostics;
         const bool run_cloud = cfg->HasMachine() || (account_cloud && !foreground);
@@ -804,6 +816,10 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             shared.lan_enabled = run_lan;
             shared.lan_port = cfg->lan_port;
             shared.lan_browser_port = 0;
+            shared.lan_browser_authority.clear();
+            shared.lan_client_pid = client.pid;
+            SecureZeroMemory(shared.lan_access_code.data(), shared.lan_access_code.size());
+            shared.lan_access_code = run_lan ? cfg->lan_access_code : std::string{};
             shared.unattended = cfg->unattended;
             shared.monitor_index = cfg->monitor_index;
             if (!run_cloud) {
@@ -839,6 +855,10 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             while (!token.stop_requested() && !worker_exit.Pending(100)) {
                 if (!watch_client) continue;
                 const auto presence = watch.Refresh();
+                if (run_lan) {
+                    const std::lock_guard lock(shared.mutex);
+                    shared.lan_client_pid = presence.pid;
+                }
                 if ((!cfg->unattended && !presence.pid) || (foreground && presence.pid != client.pid)) break;
                 if (account_cloud && presence.diagnostics != foreground) {
                     const std::lock_guard lock(shared.mutex);
@@ -1137,6 +1157,21 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             }
         } else if (mode == L"--enable-unattended" || mode == L"--disable-unattended") {
             obj.SetNamedValue(L"unattended", JsonValue::CreateBooleanValue(mode == L"--enable-unattended"));
+        }
+        auto lan_code = winrt::to_string(obj.GetNamedString(L"lan_access_code", L""));
+        ClearPlaintext clear_lan_code{lan_code};
+        if (obj.GetNamedBoolean(L"lan_enabled", false) && !ValidLanAccessCode(lan_code)) {
+            unsigned char bytes[8]{};
+            if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 3;
+            constexpr char hex[] = "0123456789abcdef";
+            SecureZeroMemory(lan_code.data(), lan_code.size());
+            lan_code.clear();
+            for (const auto byte : bytes) {
+                lan_code.push_back(hex[byte >> 4]);
+                lan_code.push_back(hex[byte & 0x0f]);
+            }
+            SecureZeroMemory(bytes, sizeof(bytes));
+            obj.SetNamedValue(L"lan_access_code", JsonValue::CreateStringValue(winrt::to_hstring(lan_code)));
         }
         const auto image = std::filesystem::path(ExecutablePath()).parent_path() / L"p2premote_qt.exe";
         const auto hash = ImageHash(image.wstring());

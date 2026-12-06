@@ -63,12 +63,12 @@ const lanAccessProof = (() => {
         outer.set(sha256(inner), 64);
         return hex(sha256(outer));
     }
-    return (code, hostNonce) => {
+    return (code, hostNonce, takeover = false) => {
         if (!/^[0-9a-f]{64}$/.test(hostNonce)) throw new Error("无效的局域网认证挑战。");
         const key = sha256(encoder.encode("p2premote-lan-v1:" + code));
         const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
         const message = hostNonce + ":" + nonce;
-        return { nonce, viewer: mac(key, message + ":viewer"), host: mac(key, message + ":host") };
+        return { nonce, viewer: mac(key, message + (takeover ? ":viewer-takeover" : ":viewer")), host: mac(key, message + ":host") };
     };
 })();
 

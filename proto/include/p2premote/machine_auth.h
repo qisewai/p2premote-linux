@@ -4,7 +4,10 @@
 
 namespace p2premote {
 
-bool ValidMachineNumber(std::string_view number) noexcept;
+constexpr bool ValidMachineNumber(std::string_view number) noexcept {
+    return number.size() == 9 && number.front() != '0' &&
+        number.find_first_not_of("0123456789") == std::string_view::npos;
+}
 constexpr bool ValidMachineCode(std::string_view code) noexcept {
     if (code.size() < 8 || code.size() > 64) return false;
     for (const unsigned char c : code) if (c < '!' || c > '~') return false;

@@ -44,7 +44,7 @@ public:
         const LaunchOptions& options, QObject* parent, bool diagnostics = false);
     StreamDriver(const LanConnectOptions& lan, const p2p_render_target_v2& target,
         const LaunchOptions& options, QWidget* pairing_surface, QObject* parent);
-    StreamDriver(const MachineConnectOptions& machine, const p2p_render_target_v2& target,
+    StreamDriver(p2p_account* account, const MachineConnectOptions& machine, const p2p_render_target_v2& target,
         const LaunchOptions& options, QObject* parent);
     ~StreamDriver() override;
 

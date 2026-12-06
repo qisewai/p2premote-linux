@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <websocket.h>
 #include <winrt/Windows.Data.Json.h>
+#include <p2premote/lan_tls.h>
 
 #include <array>
 #include <memory>
@@ -17,7 +18,7 @@ namespace p2premote {
 class LanBrowserSocket final {
 public:
     static std::unique_ptr<LanBrowserSocket> Serve(SOCKET socket, std::string_view authority,
-        std::stop_token stop, bool connection_approval = false);
+        std::stop_token stop, bool connection_approval = false, const LanTlsContext* tls = nullptr);
     ~LanBrowserSocket();
     bool Send(const winrt::Windows::Data::Json::JsonObject& message);
     bool ReadAuth(winrt::Windows::Data::Json::JsonObject& message, std::stop_token stop);
@@ -28,6 +29,7 @@ private:
     bool FinishSend(WEB_SOCKET_BUFFER* buffers, ULONG count, void* context);
 
     SOCKET socket_;
+    std::unique_ptr<LanTlsSocket> tls_;
     WEB_SOCKET_HANDLE handle_{};
     bool receive_pending_{};
     std::array<WEB_SOCKET_BUFFER, 2> receive_buffers_{};

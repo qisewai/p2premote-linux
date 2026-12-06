@@ -618,7 +618,9 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
         const auto viewer_nonce = random.toHex();
         const auto host = host_nonce.toStdString();
         const auto viewer = viewer_nonce.toStdString();
-        const auto proof = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, LanProofRole::viewer)));
+        const auto role = !reconnect_ && message.value("code_takeover").toBool()
+            ? LanProofRole::viewer_takeover : LanProofRole::viewer;
+        const auto proof = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, role)));
         expected_host_mac_ = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, LanProofRole::host)));
         key_.fill('\0');
         key_.clear();

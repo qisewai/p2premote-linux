@@ -1,4 +1,5 @@
 #include "service_support.h"
+#include <p2premote/session_policy.h>
 
 #include "host_session.h"
 #include "update/update_archive.h"
@@ -96,12 +97,11 @@ bool ParseConfig(std::string_view data, HostConfig& config) {
     const auto parsed = std::from_chars(data.data(), data.data() + newline, port);
     const auto code = data.substr(newline + 1, data.size() - newline - 2);
     if (parsed.ec != std::errc{} || parsed.ptr != data.data() + newline || port == 0 || port > 65535 ||
-        (code != "trust" && (code.size() < 6 || code.size() > 32 ||
-            code.find_first_of(std::string_view("\r\n\0", 3)) != std::string_view::npos))) {
+        (code != "trust" && !ValidLanAccessCode(code))) {
         return false;
     }
     config.port = static_cast<std::uint16_t>(port);
-    config.lan_trust = true;
+    if (code != "trust") config.access_code.assign(code);
     return true;
 }
 
@@ -294,7 +294,7 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
 
 int ManageHostService(bool enable) {
     return ManageChannel(config_name, max_config_size, enable,
-        [](std::string_view data) { HostConfig config; return ParseConfig(data, config); });
+        [](std::string_view data) { HostConfig config; return ParseConfig(data, config) && !config.access_code.empty(); });
 }
 
 int ManageCloudHostService(bool enable, const std::function<bool(std::string_view)>& validate) {

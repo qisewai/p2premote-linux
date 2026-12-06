@@ -83,7 +83,7 @@ std::vector<IceServerOptions> ParseMachineIce(std::string_view text, bool relay_
     return ParseIceServers(JsonArray::Parse(winrt::to_hstring(text)), relay_only);
 }
 
-ConnectionOptions ParseInternetConfig(std::wstring_view text) {
+ConnectionOptions ParseInternetConfig(std::wstring_view text, bool address_book) {
     try {
         const auto json = JsonObject::Parse(winrt::hstring(text));
         ConnectionOptions result;
@@ -100,7 +100,7 @@ ConnectionOptions ParseInternetConfig(std::wstring_view text) {
         const auto policy = json.GetNamedString(L"iceTransportPolicy", L"all");
         if (policy != L"all" && policy != L"relay") throw std::invalid_argument("ICE 策略只能是 all 或 relay");
         result.relay_only = policy == L"relay";
-        result.ice_servers = ParseIceServers(json.GetNamedArray(L"iceServers"), result.relay_only);
+        if (!address_book) result.ice_servers = ParseIceServers(json.GetNamedArray(L"iceServers"), result.relay_only);
         return result;
     } catch (const winrt::hresult_error&) {
         throw std::invalid_argument("公网连接配置格式无效，请检查 signalUrl、accessToken 和 iceServers");

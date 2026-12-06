@@ -74,7 +74,7 @@ public:
     explicit DeviceSessions(QWidget* owner);
     DeviceSession* cloud(p2p_account* account, const QString& id, const QString& name, const LaunchOptions& options);
     DeviceSession* local(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options);
-    DeviceSession* machine(const MachineConnectOptions& machine, const LaunchOptions& options);
+    DeviceSession* machine(p2p_account* account, const MachineConnectOptions& machine, const LaunchOptions& options);
     bool activeCloud(const QString& id) const;
     bool busy() const;
     void clearCloud();

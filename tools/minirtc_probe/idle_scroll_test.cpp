@@ -421,7 +421,7 @@ int CheckLanVideo(bool check_native_raster = false) {
         ? "LAN media connected but no video frame was decoded" : "LAN signaling did not establish the media connection");
 }
 
-int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = false) {
+int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = false, bool browser_host = false) {
     constexpr auto machine_code = "MachineLoopback2026";
     ConnectionOptions options;
     struct TestIdentity {
@@ -445,6 +445,7 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
         options.machine_identity = identity.path;
         options.machine_code = machine_code;
         options.relay_only = relay_only;
+        options.auto_control = browser_host;
     }
     const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO monitor_info{sizeof(monitor_info)};
@@ -470,6 +471,27 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
             if (host.Event() && WaitForSingleObject(host.Event(), 50) == WAIT_OBJECT_0) host.ProcessEvents();
         }
         if (!host.MachineNumber()) throw std::runtime_error("Machine registration failed: " + winrt::to_string(host.Status()));
+        if (browser_host) {
+            std::printf("MACHINE_NUMBER=%s\n", host.MachineNumber());
+            std::fflush(stdout);
+            const auto limit = Clock::now() + 60s;
+            while (Clock::now() < limit && host.State() != StreamState::stopped) {
+                if (host.Event() && WaitForSingleObject(host.Event(), 0) == WAIT_OBJECT_0) host.ProcessEvents();
+                if (host.State() == StreamState::approval) host.Approve();
+                if (host.CaptureEvent() && WaitForSingleObject(host.CaptureEvent(), 0) == WAIT_OBJECT_0) host.Capture();
+                host.Tick();
+                std::this_thread::sleep_for(5ms);
+            }
+            return 0;
+        }
+        wchar_t token[256]{};
+        const auto length = GetEnvironmentVariableW(L"P2PREMOTE_TEST_ACCESS_TOKEN", token, static_cast<DWORD>(std::size(token)));
+        if (!length || length >= std::size(token)) {
+            throw std::runtime_error("Set P2PREMOTE_TEST_ACCESS_TOKEN to the test account's access token");
+        }
+        options.access_token.assign(token, length);
+        SecureZeroMemory(token, sizeof(token));
+        options.auto_control = false;
         options.remote_device = winrt::to_hstring(host.MachineNumber()).c_str();
         options.machine_code = "WrongMachineCode";
     }
@@ -535,6 +557,10 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--machine-browser-host") {
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            return CheckMediaSettings(winrt::to_hstring(argv[2]), false, true);
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--machine-video" || std::string_view(argv[1]) == "--machine-relay")) {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             return CheckMediaSettings(winrt::to_hstring(argv[2]), std::string_view(argv[1]) == "--machine-relay");

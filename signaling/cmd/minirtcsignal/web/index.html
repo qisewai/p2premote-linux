@@ -12,6 +12,7 @@
         <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
         <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
                   autocapitalize="off" inputmode="none" hidden></textarea>
+        <aside id="network" aria-label="连接信息" hidden></aside>
         <form id="connect">
             <h1>局域网主控</h1>
             <label for="code">连接码</label>
@@ -22,7 +23,6 @@
         </form>
         <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
             <div id="toolbar-controls" class="toolbar-controls">
-                <span id="network" aria-label="连接信息">已连接</span>
                 <button id="control-center" type="button" aria-controls="quality-panel"
                         aria-expanded="false">控制中心</button>
                 <button id="fullscreen" type="button">全屏</button>
@@ -59,6 +59,10 @@
                     </select>
                 </fieldset>
                 <p id="quality-status" role="status"></p>
+                <label class="connection-info-option">
+                    <input id="show-connection-info" type="checkbox" aria-controls="network" checked>
+                    显示连接信息
+                </label>
                 <details id="clipboard-controls" hidden>
                     <summary>剪贴板</summary>
                     <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"

@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define P2P_CORE_ABI_VERSION 10u
+#define P2P_CORE_ABI_VERSION 11u
 #define P2P_LAN_DEFAULT_PORT 27887u
 #define P2P_LAN_DISCOVERY_PORT 27888u
 
@@ -274,11 +274,18 @@ P2P_CORE_API int32_t p2p_account_device_v2(const p2p_account* account, size_t in
 P2P_CORE_API int32_t p2p_account_remove_device_v2(p2p_account* account, const char* device_id);
 /* P2P_PENDING means there was no completed account operation to consume. */
 P2P_CORE_API int32_t p2p_account_poll_events(p2p_account* account);
+enum p2p_address_book_operation { P2P_BOOK_LOAD, P2P_BOOK_SAVE, P2P_BOOK_STATUS, P2P_BOOK_LOAD_LEGACY };
+P2P_CORE_API int32_t p2p_account_address_book_enabled(const p2p_account* account);
+P2P_CORE_API int32_t p2p_account_address_book_request(p2p_account* account, uint32_t operation, const char* json);
+/* Borrowed UTF-8 result after the account event is consumed. */
+P2P_CORE_API const char* p2p_account_address_book_result(const p2p_account* account);
 P2P_CORE_API p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host,
     const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options);
 P2P_CORE_API p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
     const p2p_lan_options_v2* options);
 P2P_CORE_API p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
+P2P_CORE_API p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
     const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
 /* Update the code before retrying a stopped machine viewer. Call on the stream's owning thread. */
 P2P_CORE_API int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code);

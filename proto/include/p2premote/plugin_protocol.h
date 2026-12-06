@@ -19,5 +19,6 @@ bool IsPluginIdentifier(std::string_view value) noexcept;
 std::optional<std::string> EncodePluginPacket(PluginPacket packet);
 // Returned views borrow the input frame.
 std::optional<PluginPacket> DecodePluginPacket(std::string_view frame) noexcept;
+bool BrowserClipboardPacket(const PluginPacket& packet, bool incoming) noexcept;
 
 } // namespace p2premote

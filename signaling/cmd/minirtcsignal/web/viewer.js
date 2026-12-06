@@ -22,15 +22,17 @@ const qualityStatus = document.querySelector("#quality-status");
 const fullscreen = document.querySelector("#fullscreen");
 const disconnect = document.querySelector("#disconnect");
 const network = document.querySelector("#network");
+const showConnectionInfo = document.querySelector("#show-connection-info");
 const status = document.querySelector("#status");
-const serviceHosted = typeof lanAccessProof === "function";
+const accountHosted = document.querySelector('meta[name="p2premote-account"]')?.content === "1";
+const serviceHosted = accountHosted || typeof lanAccessProof === "function";
 const connectionApproval = document.querySelector('meta[name="p2premote-lan-approval"]')?.content === "trust";
 if (connectionApproval) {
     codeField.required = false;
     codeField.hidden = true;
     for (const label of codeField.labels) label.hidden = true;
     start.textContent = "连接或接管";
-} else if (serviceHosted) {
+} else if (serviceHosted && !accountHosted) {
     codeField.minLength = 6;
     codeField.maxLength = 32;
 }
@@ -72,15 +74,18 @@ let active;
 
 function signal(session, type, fields = {}) {
     if (session.socket.readyState !== WebSocket.OPEN) return;
-    session.socket.send(JSON.stringify({
-        type, user_id: viewer, remote_user_id: host, transmission_id: host, ...fields,
-    }));
+    if (accountHosted && type === "disconnect_peer") {
+        session.socket.send(JSON.stringify({type: "stop"}));
+        return;
+    }
+    const frame = {type, user_id: viewer, remote_user_id: host, transmission_id: host, ...fields};
+    session.socket.send(JSON.stringify(accountHosted ? {type: "minirtc", payload: JSON.stringify(frame)} : frame));
 }
 
 function sendInput(kind, value = 0, x = 0, y = 0) {
     const session = active;
     const channel = session?.control;
-    if (channel?.readyState !== "open") return;
+    if (channel?.readyState !== "open" || session.viewOnly) return;
     if (kind === input.move && channel.bufferedAmount > 4096) return;
     const packet = new DataView(new ArrayBuffer(20));
     packet.setUint8(0, 3);
@@ -97,24 +102,28 @@ function stop(session, reason) {
     if (!session || active !== session) return;
     sendInput(input.reset);
     session.clipboard?.close();
+    session.code = "";
+    session.save = undefined;
     active = undefined;
     clearTimeout(session.timeout);
     clearTimeout(session.mediaPending?.timer);
     clearInterval(session.heartbeat);
-    clearInterval(session.stats);
+    clearTimeout(session.stats);
     signal(session, "disconnect_peer");
     session.peer.close();
     session.socket.close();
     desktop.srcObject = null;
     desktop.hidden = true;
+    network.hidden = true;
     desktopInput.hidden = true;
     desktopInput.value = "";
     sessionTools.hidden = true;
     setQualityPanelOpen(false);
     if (document.fullscreenElement === workspace) document.exitFullscreen().catch(() => {});
     form.hidden = false;
-    start.disabled = false;
+    if (start) start.disabled = false;
     status.textContent = reason;
+    if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
 }
 
 function setToolbarExpanded(expanded) {
@@ -234,41 +243,131 @@ function receiveMediaSettings(session, buffer) {
 function startDesktop(session) {
     if (active !== session || !desktop.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
+    session.mediaStarted = true;
+    session.startedAt = performance.now();
     form.hidden = true;
     desktop.hidden = false;
     desktopInput.hidden = false;
     network.textContent = "已连接";
+    network.hidden = !showConnectionInfo.checked;
+    refreshStats(session);
     setToolbarExpanded(true);
     renderMediaSettings(session);
     sessionTools.hidden = false;
     status.textContent = "";
+    if (accountHosted) {
+        if (session.save) window.dispatchEvent(new CustomEvent("web-device-saved", { detail: {
+            number: session.device, code: session.code, name: session.save.name,
+        }}));
+        session.code = "";
+        session.save = undefined;
+    }
 }
 
-async function refreshStats(session) {
-    const stats = await session.peer.getStats();
-    if (active !== session || desktop.hidden) return;
+function reportDelta(current, previous, field) {
+    if (!current || !previous || current.id !== previous.id || !(current.timestamp > previous.timestamp) ||
+        !Number.isFinite(current[field]) || !Number.isFinite(previous[field])) return undefined;
+    return current[field] - previous[field];
+}
+
+function bandwidth(pair, previousPair, field) {
+    const bytes = reportDelta(pair, previousPair, field);
+    if (!(bytes >= 0)) return "—";
+    const kbps = 8 * bytes / (pair.timestamp - previousPair.timestamp);
+    return kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps.toFixed(1)} Kbps`;
+}
+
+function milliseconds(seconds) {
+    return Number.isFinite(seconds) && seconds >= 0 ? `${(1000 * seconds).toFixed(1)} ms` : "—";
+}
+
+function updateConnectionInfo(session, stats) {
     const reports = [...stats.values()];
-    const transport = reports.find(report => report.selectedCandidatePairId);
+    const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
+    const transport = stats.get(video?.transportId) ?? reports.find(report => report.selectedCandidatePairId);
     const pair = stats.get(transport?.selectedCandidatePairId);
     const local = stats.get(pair?.localCandidateId);
     const remote = stats.get(pair?.remoteCandidateId);
-    const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
-    const directTypes = ["host", "prflx"];
-    const direct = local?.protocol === "udp" && directTypes.includes(local.candidateType) &&
-        directTypes.includes(remote?.candidateType);
-    network.textContent = [
-        direct ? "局域网直连" : "已连接",
-        desktop.videoWidth + " × " + desktop.videoHeight,
-        video?.framesPerSecond ? Math.round(video.framesPerSecond) + " fps" : "",
-    ].filter(Boolean).join(" · ");
+    const relayed = local?.candidateType === "relay" || remote?.candidateType === "relay";
+    let path = "已连接";
+    if (relayed) path = "TURN 中继";
+    else if (local?.candidateType && remote?.candidateType) path = accountHosted ? "直连" : "局域网直连";
+    const protocol = relayed ? local?.relayProtocol : local?.protocol;
+    if (protocol) path = `${protocol.toUpperCase()} ${path}`;
+
+    const previous = session.statsSample;
+    const now = performance.now();
+    const quality = desktop.getVideoPlaybackQuality?.();
+    const frames = quality ? quality.totalVideoFrames - quality.droppedVideoFrames : video?.framesRendered;
+    const presented = frames - previous?.frames;
+    const fps = presented >= 0 && now > previous?.now ? Math.round(1000 * presented / (now - previous.now)) : "—";
+    const elapsed = Math.floor((now - session.startedAt) / 1000);
+    const duration = [Math.floor(elapsed / 3600), Math.floor(elapsed / 60) % 60, elapsed % 60]
+        .map(value => String(value).padStart(2, "0")).join(":");
+
+    const received = reportDelta(video, previous?.video, "packetsReceived");
+    const lost = reportDelta(video, previous?.video, "packetsLost");
+    const expected = received + lost;
+    let loss = "—";
+    if (received >= 0 && expected > 0) {
+        const percent = 100 * Math.max(0, lost) / expected;
+        loss = percent > 0 && percent < 0.01 ? "<0.01%" : `${percent.toFixed(2)}%`;
+    }
+    const emitted = reportDelta(video, previous?.video, "jitterBufferEmittedCount");
+    const buffered = reportDelta(video, previous?.video, "jitterBufferDelay");
+    const delay = emitted > 0 ? buffered / emitted : undefined;
+    session.statsSample = { pair, video, now, frames };
+
+    const text = [
+        `${duration}  ·  ${path}`,
+        `${desktop.videoWidth}×${desktop.videoHeight}  ·  ${fps} fps`,
+        `RTT ${milliseconds(pair?.currentRoundTripTime)}  ·  视频丢包 ${loss}`,
+        `↓ ${bandwidth(pair, previous?.pair, "bytesReceived")}  ↑ ${bandwidth(pair, previous?.pair, "bytesSent")}`,
+        `接收缓冲 ${milliseconds(delay)}`,
+    ].join("\n");
+    if (network.textContent !== text) network.textContent = text;
+}
+
+async function refreshStats(session) {
+    try {
+        const stats = await session.peer.getStats();
+        if (active === session) updateConnectionInfo(session, stats);
+    } catch {
+        // Statistics can be temporarily unavailable during ICE path changes.
+    } finally {
+        if (active === session) session.stats = setTimeout(() => refreshStats(session), 1000);
+    }
 }
 
 async function receiveSignal(session, message) {
     if (active !== session) return;
     switch (message.type) {
+    case "machine_challenge": {
+        if (!accountHosted || session.proofSent || !/^[A-Za-z0-9_-]{43}$/.test(message.payload)) {
+            throw new Error("无效的公网认证挑战。");
+        }
+        const encoder = new TextEncoder();
+        const key = await crypto.subtle.importKey("raw", encoder.encode(session.code), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
+        const data = encoder.encode(`p2premote:machine-access:v1\n${session.device}\n${message.payload}`);
+        const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
+        if (active !== session) return;
+        const proof = btoa(String.fromCharCode(...mac)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+        session.proofSent = true;
+        session.socket.send(JSON.stringify({type: "machine_proof", payload: `${message.payload}\n${proof}`}));
+        break;
+    }
+    case "machine_ice":
+        if (!accountHosted || !session.proofSent || session.authorizedIce) throw new Error("无效的公网中继配置。");
+        session.peer.setConfiguration({iceServers: JSON.parse(message.payload)});
+        session.authorizedIce = true;
+        break;
+    case "minirtc":
+        if (!accountHosted || !session.accepted) throw new Error("媒体会话尚未授权。");
+        await receiveSignal(session, JSON.parse(message.payload));
+        break;
     case "challenge": {
         if (connectionApproval || !serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
-        const proof = lanAccessProof(session.code, message.nonce);
+        const proof = lanAccessProof(session.code, message.nonce, message.code_takeover === true);
         session.code = "";
         session.hostProof = proof.host;
         session.socket.send(JSON.stringify({ type: "auth", nonce: proof.nonce, hmac: proof.viewer }));
@@ -282,6 +381,10 @@ async function receiveSignal(session, message) {
         session.browserProofSent = true;
         break;
     case "waiting":
+        if (accountHosted && session.authorizedIce) {
+            status.textContent = "已通过设备授权，正在建立连接…";
+            break;
+        }
         if (!connectionApproval || session.waitingForApproval || !/^\d{6}$/.test(message.payload)) {
             throw new Error("无效的局域网配对回复。");
         }
@@ -293,16 +396,19 @@ async function receiveSignal(session, message) {
         session.timeout = setTimeout(() => stop(session, "等待被控端确认超时。"), 35000);
         break;
     case "accepted":
-        if (!(connectionApproval ? session.waitingForApproval || session.browserProofSent
+        if (!(accountHosted ? session.authorizedIce && !session.accepted
+            : connectionApproval ? session.waitingForApproval || session.browserProofSent
             : session.hostProof && message.hmac === session.hostProof) ||
-            message.payload !== "control") {
+            !(message.payload === "control" || (accountHosted && message.payload === "view"))) {
             throw new Error("无法确认被控端授权。");
         }
         session.waitingForApproval = false;
+        session.accepted = true;
+        session.viewOnly = message.payload === "view";
         session.hostProof = "";
         status.textContent = "正在连接被控端…";
         clearTimeout(session.timeout);
-        session.timeout = setTimeout(() => stop(session, "连接超时，请确认两台机器在同一局域网。"), 25000);
+        session.timeout = setTimeout(() => stop(session, accountHosted ? "公网媒体连接超时。" : "连接超时，请确认两台机器在同一局域网。"), 25000);
         signal(session, "join_transmission");
         break;
     case "error":
@@ -336,34 +442,31 @@ async function receiveSignal(session, message) {
     }
 }
 
-form.addEventListener("submit", async event => {
-    event.preventDefault();
-    if (active || start.disabled) return;
-    const code = codeField.value.trim();
-    if (!connectionApproval && (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code))) {
-        status.textContent = serviceHosted ? "请输入客户端中的 6～32 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
-        return;
-    }
-    start.disabled = true;
+async function connectDesktop({ device, code, save }) {
+    if (active || start?.disabled) return;
+    if (start) start.disabled = true;
     status.textContent = "正在验证连接…";
     const browserIdentity = connectionApproval ? await loadLanBrowserIdentity().catch(() => undefined) : undefined;
     let peer, socket;
     try {
         peer = new RTCPeerConnection({ iceServers: [] });
-        socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/signal");
+        socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") +
+            location.host + (accountHosted ? "/signal/web" : "/signal"));
     } catch {
         peer?.close();
-        start.disabled = false;
+        if (start) start.disabled = false;
         status.textContent = "浏览器无法建立远控连接。";
+        if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
         return;
     }
-    const session = { peer, socket, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
-    if (serviceHosted) session.code = code;
+    const session = { peer, socket, device, code, save, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
     active = session;
     qualityStatus.textContent = "正在确认画质能力…";
-    codeField.value = "";
-    session.timeout = setTimeout(() => stop(session, "连接超时，请确认两台机器在同一局域网。"), 25000);
-    if (connectionApproval) {
+    if (codeField) codeField.value = "";
+    session.timeout = setTimeout(() => stop(session, accountHosted ? "公网连接超时。" : "连接超时，请确认两台机器在同一局域网。"), 25000);
+    if (accountHosted) {
+        socket.onopen = () => socket.send(JSON.stringify({type: "join_machine_browser", payload: device}));
+    } else if (connectionApproval) {
         socket.onopen = () => signal(session, "request_control",
             browserIdentity ? { browser_key: browserIdentity.publicKey } : {});
     } else if (!serviceHosted) {
@@ -384,7 +487,10 @@ form.addEventListener("submit", async event => {
         });
     };
     peer.onconnectionstatechange = () => {
-        if (peer.connectionState === "failed") stop(session, "WebRTC 连接失败。");
+        // A public offer can receive relay candidates after the initial ICE check.
+        if (peer.connectionState === "failed" && (!accountHosted || session.mediaStarted)) {
+            stop(session, "WebRTC 连接失败。");
+        }
     };
     peer.ondatachannel = ({ channel }) => {
         if (active !== session) return;
@@ -415,13 +521,27 @@ form.addEventListener("submit", async event => {
         desktop.play().catch(() => stop(session, "浏览器无法播放视频。"));
     };
     session.heartbeat = setInterval(() => sendInput(input.heartbeat), 150);
-    session.stats = setInterval(() => refreshStats(session).catch(() => {}), 800);
-});
+}
+
+if (accountHosted) {
+    window.addEventListener("web-device-connect", event => connectDesktop(event.detail));
+} else {
+    form.addEventListener("submit", event => {
+        event.preventDefault();
+        const code = codeField.value.trim();
+        if (!connectionApproval && (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code))) {
+            status.textContent = serviceHosted ? "请输入客户端中的 6～32 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
+            return;
+        }
+        connectDesktop({ code });
+    });
+}
 
 desktop.addEventListener("playing", () => startDesktop(active));
 disconnect.addEventListener("click", () => stop(active, "已断开。"));
 toolbarToggle.addEventListener("click", () => setToolbarExpanded(toolbarControls.hidden));
 controlCenter.addEventListener("click", () => setQualityPanelOpen(qualityPanel.hidden));
+showConnectionInfo.addEventListener("change", () => { network.hidden = desktop.hidden || !showConnectionInfo.checked; });
 document.addEventListener("pointerdown", event => {
     if (!qualityPanel.hidden && !sessionTools.contains(event.target)) setQualityPanelOpen(false);
 });

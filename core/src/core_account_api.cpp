@@ -21,6 +21,7 @@ struct AccountResult {
     std::optional<AccountDeviceList> devices;
     std::optional<AccountDevice> added_device;
     std::optional<std::wstring> removed_device;
+    std::optional<std::string> address_book;
 };
 }
 
@@ -60,6 +61,7 @@ struct p2p_account {
     std::vector<AccountDevice> devices;
     mutable std::string device_id_utf8, installation_id_utf8;
     mutable std::array<std::string, 4> device_utf8;
+    std::string address_book_json;
     AccountResult result;
     std::jthread worker;
 };
@@ -121,7 +123,17 @@ int32_t p2premote::abi::ReportException() noexcept {
 ConnectionOptions p2premote::abi::GetConnection(const p2p_account* account) {
     const auto& login = Required(account).login;
     if (!login) throw std::logic_error("请先登录");
+    if (login->address_book) throw std::logic_error("请使用机器号连接公网设备");
     return login->connection;
+}
+
+std::wstring p2premote::abi::GetMachineAccessToken(const p2p_account* account, std::wstring_view machine_signal_url) {
+    if (!account) throw std::logic_error("请先登录账号");
+    const auto& login = Required(account).login;
+    if (!login || MachineSignalUrl(login->server) != machine_signal_url) {
+        throw std::logic_error("请先登录该公网服务的账号");
+    }
+    return login->connection.access_token;
 }
 
 uint32_t p2p_core_abi_version() { return P2P_CORE_ABI_VERSION; }
@@ -221,7 +233,28 @@ int32_t p2p_account_logout(p2p_account* account) {
         state.Run([login = *state.login](std::stop_token stop, AccountResult&) { SignOut(stop, login); });
         state.login.reset();
         state.devices.clear();
+        state.address_book_json.clear();
     });
+}
+
+int32_t p2p_account_address_book_enabled(const p2p_account* account) {
+    return account && account->login && account->login->address_book;
+}
+
+int32_t p2p_account_address_book_request(p2p_account* account, uint32_t operation, const char* json) {
+    return Guard([&] {
+        if (!p2p_account_address_book_enabled(account) || operation > P2P_BOOK_LOAD_LEGACY ||
+            ((operation == P2P_BOOK_SAVE || operation == P2P_BOOK_STATUS) && !json)) throw std::invalid_argument("地址簿请求无效");
+        account->address_book_json.clear();
+        account->Run([login = *account->login, operation, body = std::string(json ? json : "")](
+            std::stop_token stop, AccountResult& result) {
+            result.address_book = AccountAddressBook(stop, login, operation, body);
+        });
+    });
+}
+
+const char* p2p_account_address_book_result(const p2p_account* account) {
+    return account ? account->address_book_json.c_str() : nullptr;
 }
 
 void p2p_account_cancel(p2p_account* account) {
@@ -240,10 +273,12 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         if (result.status == P2P_LOGIN_EXPIRED) {
             account->login.reset();
             account->devices.clear();
+            account->address_book_json.clear();
         }
         status = static_cast<p2p_result>(result.status);
         if (status != P2P_OK) SetError(result.error.data());
         if (result.login) account->login = std::move(result.login);
+        if (result.address_book) account->address_book_json = std::move(*result.address_book);
         if (result.devices && account->login) {
             account->login->device_id = std::move(result.devices->current_device_id);
             account->devices = std::move(result.devices->devices);

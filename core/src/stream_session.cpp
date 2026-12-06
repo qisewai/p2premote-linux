@@ -378,11 +378,12 @@ void StreamSession::UseConsoleCapture() {
     impl_->console_capture = true;
 }
 
-void StreamSession::EnableLanBrowser(bool enabled) {
+void StreamSession::EnableLanBrowser(bool enabled, std::filesystem::path certificate_dir) {
     if (!impl_->host || !impl_->connection.lan_direct || impl_->active) {
         throw std::logic_error("浏览器访问只能在启动局域网被控前配置");
     }
     impl_->connection.lan_browser_enabled = enabled;
+    impl_->connection.lan_browser_certificate_dir = std::move(certificate_dir);
 }
 
 const char* StreamSession::MachineNumber() const noexcept {
@@ -402,6 +403,11 @@ void StreamSession::SetMachineCode(std::string_view code) {
 std::uint16_t StreamSession::LanBrowserPort() const noexcept {
     const auto* server = impl_->active ? dynamic_cast<const DirectSignalServer*>(impl_->active->signal.get()) : nullptr;
     return server ? server->BrowserPort() : 0;
+}
+
+const char* StreamSession::LanBrowserAuthority() const noexcept {
+    const auto* server = impl_->active ? dynamic_cast<const DirectSignalServer*>(impl_->active->signal.get()) : nullptr;
+    return server ? server->BrowserAuthority() : "";
 }
 
 const wchar_t* StreamSession::AttachConsoleCapture() {
@@ -479,7 +485,8 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
                 active->signal = std::move(listener);
             } else {
                 active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
-                    connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled);
+                    connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled,
+                    nullptr, connection.lan_browser_certificate_dir);
             }
         } else {
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
@@ -488,8 +495,8 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
     } else if (!connection.machine_code.empty()) {
         if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(connection.machine_identity);
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
-            impl_->host ? "listen_machine" : "join_machine",
-            impl_->host ? active->machine_auth->PublicKey() : target);
+            impl_->host ? "listen_machine_web" : "join_machine",
+            impl_->host ? active->machine_auth->PublicKey() : target, connection.access_token);
     } else {
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
             impl_->host ? "listen_internet" : active->diagnostics ? "join_diagnostics" : "join_internet",
@@ -830,7 +837,7 @@ void StreamSession::ProcessEvents() {
                         return;
                     }
                     impl_->machine_number = event.payload;
-                } else if ((event.name == "request" || event.name == "accepted") &&
+                } else if ((event.name == "request" || event.name == "request_browser" || event.name == "accepted") &&
                     connection.ice_servers.empty()) {
                     Stop(L"公网连接缺少已授权的媒体配置");
                     return;
@@ -885,7 +892,7 @@ void StreamSession::ProcessEvents() {
                 if (impl_->connection.auto_control) impl_->detail += L" · 自动允许整桌面控制";
             } else if (impl_->host && impl_->state == StreamState::waiting &&
                 (event.name == "request" || event.name == "request_diagnostics" ||
-                    (impl_->connection.lan_browser_enabled && event.name == "request_browser"))) {
+                    ((impl_->connection.lan_browser_enabled || active.machine_auth) && event.name == "request_browser"))) {
                 if (event.name == "request_diagnostics") {
                     active.signal->Send("reject", {});
                     break;

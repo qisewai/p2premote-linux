@@ -36,17 +36,18 @@ std::string_view Trim(std::string_view value) {
     return value.substr(first, value.find_last_not_of(" \t") - first + 1);
 }
 
-int Read(SOCKET socket, char* bytes, int size) {
+int Read(SOCKET socket, LanTlsSocket* tls, char* bytes, int size) {
+    if (tls) return tls->Read(bytes, size);
     const int count = recv(socket, bytes, size, 0);
     return count >= 0 ? count : (WSAGetLastError() == WSAEWOULDBLOCK ? -1 : -2);
 }
 
-bool ReadRequest(SOCKET socket, HttpRequest& request, std::stop_token stop) {
+bool ReadRequest(SOCKET socket, LanTlsSocket* tls, HttpRequest& request, std::stop_token stop) {
     const auto deadline = GetTickCount64() + 1500;
     std::string header;
     char buffer[2048];
     while (header.size() <= max_header_size && !stop.stop_requested() && GetTickCount64() < deadline) {
-        const auto count = Read(socket, buffer, sizeof(buffer));
+        const auto count = Read(socket, tls, buffer, sizeof(buffer));
         if (count > 0) {
             header.append(buffer, static_cast<std::size_t>(count));
             if (header.ends_with("\r\n\r\n")) break;
@@ -90,15 +91,19 @@ bool HasUpgradeToken(std::string_view value) {
     return false;
 }
 
-void Reply(SOCKET socket, std::string_view status, std::string_view type, std::string_view body,
+bool Write(SOCKET socket, LanTlsSocket* tls, std::string_view bytes) {
+    return tls ? tls->Write(bytes, {}, 1000) : SendAll(socket, bytes, 1000);
+}
+
+void Reply(SOCKET socket, LanTlsSocket* tls, std::string_view status, std::string_view type, std::string_view body,
     std::string_view authority) {
     const auto headers = std::string("HTTP/1.1 ") + std::string(status) +
         "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         "Referrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n"
-        "Content-Security-Policy: default-src 'self'; connect-src 'self' ws://" + std::string(authority) +
+        "Content-Security-Policy: default-src 'self'; connect-src 'self' " + (tls ? "wss://" : "ws://") + std::string(authority) +
         "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\r\nContent-Type: " +
         std::string(type) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
-    if (SendAll(socket, headers, 1000)) SendAll(socket, body, 1000);
+    if (Write(socket, tls, headers)) Write(socket, tls, body);
 }
 
 template<std::size_t Size>
@@ -109,9 +114,15 @@ std::string_view Asset(const unsigned char (&bytes)[Size]) {
 } // namespace
 
 std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::string_view authority,
-    std::stop_token stop, bool connection_approval) {
+    std::stop_token stop, bool connection_approval, const LanTlsContext* tls_context) {
+    auto connection = std::unique_ptr<LanBrowserSocket>(new LanBrowserSocket(socket));
+    if (tls_context) {
+        connection->tls_ = std::make_unique<LanTlsSocket>(*tls_context, socket);
+        if (!connection->tls_->Handshake(true, stop)) return {};
+    }
+    const auto tls = connection->tls_.get();
     HttpRequest request;
-    if (!ReadRequest(socket, request, stop) || request.Header("host") != authority) return {};
+    if (!ReadRequest(socket, tls, request, stop) || request.Header("host") != authority) return {};
     if (request.path != "/signal") {
         if (request.path == "/") {
             const auto index = Asset(lan_index);
@@ -121,22 +132,22 @@ std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::st
                     html.insert(head, "<meta name=\"p2premote-lan-approval\" content=\"trust\">\n");
                 }
             }
-            Reply(socket, "200 OK", "text/html; charset=utf-8", html, authority);
-        } else if (request.path == "/viewer.css") Reply(socket, "200 OK", "text/css; charset=utf-8", Asset(lan_css), authority);
-        else if (request.path == "/viewer.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_js), authority);
-        else if (request.path == "/lan-auth.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_auth_js), authority);
-        else if (request.path == "/nacl-1.0.3.min.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_tweetnacl_js), authority);
-        else if (request.path == "/clipboard-sync.js") Reply(socket, "200 OK", "text/javascript; charset=utf-8", Asset(lan_clipboard_js), authority);
-        else Reply(socket, "404 Not Found", "text/plain", {}, authority);
+            Reply(socket, tls, "200 OK", "text/html; charset=utf-8", html, authority);
+        } else if (request.path == "/viewer.css") Reply(socket, tls, "200 OK", "text/css; charset=utf-8", Asset(lan_css), authority);
+        else if (request.path == "/viewer.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_js), authority);
+        else if (request.path == "/lan-auth.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_auth_js), authority);
+        else if (request.path == "/nacl-1.0.3.min.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_tweetnacl_js), authority);
+        else if (request.path == "/clipboard-sync.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_clipboard_js), authority);
+        else Reply(socket, tls, "404 Not Found", "text/plain", {}, authority);
+        if (tls) tls->Shutdown();
         return {};
     }
-    if (request.Header("origin") != "http://" + std::string(authority) ||
+    if (request.Header("origin") != (tls ? "https://" : "http://") + std::string(authority) ||
         LowerAscii(request.Header("upgrade")) != "websocket" || !HasUpgradeToken(request.Header("connection"))) {
-        Reply(socket, "403 Forbidden", "text/plain", {}, authority);
+        Reply(socket, tls, "403 Forbidden", "text/plain", {}, authority);
         return {};
     }
 
-    auto connection = std::unique_ptr<LanBrowserSocket>(new LanBrowserSocket(socket));
     if (FAILED(WebSocketCreateServerHandle(nullptr, 0, &connection->handle_))) return {};
     std::vector<WEB_SOCKET_HTTP_HEADER> headers;
     for (auto& [name, value] : request.headers) {
@@ -152,7 +163,7 @@ std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::st
         upgrade.append(response[i].pcName, response[i].ulNameLength).append(": ")
             .append(response[i].pcValue, response[i].ulValueLength).append("\r\n");
     }
-    if (!SendAll(socket, upgrade + "\r\n", 1000) || FAILED(WebSocketEndServerHandshake(connection->handle_)) ||
+    if (!Write(socket, tls, upgrade + "\r\n") || FAILED(WebSocketEndServerHandshake(connection->handle_)) ||
         FAILED(WebSocketReceive(connection->handle_, nullptr, nullptr))) return {};
     return connection;
 }
@@ -169,7 +180,7 @@ bool LanBrowserSocket::FinishSend(WEB_SOCKET_BUFFER* buffers, ULONG count, void*
     ULONG transferred{};
     for (ULONG i = 0; i < count; ++i) {
         const auto& data = buffers[i].Data;
-        if (!SendAll(socket_, {reinterpret_cast<const char*>(data.pbBuffer), data.ulBufferLength}, 1000)) {
+        if (!Write(socket_, tls_.get(), {reinterpret_cast<const char*>(data.pbBuffer), data.ulBufferLength})) {
             WebSocketCompleteAction(handle_, context, transferred);
             return false;
         }
@@ -222,7 +233,7 @@ bool LanBrowserSocket::Pump(std::vector<JsonObject>& messages) {
     for (unsigned actions = 0; actions < 128; ++actions) {
         if (receive_pending_) {
             const auto& data = receive_buffers_.front().Data;
-            const auto read = Read(socket_, reinterpret_cast<char*>(data.pbBuffer), static_cast<int>(data.ulBufferLength));
+            const auto read = Read(socket_, tls_.get(), reinterpret_cast<char*>(data.pbBuffer), static_cast<int>(data.ulBufferLength));
             if (read == -1) return true;
             WebSocketCompleteAction(handle_, receive_context_, read > 0 ? static_cast<ULONG>(read) : 0);
             receive_pending_ = false;

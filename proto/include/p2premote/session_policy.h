@@ -77,8 +77,35 @@ constexpr LanMediaSignal ClassifyLanMedia(std::string_view type, bool from_host)
     return LanMediaSignal::invalid;
 }
 
-enum class LanProofRole { host, viewer };
+enum class LanProofRole { host, viewer, viewer_takeover };
 inline constexpr char lan_access_key_prefix[] = "p2premote-lan-v1:";
+
+constexpr bool ValidLanAccessCode(std::string_view code) noexcept {
+    return code.size() >= 6 && code.size() <= 32 && std::ranges::all_of(code, [](unsigned char ch) {
+        return ch >= '!' && ch <= '~';
+    });
+}
+
+struct LanBrowserNetwork {
+    std::uint32_t prefix;
+    std::uint32_t mask;
+};
+
+inline constexpr LanBrowserNetwork lan_browser_networks[] = {
+    {0x0a000000, 0xff000000}, // 10.0.0.0/8
+    {0x64400000, 0xffc00000}, // 100.64.0.0/10
+    {0x7f000000, 0xff000000}, // 127.0.0.0/8
+    {0xa9fe0000, 0xffff0000}, // 169.254.0.0/16
+    {0xac100000, 0xfff00000}, // 172.16.0.0/12
+    {0xc0a80000, 0xffff0000}, // 192.168.0.0/16
+    {0xc6120000, 0xfffe0000}, // 198.18.0.0/15
+};
+
+constexpr bool IsLanBrowserIpv4(std::uint32_t address) noexcept {
+    return std::ranges::any_of(lan_browser_networks, [address](LanBrowserNetwork network) {
+        return (address & network.mask) == network.prefix;
+    });
+}
 
 constexpr bool IsLanNonce(std::string_view nonce) noexcept {
     return nonce.size() == 64 && std::ranges::all_of(nonce, [](char ch) {
@@ -90,7 +117,8 @@ inline std::string LanProofMessage(std::string_view host_nonce, std::string_view
     std::string message;
     message.reserve(host_nonce.size() + viewer_nonce.size() + 8);
     message.append(host_nonce).append(":").append(viewer_nonce);
-    return message.append(role == LanProofRole::host ? ":host" : ":viewer");
+    if (role == LanProofRole::host) return message.append(":host");
+    return message.append(role == LanProofRole::viewer_takeover ? ":viewer-takeover" : ":viewer");
 }
 
 template<class Mac, class Equals>

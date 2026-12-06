@@ -26,9 +26,7 @@ bool check(bool passed, const char* description) {
     return passed;
 }
 
-bool checkMachineConnection() {
-    QWebSocketServer server(QStringLiteral("Machine signaling test"), QWebSocketServer::NonSecureMode);
-    if (!server.listen(QHostAddress::LocalHost)) return false;
+bool checkMachineConnection(QWebSocketServer& server, p2p_account* account, const QByteArray& origin) {
     const QString nonce = QStringLiteral("XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV0");
     const QString number = QStringLiteral("123456789");
     bool joined{}, proved{};
@@ -40,7 +38,7 @@ bool checkMachineConnection() {
             const auto type = message.value("type").toString();
             const auto payload = message.value("payload").toString();
             if (type == "join_machine" && payload == number && socket->requestUrl().path() == "/signal/machine" &&
-                !socket->request().hasRawHeader("Authorization")) {
+                socket->request().rawHeader("Authorization") == QByteArray("Bearer ") + QByteArray(43, 'a')) {
                 joined = true;
                 socket->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
                     {"type", "machine_challenge"}, {"payload", nonce}}).toJson(QJsonDocument::Compact)));
@@ -52,13 +50,16 @@ bool checkMachineConnection() {
         });
     });
 
-    const auto origin = QByteArray("http://127.0.0.1:") + QByteArray::number(server.serverPort());
     const p2p_machine_options_v1 options{origin.constData(), "123456789", "PreviousCode", 0, 0};
     const std::unique_ptr<QWidget> video(createVideoSurface(nullptr));
     const p2p_render_target_v2 renderer{P2P_RENDER_TARGET_QT_VIDEO_SURFACE,
         reinterpret_cast<uintptr_t>(video.get()), nullptr, nullptr};
-    const std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
-        p2p_stream_create_machine_v1(0, &renderer, &options, nullptr), p2p_stream_destroy);
+    const auto destroy = &p2p_stream_destroy;
+    const std::unique_ptr<p2p_stream, decltype(destroy)> anonymous(
+        p2p_stream_create_machine_v1(0, &renderer, &options, nullptr), destroy);
+    if (anonymous) return false;
+    const std::unique_ptr<p2p_stream, decltype(destroy)> stream(
+        p2p_stream_create_machine_viewer(account, &renderer, &options, nullptr), destroy);
     if (!stream || p2p_stream_set_machine_code(stream.get(), "LoopbackMachineCode") != P2P_OK ||
         p2p_stream_start(stream.get(), nullptr, 0) != P2P_OK) return false;
 
@@ -93,14 +94,21 @@ int main(int argc, char** argv) {
 
     QTcpServer server;
     if (!server.listen(QHostAddress::LocalHost)) return 1;
+    QWebSocketServer machine_signaling(QStringLiteral("Machine signaling test"), QWebSocketServer::NonSecureMode);
     bool received_unicode{}, removed{};
     const QByteArray device_id(24, 'd');
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
-        QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, request = QByteArray{}]() mutable {
-            request += socket->readAll();
+        auto handler = std::make_shared<QMetaObject::Connection>();
+        *handler = QObject::connect(socket, &QTcpSocket::readyRead, socket, [&, socket, handler] {
+            const auto request = socket->peek(socket->bytesAvailable());
             const auto end = request.indexOf("\r\n\r\n");
             if (end < 0) return;
+            if (request.startsWith("GET /signal/machine ")) {
+                QObject::disconnect(*handler);
+                machine_signaling.handleConnection(socket);
+                return;
+            }
             const auto fields = QJsonDocument::fromJson(request.mid(end + 4)).object();
             QByteArray body;
             if (request.startsWith("GET /api/v2/devices ")) {
@@ -186,6 +194,7 @@ int main(int argc, char** argv) {
         *p2p_last_error_utf8() &&
         p2p_stream_tunnel_remove(stream.get(), 1) == P2P_ERROR,
         "Tunnel C API null/idle stream checks failed");
-    passed &= check(checkMachineConnection(), "Machine viewer did not send the expected proof or reject premature media");
+    passed &= check(checkMachineConnection(machine_signaling, account.get(), url),
+        "Machine viewer did not authenticate, prove the code, or reject premature media");
     return passed ? 0 : 1;
 }

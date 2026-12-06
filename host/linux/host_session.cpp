@@ -135,8 +135,8 @@ void LinuxHostSession::PublishState(std::string_view state) {
     else NotifyHostState(state, config_.port);
 }
 
-bool LinuxHostSession::StartCloudPeer(TurnMode turn, bool control) {
-    return cloud_ && StartPeer(turn, control);
+bool LinuxHostSession::StartCloudPeer(TurnMode turn, bool control, bool browser) {
+    return cloud_ && StartPeer(turn, control, browser);
 }
 
 bool LinuxHostSession::ReceiveCloudSignal(const std::string& payload) {
@@ -148,7 +148,11 @@ void LinuxHostSession::StopCloudPeer() {
     if (cloud_) StopPeer();
 }
 
-bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
+std::string_view LinuxHostSession::RemotePeerId() const noexcept {
+    return browser_peer_.load() ? "viewer-web" : "viewer";
+}
+
+bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser) {
     StopPeer();
     const std::lock_guard lock(peer_mutex_);
     if (!api_) return false;
@@ -192,12 +196,12 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         return false;
     }
     const bool kms_console = config_.backend == BackendPreference::kms;
-    const bool allow_tunnel = control && SupportsControl();
+    const bool allow_tunnel = !browser && control && SupportsControl();
     if (api_->add_video(peer, kVideoStream) != 0 ||
-        AddAudioStream(peer, kAudioStream) != 0 ||
         api_->add_data(peer, kControlStream, true) != 0 ||
-        api_->add_data(peer, kPointerStream, false) != 0 ||
-        api_->add_data(peer, kCursorStream, true) != 0 ||
+        (!browser && (AddAudioStream(peer, kAudioStream) != 0 ||
+            api_->add_data(peer, kPointerStream, false) != 0 ||
+            api_->add_data(peer, kCursorStream, true) != 0)) ||
         api_->add_data(peer, "plugin", true) != 0 ||
         (allow_tunnel && api_->add_data(peer, p2premote::tunnel_channel_name, true) != 0) ||
         api_->init(peer, SignalOut, this) != 0) {
@@ -206,6 +210,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         return false;
     }
     peer_ = peer;
+    browser_peer_.store(browser);
     if (allow_tunnel) {
         const std::lock_guard tlock(tunnel_mutex_);
         tunnel_ = std::make_unique<p2premote::TcpTunnelEndpoint>(
@@ -231,7 +236,11 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control) {
         const std::lock_guard guard(clipboard_mutex_);
         clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); },
             [this] { return desktop_->UserTarget(desktop_->Target()).value_or(DesktopTarget{}); },
-            [this](std::string_view frame) {
+            [this, browser](std::string_view frame) {
+                if (browser) {
+                    const auto packet = DecodePluginPacket(frame);
+                    if (!packet || !BrowserClipboardPacket(*packet, false)) return true;
+                }
                 const std::lock_guard lock(peer_mutex_);
                 return peer_ && ClipboardAllowed() && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
             }, [this] {
@@ -343,8 +352,9 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     }
     if (label == "plugin") {
         const std::string_view frame(data, size);
-        if (const auto packet = DecodePluginPacket(frame);
-            packet && packet->id == "_workspace" && packet->type == "hello") {
+        const auto packet = DecodePluginPacket(frame);
+        if (browser_peer_.load() && (!packet || !BrowserClipboardPacket(*packet, true))) return;
+        if (packet && packet->id == "_workspace" && packet->type == "hello") {
             if (const auto reply = EncodePluginPacket({"_workspace", "ready", "1"})) {
                 const std::lock_guard lock(peer_mutex_);
                 if (peer_ && connected_.load(std::memory_order_acquire)) {
@@ -371,14 +381,15 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
                     const auto colors = CommonVideoColors(media_caps_, media_.Remote(),
                         media_caps_.source_width, media_caps_.source_height, settings.fps);
                     const auto old_fps = static_cast<int>(capture_fps_.load());
+                    const auto peer_id = RemotePeerId();
                     const auto set_fps = [&](int fps) {
-                        return UpdateVideoSettings(peer_, "viewer", 6, QualityHigh, fps,
+                        return UpdateVideoSettings(peer_, peer_id.data(), peer_id.size(), QualityHigh, fps,
                             VideoDegradationPreference::MaintainResolution) == 0;
                     };
                     if (!(colors & ColorMask(settings.color)) || (settings.fps != old_fps && !set_fps(settings.fps))) {
                         return MediaSettings{0, settings.fps, settings.color};
                     }
-                    if (api_->set_bitrate(peer_, "viewer", 6, static_cast<int>(settings.bitrate)) != 0) {
+                    if (api_->set_bitrate(peer_, peer_id.data(), peer_id.size(), static_cast<int>(settings.bitrate)) != 0) {
                         if (settings.fps != old_fps) set_fps(old_fps);
                         return MediaSettings{0, settings.fps, settings.color};
                     }
@@ -420,6 +431,7 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     }
 
     if (packet->kind == InputKind::cursor_ready && label == kControlStream) {
+        if (browser_peer_.load()) return;
         const auto generation = peer_generation_.load(std::memory_order_acquire);
         const std::lock_guard lock(input_mutex_);
         if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load() ||
@@ -540,7 +552,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
         if ((!desktop_allowed || desktop_lost) && !video_paused) {
             const std::lock_guard lock(peer_mutex_);
             if (peer_ && generation == peer_generation_.load()) {
-                video_paused = SetVideoSendPaused(peer_, "viewer", 6, true) == 0;
+                const auto peer_id = RemotePeerId();
+                video_paused = SetVideoSendPaused(peer_, peer_id.data(), peer_id.size(), true) == 0;
                 media_caps_.source_width = media_caps_.source_height = 0;
             }
         }
@@ -570,7 +583,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                 const bool current = peer_ && connected_.load(std::memory_order_acquire) &&
                     generation == peer_generation_.load() && desktop_->IsFrameCurrent(*frame);
                 if (current && video_paused) {
-                    video_paused = SetVideoSendPaused(peer_, "viewer", 6, false) != 0;
+                    const auto peer_id = RemotePeerId();
+                    video_paused = SetVideoSendPaused(peer_, peer_id.data(), peer_id.size(), false) != 0;
                 }
                 if (current && !video_paused && api_->send_video(peer_, &vf, kVideoStream) == 0) {
                     media_caps_.source_width = static_cast<std::uint16_t>(dst_w);

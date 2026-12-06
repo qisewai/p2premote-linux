@@ -63,7 +63,7 @@ int badRequest(const QString& message) {
 } // namespace
 
 struct p2p_account {
-    enum class Operation { none, login, refresh, add, remove, logout };
+    enum class Operation { none, login, refresh, add, remove, logout, address_book };
     QNetworkAccessManager network;
     QNetworkReply* reply{};
     QByteArray body;
@@ -71,9 +71,11 @@ struct p2p_account {
     Operation operation{Operation::none};
     QUrl origin;
     bool relay_only{};
+    bool address_book{};
     std::optional<CloudConnection> connection;
     std::vector<Device> devices;
     QByteArray installation_id, device_id, removing_id;
+    QByteArray address_book_json;
 
     ~p2p_account() { if (reply) consumeReply(); }
 
@@ -207,8 +209,28 @@ int32_t p2p_account_logout(p2p_account* account) {
         account->connection.reset();
         account->devices.clear();
         account->device_id.clear();
+        account->address_book_json.clear();
+        account->address_book = false;
     }
     return result;
+}
+
+int32_t p2p_account_address_book_enabled(const p2p_account* account) {
+    return cloudConnection(account) && account->address_book;
+}
+
+int32_t p2p_account_address_book_request(p2p_account* account, uint32_t operation, const char* json) {
+    if (!p2p_account_address_book_enabled(account) || operation > P2P_BOOK_LOAD_LEGACY ||
+        ((operation == P2P_BOOK_SAVE || operation == P2P_BOOK_STATUS) && !json)) return badRequest(QStringLiteral("地址簿请求无效"));
+    account->address_book_json.clear();
+    return account->request(p2p_account::Operation::address_book,
+        operation == P2P_BOOK_STATUS ? "/api/v2/address-book/status" :
+        operation == P2P_BOOK_LOAD_LEGACY ? "/api/v2/address-book" : "/api/v2/saved-devices",
+        operation == P2P_BOOK_LOAD || operation == P2P_BOOK_LOAD_LEGACY ? "GET" : "POST", QByteArray(json));
+}
+
+const char* p2p_account_address_book_result(const p2p_account* account) {
+    return account ? account->address_book_json.constData() : nullptr;
 }
 
 void p2p_account_cancel(p2p_account* account) {
@@ -231,6 +253,8 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         account->connection.reset();
         account->devices.clear();
         account->device_id.clear();
+        account->address_book_json.clear();
+        account->address_book = false;
         setCoreError(QStringLiteral("登录已失效，请重新登录"));
         return P2P_LOGIN_EXPIRED;
     }
@@ -242,7 +266,8 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         const auto access_token = json.value("accessToken").toString();
         const auto servers = json.value("iceServers").toArray();
         const auto device_id = json.value("currentDeviceId").toString();
-        if (!validIdentifier(access_token, 43) || !parseIceServers(servers) ||
+        const bool address_book = json.value("addressBook").toBool();
+        if (!validIdentifier(access_token, 43) || (!address_book && !parseIceServers(servers)) ||
             (!device_id.isEmpty() && !validIdentifier(device_id, 24))) {
             return badRequest(QStringLiteral("账号服务返回了无效的连接配置"));
         }
@@ -251,6 +276,9 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         signal_url.setPath("/signal");
         account->connection = CloudConnection{signal_url, access_token.toLatin1(), servers, account->relay_only, {}, {}, false};
         account->device_id = device_id.toUtf8();
+        account->address_book = address_book;
+    } else if (operation == p2p_account::Operation::address_book) {
+        account->address_book_json = QJsonDocument(json).toJson(QJsonDocument::Compact);
     } else if (operation == p2p_account::Operation::refresh) {
         const auto device_id = json.value("currentDeviceId").toString();
         if (!json.value("devices").isArray() || (!device_id.isEmpty() && !validIdentifier(device_id, 24))) {

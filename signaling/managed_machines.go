@@ -94,19 +94,22 @@ func (m *managedService) allowMachineAttempt(ip netip.Addr) bool {
 
 func (h *hub) enterMachine(ctx context.Context, ws *websocket.Conn, c *client, first message) (*room, error) {
 	switch first.Type {
-	case "listen_machine":
-		return h.registerMachine(ctx, ws, c, first.Payload)
+	case "listen_machine", "listen_machine_web":
+		return h.registerMachine(ctx, ws, c, first.Payload, first.Type == "listen_machine_web")
 	case "join_machine":
+		if c.identity == nil || c.identity.web || c.identity.serviceDevice != "" || c.identity.ctx.Err() != nil {
+			return nil, errors.New("请先登录账号")
+		}
 		if !validMachineNumber(first.Payload) {
 			return nil, errMachineUnavailable
 		}
-		return h.requestMachine(c, first.Payload)
+		return h.requestMachine(c, first.Payload, false)
 	default:
 		return nil, errMachineUnavailable
 	}
 }
 
-func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client, publicKey string) (*room, error) {
+func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client, publicKey string, webHost bool) (*room, error) {
 	if len(publicKey) > 160 {
 		return nil, errMachineIdentity
 	}
@@ -150,13 +153,13 @@ func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client
 	if h.deviceHosts[number] != nil {
 		return nil, errDirectHostInUse
 	}
-	r := &room{deviceID: number, host: c, stage: "waiting", machine: true}
+	r := &room{deviceID: number, host: c, stage: "waiting", machine: true, webHost: webHost}
 	h.deviceHosts[number] = r
 	c.send("ready", number)
 	return r, nil
 }
 
-func (h *hub) requestMachine(viewer *client, number string) (*room, error) {
+func (h *hub) requestMachine(viewer *client, number string, web bool) (*room, error) {
 	nonce, err := makeToken(32)
 	if err != nil {
 		return nil, errMachineUnavailable
@@ -169,6 +172,7 @@ func (h *hub) requestMachine(viewer *client, number string) (*room, error) {
 		r = &room{machine: true, stage: "machine_challenge"}
 	}
 	r.viewer, r.stage, r.machineNonce = viewer, "machine_challenge", nonce
+	r.webViewer = web
 	if r.host == nil {
 		r.expiration = time.AfterFunc(machineAuthLifetime, viewer.cancel)
 	} else {
@@ -197,6 +201,28 @@ func (h *hub) rejectMachineRequest(r *room) {
 	h.resetMachineRequest(r)
 }
 
+func (h *hub) authorizeMachineRoom(r *room, viewer *client) error {
+	if h.managed.relay == nil {
+		return errDirectUnavailable
+	}
+	users, err := h.managed.relay.grantMachine()
+	if err != nil {
+		return err
+	}
+	r.machineTurn = users
+	if r.expiration != nil {
+		r.expiration.Stop()
+	}
+	r.machineNonce = ""
+	hostICE, _ := json.Marshal(h.managed.relay.iceServersFor(users[0]))
+	viewerICE, _ := json.Marshal(h.managed.relay.iceServersFor(users[1]))
+	r.host.send("machine_ice", string(hostICE))
+	viewer.send("machine_ice", string(viewerICE))
+	request(r, viewer)
+	h.startExpiry(r)
+	return nil
+}
+
 func (h *hub) relayMachineAuth(r *room, from *client, m message) bool {
 	if from == r.viewer && r.stage == "machine_challenge" && m.Type == "machine_proof" {
 		nonce, proof, ok := strings.Cut(m.Payload, "\n")
@@ -214,26 +240,17 @@ func (h *hub) relayMachineAuth(r *room, from *client, m message) bool {
 	if r.stage != "machine_verifying" || m.Payload != r.machineNonce {
 		return true // A verdict for a disconnected viewer has no effect on the next request.
 	}
-	if m.Type == "machine_deny" || h.managed.relay == nil {
+	if m.Type == "machine_deny" || r.viewer == nil || r.viewer.identity == nil || r.viewer.identity.ctx.Err() != nil {
 		h.rejectMachineRequest(r)
 		return true
 	}
-	turnUsers, err := h.managed.relay.grantMachine()
-	if err != nil {
-		h.rejectMachineRequest(r)
+	if r.webViewer && !r.webHost {
+		r.viewer.send("error", "被控端需要升级到支持公网网页控制的版本")
+		h.resetMachineRequest(r)
 		return true
 	}
-	r.machineTurn = turnUsers
-	if r.expiration != nil {
-		r.expiration.Stop()
-		r.expiration = nil
+	if h.authorizeMachineRoom(r, r.viewer) != nil {
+		h.rejectMachineRequest(r)
 	}
-	r.machineNonce = ""
-	hostICE, _ := json.Marshal(h.managed.relay.iceServersFor(turnUsers[0]))
-	viewerICE, _ := json.Marshal(h.managed.relay.iceServersFor(turnUsers[1]))
-	r.host.send("machine_ice", string(hostICE))
-	r.viewer.send("machine_ice", string(viewerICE))
-	request(r, r.viewer)
-	h.startExpiry(r)
 	return true
 }

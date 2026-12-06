@@ -6,6 +6,7 @@
 #include <p2premote/core_api.h>
 #include <p2premote/lan_trust.h>
 #include <p2premote/machine_auth.h>
+#include <p2premote/session_policy.h>
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -176,6 +177,10 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         fail(QStringLiteral("输入必须使用有效的 UTF-8"));
         return nullptr;
     }
+    if (!ValidLanAccessCode(options->access_code ? options->access_code : "")) {
+        fail(QStringLiteral("请输入 6 至 32 位局域网验证码"));
+        return nullptr;
+    }
     return bindFullscreen(createLan(host, video, QString::fromUtf8(options->host_address),
         QString::fromUtf8(options->access_code), options->port), target);
 }
@@ -185,17 +190,31 @@ const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
     return stream->session.lanPairingCode().c_str();
 }
 
-p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
+p2p_stream* p2p_stream_create_machine_v1(int32_t, const p2p_render_target_v2*,
+    const p2p_machine_options_v1*, const p2p_connection_options_v2*) {
+    fail(QStringLiteral("请先登录公网服务的账号"));
+    return nullptr;
+}
+
+p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
     const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
     QWidget* video{};
     if (!resolveVideoParent(target, video)) return nullptr;
-    if (host || !machine || !video) {
+    if (!machine || !video) {
         fail(QStringLiteral("请选择机器号和视频窗口"));
         return nullptr;
     }
     const std::string_view number = machine->machine_number ? machine->machine_number : "";
     const std::string_view code = machine->access_code ? machine->access_code : "";
     const auto url = machineSignalUrl(QUrl(QString::fromUtf8(machine->server), QUrl::StrictMode));
+    const auto* login = cloudConnection(account);
+    auto accountOrigin = login ? login->signal_url : QUrl{};
+    accountOrigin.setScheme(accountOrigin.scheme() == "wss" ? "https" : "http");
+    accountOrigin.setPath("/");
+    if (!login || machineSignalUrl(accountOrigin) != url) {
+        fail(QStringLiteral("请先登录该公网服务的账号"));
+        return nullptr;
+    }
     if (!ValidMachineNumber(number) || !ValidMachineCode(code) || url.isEmpty()) {
         fail(QStringLiteral("请输入 HTTPS 服务地址、九位机器号和 8 至 64 位连接码"));
         return nullptr;
@@ -208,6 +227,7 @@ p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v
     stream->device = QString::fromUtf8(machine->machine_number);
     auto& connection = stream->machine.emplace();
     connection.signal_url = url;
+    connection.token = login->token;
     connection.machine_code = code;
     connection.relay_only = machine->relay_only != 0;
     if (options) {

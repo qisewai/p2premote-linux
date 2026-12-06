@@ -47,6 +47,8 @@ type accountSession struct {
 	deviceName    string
 	platform      string
 	serviceDevice string
+	web           bool
+	bookStatusAt  time.Time
 }
 
 type installationSession struct {
@@ -83,7 +85,7 @@ func openManagedService(path string, localAccounts bool) (*managedService, error
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{accountsBucket, devicesBucket, machineKeysBucket, machineNumbersBucket} {
+		for _, name := range [][]byte{accountsBucket, devicesBucket, machineKeysBucket, machineNumbersBucket, addressBooksBucket, savedDevicesBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -139,7 +141,7 @@ func tokenDigest(token string) string {
 	return base64.RawURLEncoding.EncodeToString(hash[:])
 }
 
-func (m *managedService) issueSession(req accountRequest) (string, *accountSession, error) {
+func (m *managedService) issueSession(req accountRequest, web bool) (string, *accountSession, error) {
 	token, err := makeToken(32)
 	if err != nil {
 		return "", nil, err
@@ -147,7 +149,7 @@ func (m *managedService) issueSession(req accountRequest) (string, *accountSessi
 	ctx, cancel := context.WithTimeout(context.Background(), accountSessionLifetime)
 	s := &accountSession{ctx: ctx, cancel: cancel, digest: tokenDigest(token), account: req.Name,
 		installation: tokenDigest(req.InstallationID), deviceName: req.DeviceName, platform: req.Platform,
-		serviceDevice: req.ServiceDevice}
+		serviceDevice: req.ServiceDevice, web: web}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, old := range m.sessions {
@@ -187,7 +189,11 @@ func (m *managedService) authenticate(r *http.Request) *accountSession {
 	if !ok || len(token) != 43 {
 		return nil
 	}
-	return m.sessionByDigest(tokenDigest(token))
+	s := m.sessionByDigest(tokenDigest(token))
+	if s == nil || s.web {
+		return nil
+	}
+	return s
 }
 
 func (m *managedService) authenticateAccount(req accountRequest, register bool) error {
@@ -298,7 +304,7 @@ func accountError(w http.ResponseWriter, status int, text string) {
 	sendJSON(w, status, map[string]string{"error": text})
 }
 
-func (m *managedService) login(w http.ResponseWriter, r *http.Request, register bool) {
+func (m *managedService) login(w http.ResponseWriter, r *http.Request, register, web bool) {
 	var req accountRequest
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 	d.DisallowUnknownFields()
@@ -311,6 +317,18 @@ func (m *managedService) login(w http.ResponseWriter, r *http.Request, register 
 	if !accountName.MatchString(req.Name) || len(req.Password) < 8 || len(req.Password) > 72 {
 		accountError(w, http.StatusBadRequest, "账号使用 3–32 位英文、数字或 ._-，密码为 8–72 字节")
 		return
+	}
+	if web {
+		if req.InstallationID != "" || req.DeviceName != "" || req.Platform != "" || req.ServiceDevice != "" {
+			accountError(w, http.StatusBadRequest, "网页登录只需要用户名和密码")
+			return
+		}
+		installation, err := makeToken(32)
+		if err != nil {
+			accountError(w, http.StatusInternalServerError, "无法创建登录会话")
+			return
+		}
+		req.InstallationID, req.DeviceName, req.Platform = installation, "公网网页主控", "Web"
 	}
 	if !validID(req.InstallationID, 32) || !validDeviceLabel(req.DeviceName) || !validDeviceLabel(req.Platform) ||
 		(req.ServiceDevice != "" && (register || !validID(req.ServiceDevice, 18))) {
@@ -342,27 +360,35 @@ func (m *managedService) login(w http.ResponseWriter, r *http.Request, register 
 	if err != nil {
 		return
 	}
-	device, err := m.currentDevice(req.Name, tokenDigest(req.InstallationID))
-	if err != nil {
-		log.Printf("current device: %v", err)
-		accountError(w, http.StatusInternalServerError, "无法读取本机设备")
+	var device savedDevice
+	if m.localAccounts && !web {
+		device, err = m.currentDevice(req.Name, tokenDigest(req.InstallationID))
+		if err != nil {
+			log.Printf("current device: %v", err)
+			accountError(w, http.StatusInternalServerError, "无法读取本机设备")
+			return
+		}
+	}
+	if req.ServiceDevice != "" && (!m.localAccounts || req.ServiceDevice != device.ID) {
+		accountError(w, http.StatusForbidden, errDeviceRemoved.Error())
 		return
 	}
-	if req.ServiceDevice != "" && req.ServiceDevice != device.ID {
-		accountError(w, http.StatusForbidden, "服务绑定的设备已移除，请在客户端重新配置")
-		return
-	}
-	token, s, err := m.issueSession(req)
+	token, s, err := m.issueSession(req, web)
 	if err != nil {
 		accountError(w, http.StatusInternalServerError, "无法创建登录会话")
 		return
 	}
+	if web {
+		m.setWebSession(w, r, token)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	servers := []managedIceServer{}
-	if m.relay != nil {
+	if m.localAccounts && m.relay != nil {
 		servers = m.relay.iceServers(s)
 	}
 	sendJSON(w, http.StatusOK, map[string]any{
-		"accessToken": token, "currentDeviceId": device.ID, "iceServers": servers,
+		"accessToken": token, "currentDeviceId": device.ID, "iceServers": servers, "addressBook": !m.localAccounts,
 	})
 }
 
@@ -402,7 +428,10 @@ func validDeviceLabel(text string) bool {
 }
 
 func (m *managedService) devices(w http.ResponseWriter, r *http.Request) {
-	s := m.authenticate(r)
+	m.listDevices(w, m.authenticate(r))
+}
+
+func (m *managedService) listDevices(w http.ResponseWriter, s *accountSession) {
 	if s == nil {
 		accountError(w, http.StatusUnauthorized, "登录已失效，请重新登录")
 		return
@@ -428,7 +457,8 @@ func (m *managedService) devices(w http.ResponseWriter, r *http.Request) {
 				current = device.ID
 			}
 			state := "offline"
-			if host := m.signals.deviceHosts[device.ID]; host != nil && host.host.identity.ctx.Err() == nil {
+			if host := m.signals.deviceHosts[device.ID]; host != nil && host.host.identity != nil &&
+				host.host.identity.account == s.account && host.host.identity.ctx.Err() == nil {
 				state = "online"
 				if host.viewer != nil {
 					state = "busy"
@@ -526,20 +556,8 @@ func (m *managedService) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /signal/machine", m.signals.serveMachine)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	if !m.localAccounts {
-		retired := func(w http.ResponseWriter, _ *http.Request) {
-			accountError(w, http.StatusGone, "公网接收已改用机器号，请选择「机器号连接」")
-		}
-		mux.HandleFunc("POST /api/v2/register", retired)
-		mux.HandleFunc("POST /api/v2/login", retired)
-		mux.HandleFunc("GET /signal", retired)
-		return mux
-	}
-	mux.HandleFunc("POST /api/v2/register", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, true) })
-	mux.HandleFunc("POST /api/v2/login", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, false) })
-	mux.HandleFunc("GET /api/v2/devices", m.devices)
-	mux.HandleFunc("POST /api/v2/devices/current", m.addCurrentDevice)
-	mux.HandleFunc("DELETE /api/v2/devices/{id}", m.removeDevice)
+	mux.HandleFunc("POST /api/v2/register", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, true, false) })
+	mux.HandleFunc("POST /api/v2/login", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, false, false) })
 	mux.HandleFunc("POST /api/v2/logout", func(w http.ResponseWriter, r *http.Request) {
 		if s := m.authenticate(r); s != nil {
 			m.mu.Lock()
@@ -548,6 +566,26 @@ func (m *managedService) routes() *http.ServeMux {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("GET /signal", m.signals.serve)
+	if m.localAccounts {
+		mux.HandleFunc("GET /api/v2/devices", m.devices)
+		mux.HandleFunc("POST /api/v2/devices/current", m.addCurrentDevice)
+		mux.HandleFunc("DELETE /api/v2/devices/{id}", m.removeDevice)
+		mux.HandleFunc("GET /signal", m.signals.serve)
+	} else {
+		mux.HandleFunc("GET /api/v2/address-book", m.readAddressBook)
+		mux.HandleFunc("POST /api/v2/address-book", m.writeAddressBook)
+		mux.HandleFunc("POST /api/v2/address-book/status", m.addressBookStatus)
+		mux.HandleFunc("GET /api/v2/saved-devices", func(w http.ResponseWriter, r *http.Request) {
+			m.readBook(w, m.deviceEditor(w, r), savedDevicesBucket)
+		})
+		mux.HandleFunc("POST /api/v2/saved-devices", func(w http.ResponseWriter, r *http.Request) {
+			m.writeBook(w, r, m.deviceEditor(w, r), savedDevicesBucket)
+		})
+		mux.HandleFunc("GET /signal", func(w http.ResponseWriter, _ *http.Request) {
+			accountError(w, http.StatusGone, "公网接收已改用机器号，请选择「机器号连接」")
+		})
+		m.registerWebAccountRoutes(mux)
+		registerAccountWeb(mux)
+	}
 	return mux
 }

@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,11 @@ import (
 )
 
 func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
+	t.Run("native", func(t *testing.T) { testMachineSignaling(t, false) })
+	t.Run("browser", func(t *testing.T) { testMachineSignaling(t, true) })
+}
+
+func testMachineSignaling(t *testing.T, browser bool) {
 	db := filepath.Join(t.TempDir(), "machines.db")
 	m, err := openManagedService(db, false)
 	if err != nil {
@@ -44,37 +50,36 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 	defer m.relay.server.Close()
 	server := httptest.NewTLSServer(m.routes())
 	defer server.Close()
-	for _, endpoint := range []struct{ method, path string }{
-		{http.MethodPost, "/api/v2/register"},
-		{http.MethodPost, "/api/v2/login"},
-		{http.MethodGet, "/signal"},
-	} {
-		req, err := http.NewRequest(endpoint.method, server.URL+endpoint.path, nil)
+	for path, expected := range map[string]int{"/signal": 410, "/signal/web": 401, "/api/v2/web/session": 401, "/api/v2/web/saved-devices": 401, "/api/v2/saved-devices": 401, "/": 200} {
+		response, err := server.Client().Get(server.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		response, err := server.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
+		body, err := io.ReadAll(response.Body)
 		response.Body.Close()
-		if response.StatusCode != http.StatusGone {
-			t.Fatalf("%s: got %d, want HTTP 410", endpoint.path, response.StatusCode)
+		if err != nil || response.StatusCode != expected {
+			t.Fatalf("%s: got %d, want %d: %v", path, response.StatusCode, expected, err)
+		}
+		if path == "/" && (!strings.Contains(string(body), `id="web-login"`) ||
+			strings.Contains(string(body), `id="code"`) || strings.Contains(string(body), `id="machine-number"`)) {
+			t.Fatal("public page must only expose the account login")
 		}
 	}
+	listen, requestType, viewerName := "listen_machine", "request", "viewer"
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
-	dial := func() *websocket.Conn {
+	open := func(path string, header http.Header) *websocket.Conn {
 		t.Helper()
-		url := "wss" + strings.TrimPrefix(server.URL, "https") + "/signal/machine"
-		socket, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: server.Client()})
+		url := "wss" + strings.TrimPrefix(server.URL, "https") + path
+		socket, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPClient: server.Client(), HTTPHeader: header})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { socket.CloseNow() })
 		return socket
 	}
+	dial := func() *websocket.Conn { return open("/signal/machine", nil) }
 	send := func(socket *websocket.Conn, kind, payload string) {
 		t.Helper()
 		if err := write(ctx, socket, message{Type: kind, Payload: payload}); err != nil {
@@ -110,9 +115,41 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 		}
 		return base64.RawURLEncoding.EncodeToString(signature)
 	}
+	owner := testAccount(t, "owner", "test viewer")
+	if err := m.authenticateAccount(owner, true); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := m.issueSession(owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeHeaders := http.Header{"Authorization": {"Bearer " + token}}
+	viewerHeaders := nativeHeaders
+	viewerPath, join := "/signal/machine", "join_machine"
+	var ownerCookie *http.Cookie
+	if browser {
+		body, err := json.Marshal(map[string]string{"username": owner.Name, "password": owner.Password})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := server.Client().Post(server.URL+"/api/v2/web/login", "application/json", strings.NewReader(string(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		cookies := resp.Cookies()
+		if resp.StatusCode != 204 || len(cookies) != 1 || !cookies[0].HttpOnly || !cookies[0].Secure ||
+			cookies[0].SameSite != http.SameSiteStrictMode {
+			t.Fatal("expected scoped web login cookie")
+		}
+		ownerCookie = cookies[0]
+		viewerHeaders = http.Header{"Cookie": {ownerCookie.Name + "=" + ownerCookie.Value}}
+		viewerPath, join = "/signal/web", "join_machine_browser"
+		listen, requestType, viewerName = "listen_machine_web", "request_browser", "viewer-web"
+	}
 	host := dial()
 	defer host.CloseNow()
-	send(host, "listen_machine", pub)
+	send(host, listen, pub)
 	nonce := receive(host, "machine_identity_challenge")
 	send(host, "machine_identity_proof", sign(nonce))
 	number := receive(host, "ready")
@@ -150,9 +187,18 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 			t.Fatal("TURN credentials issued before authorization")
 		}
 	}
+	oldWeb := open("/signal/machine", nativeHeaders)
+	send(oldWeb, "join_machine_browser", number)
+	receive(oldWeb, "error")
+	oldWeb.CloseNow()
+	anonymous := dial()
+	send(anonymous, "join_machine", number)
+	receive(anonymous, "error")
+	anonymous.CloseNow()
+	assertNoTURN()
 	const code = "random-test-access-code"
-	wrong := dial()
-	send(wrong, "join_machine", number)
+	wrong := open(viewerPath, viewerHeaders)
+	send(wrong, join, number)
 	wrongNonce := receive(wrong, "machine_challenge")
 	send(wrong, "machine_proof", proof("incorrect", wrongNonce))
 	if candidate := receive(host, "machine_verify"); candidate == proof(code, wrongNonce) {
@@ -166,9 +212,8 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 	wrong.CloseNow()
 	assertNoTURN()
 
-	viewer := dial()
-	defer viewer.CloseNow()
-	send(viewer, "join_machine", number)
+	viewer := open(viewerPath, viewerHeaders)
+	send(viewer, join, number)
 	viewerNonce := receive(viewer, "machine_challenge")
 	send(viewer, "machine_proof", proof(code, viewerNonce))
 	if candidate := receive(host, "machine_verify"); !hmac.Equal([]byte(candidate), []byte(proof(code, viewerNonce))) {
@@ -177,6 +222,7 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 	send(host, "machine_allow", wrongNonce)
 	assertNoTURN()
 	send(host, "machine_allow", viewerNonce)
+	defer viewer.CloseNow()
 	var hostICE, viewerICE []managedIceServer
 	if err := json.Unmarshal([]byte(receive(host, "machine_ice")), &hostICE); err != nil {
 		t.Fatal(err)
@@ -211,7 +257,7 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 		allocated.Close()
 		return true
 	}
-	_, legacy, err := m.issueSession(testAccount(t, "owner", "test-device"))
+	_, legacy, err := m.issueSession(testAccount(t, "owner", "test-device"), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,13 +267,32 @@ func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
 	if !canAllocate(viewerICE[1]) {
 		t.Fatal("TURN server rejected an authenticated machine viewer")
 	}
-	receive(host, "request")
+	receive(host, requestType)
 	receive(viewer, "waiting")
 	send(host, "accept", "control")
 	receive(viewer, "accepted")
 	send(viewer, "minirtc", `{"type":"join_transmission"}`)
-	receive(host, "minirtc")
-	send(viewer, "stop", "")
+	var joining miniRTCSignal
+	if err := json.Unmarshal([]byte(receive(host, "minirtc")), &joining); err != nil || joining.UserID != viewerName {
+		t.Fatalf("host did not receive the expected viewer kind: %v", err)
+	}
+	if browser {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/v2/web/logout", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(ownerCookie)
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 204 || m.authenticateWeb(req) != nil {
+			t.Fatal("web logout did not revoke the login")
+		}
+	} else {
+		send(viewer, "stop", "")
+	}
 	receive(host, "ended")
 	assertNoTURN()
 	if canAllocate(viewerICE[1]) {

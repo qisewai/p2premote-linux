@@ -1,0 +1,33 @@
+        <section id="connect" class="account-panel" aria-label="公网主控">
+            <form id="web-login">
+                <h1>登录 P2P Remote</h1>
+                <label for="web-user">用户名</label>
+                <input id="web-user" name="username" autocomplete="username" minlength="3" maxlength="32" required>
+                <label for="web-password">密码</label>
+                <input id="web-password" name="password" type="password" autocomplete="current-password"
+                       minlength="8" maxlength="72" required>
+                <button id="web-sign-in" type="submit">登录</button>
+            </form>
+            <section id="web-devices" hidden>
+                <div class="device-heading">
+                    <h1>我的设备</h1>
+                    <div class="device-actions">
+                        <button id="web-refresh" type="button">刷新</button>
+                        <button id="web-sign-out" type="button">退出</button>
+                    </div>
+                </div>
+                <ul id="web-device-list" class="device-list" aria-label="我的设备"></ul>
+                <p id="web-device-empty" hidden>暂无已保存的设备。</p>
+                <form id="web-connect-machine" class="web-connect-machine">
+                    <label for="web-machine-number">机器号</label>
+                    <input id="web-machine-number" inputmode="numeric" pattern="[1-9][0-9]{8}" maxlength="9" required>
+                    <label for="web-machine-code">连接码</label>
+                    <input id="web-machine-code" type="password" autocomplete="off" minlength="8" maxlength="64" required>
+                    <label><input id="web-remember-device" type="checkbox">连接成功后保存设备</label>
+                    <label for="web-machine-name">设备备注</label>
+                    <input id="web-machine-name" maxlength="80" autocomplete="off">
+                    <button id="web-connect-button" type="submit">连接</button>
+                </form>
+            </section>
+            <p id="status" role="status"></p>
+        </section>

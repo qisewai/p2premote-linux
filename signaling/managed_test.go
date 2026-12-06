@@ -275,7 +275,7 @@ func TestManagedTURNForwardsUDPAndTCPClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer relay.server.Close()
-	_, session, err := m.issueSession(testAccount(t, "owner", "test-device"))
+	_, session, err := m.issueSession(testAccount(t, "owner", "test-device"), false)
 	if err != nil {
 		t.Fatal(err)
 	}

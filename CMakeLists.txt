@@ -130,7 +130,7 @@ target_compile_features(p2premote_service PRIVATE cxx_std_20)
 target_compile_definitions(p2premote_service PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(p2premote_service PRIVATE /W4 /permissive- /utf-8 /EHsc)
 target_include_directories(p2premote_service PRIVATE core/src)
-target_link_libraries(p2premote_service PRIVATE p2premote_core plugin_host plugin_protocol advapi32 crypt32 delayimp shell32 userenv wtsapi32 windowsapp)
+target_link_libraries(p2premote_service PRIVATE p2premote_core plugin_host plugin_protocol advapi32 bcrypt crypt32 delayimp shell32 userenv wtsapi32 windowsapp)
 target_link_options(p2premote_service PRIVATE "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest"
     "/DELAYLOAD:p2premote_core.dll")
 set_property(TARGET p2premote_service APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/host/dpi.manifest")

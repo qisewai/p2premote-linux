@@ -61,15 +61,17 @@ func (c *client) sendMessage(m message) {
 }
 
 type room struct {
-	deviceID     string
-	host, viewer *client
-	stage        string
-	expiration   *time.Timer
-	miniJoined   bool
-	diagnostics  bool
-	machine      bool
-	machineNonce string
-	machineTurn  [2]string
+	deviceID      string
+	host, viewer  *client
+	stage         string
+	expiration    *time.Timer
+	miniJoined    bool
+	diagnostics   bool
+	machine       bool
+	webHost       bool
+	webViewer     bool
+	machineNonce  string
+	machineTurn   [2]string
 }
 
 type hub struct {
@@ -111,6 +113,8 @@ func request(r *room, viewer *client) {
 	kind := "request"
 	if r.diagnostics {
 		kind = "request_diagnostics"
+	} else if r.webViewer {
+		kind = "request_browser"
 	}
 	r.host.send(kind, viewer.ip.String())
 }
@@ -206,23 +210,34 @@ func write(ctx context.Context, ws *websocket.Conn, m message) error {
 }
 
 func (h *hub) serve(w http.ResponseWriter, r *http.Request) {
-	h.serveSignal(w, r, false)
+	h.serveSignal(w, r, false, false)
 }
 
 func (h *hub) serveMachine(w http.ResponseWriter, r *http.Request) {
-	h.serveSignal(w, r, true)
+	h.serveSignal(w, r, true, false)
 }
 
-func (h *hub) serveSignal(w http.ResponseWriter, r *http.Request, machine bool) {
+func (h *hub) serveWeb(w http.ResponseWriter, r *http.Request) {
+	h.serveSignal(w, r, false, true)
+}
+
+func (h *hub) serveSignal(w http.ResponseWriter, r *http.Request, machine, web bool) {
 	address, _ := netip.ParseAddrPort(r.RemoteAddr)
 	ip := address.Addr().Unmap()
 	var identity *accountSession
-	if machine {
+	if machine || web {
 		if !h.managed.allowMachineAttempt(ip) {
 			http.Error(w, "Too many connection attempts", http.StatusTooManyRequests)
 			return
 		}
-	} else {
+	}
+	if web {
+		identity = h.managed.authenticateWeb(r)
+		if identity == nil || !sameWebOrigin(r) {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+	} else if !machine || r.Header.Get("Authorization") != "" {
 		identity = h.managed.authenticate(r)
 		if identity == nil {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -250,7 +265,9 @@ func (h *hub) serveSignal(w http.ResponseWriter, r *http.Request, machine bool) 
 	}
 	c := &client{out: make(chan message, 64), cancel: cancel, ip: ip, identity: identity}
 	var session *room
-	if machine {
+	if web {
+		session, err = h.enterWeb(c, first)
+	} else if machine {
 		session, err = h.enterMachine(ctx, ws, c, first)
 	} else {
 		session, err = h.enter(c, first)

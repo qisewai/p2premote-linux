@@ -4,7 +4,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <stop_token>
+#include <string>
 #include <string>
 #include <string_view>
 
@@ -28,6 +30,8 @@ class LanTlsContext {
 public:
     LanTlsContext() = default;
     static LanTlsContext Device(const std::filesystem::path& directory);
+    static LanTlsContext Browser(const std::filesystem::path& directory, std::span<const std::string> addresses);
+    const std::string& CertificateAuthority() const noexcept { return ca_pem_; }
     const std::string& DeviceId() const noexcept { return id_; }
     std::string PublicKeyDer() const;
     std::string SignSha256(std::string_view message) const;
@@ -37,6 +41,7 @@ private:
     friend class LanTlsSocket;
     std::shared_ptr<ssl_ctx_st> context_;
     std::string id_;
+    std::string ca_pem_;
 };
 
 class LanTlsSocket {

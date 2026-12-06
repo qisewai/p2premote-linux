@@ -24,6 +24,7 @@ struct AccountLogin {
     std::wstring device_id;
     std::wstring installation_id;
     ConnectionOptions connection;
+    bool address_book{};
 };
 
 struct AccountDeviceList {
@@ -38,6 +39,7 @@ AccountDeviceList AccountDevices(std::stop_token stop, const AccountLogin& login
 AccountDevice AddCurrentDevice(std::stop_token stop, const AccountLogin& login);
 void RemoveAccountDevice(std::stop_token stop, const AccountLogin& login, const std::wstring& device_id);
 void SignOut(std::stop_token stop, const AccountLogin& login);
+std::string AccountAddressBook(std::stop_token stop, const AccountLogin& login, unsigned operation, std::string_view json);
 
 class LoginExpired : public std::runtime_error {
 public:

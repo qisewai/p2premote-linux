@@ -29,7 +29,7 @@ QString pluginSource(const QString& id) {
 
 DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* account, const LanConnectOptions* address,
     const MachineConnectOptions* machine, const LaunchOptions& options, QWidget* owner)
-    : name(std::move(title)), account_bound(!address && !machine), owner_(owner),
+    : name(std::move(title)), account_bound(!address), owner_(owner),
       container_(std::make_unique<QWidget>()) {
 #if defined(Q_OS_WIN)
     container_->setAttribute(Qt::WA_NativeWindow);
@@ -40,7 +40,7 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
     layout->addWidget(surface_->widget());
     const auto target = surface_->target();
     if (address) driver_ = std::make_unique<StreamDriver>(*address, target, options, container_.get(), this);
-    else if (machine) driver_ = std::make_unique<StreamDriver>(*machine, target, options, this);
+    else if (machine) driver_ = std::make_unique<StreamDriver>(account, *machine, target, options, this);
     else driver_ = std::make_unique<StreamDriver>(account, false, device, target, options, this);
     if (!driver_->handle()) {
         error_ = QString::fromUtf8(p2p_last_error_utf8());
@@ -263,8 +263,8 @@ DeviceSession* DeviceSessions::local(const LanConnectOptions& lan, const QString
     return acquire(endpoint, name.isEmpty() ? endpoint : name, nullptr, &lan, nullptr, options);
 }
 
-DeviceSession* DeviceSessions::machine(const MachineConnectOptions& machine, const LaunchOptions& options) {
-    return acquire(machine.server + u'/' + machine.number, machine.number, nullptr, nullptr, &machine, options);
+DeviceSession* DeviceSessions::machine(p2p_account* account, const MachineConnectOptions& machine, const LaunchOptions& options) {
+    return acquire(machine.server + u'/' + machine.number, machine.number, account, nullptr, &machine, options);
 }
 
 DeviceSession* DeviceSessions::acquire(const QString& device, const QString& name, p2p_account* account,

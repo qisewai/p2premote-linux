@@ -51,6 +51,7 @@ target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6
 qt6_add_executable(p2premote_linux_viewer
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
+    viewer/qt/address_book_dialog.cpp
     viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp

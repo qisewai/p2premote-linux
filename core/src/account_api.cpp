@@ -1,6 +1,7 @@
 #include "account_api.h"
 
 #include <p2premote/service_identity.h>
+#include <p2premote/core_api.h>
 
 #include <windows.h>
 #include <winrt/Windows.Data.Json.h>
@@ -153,9 +154,10 @@ AccountLogin SignIn(std::stop_token stop, const std::wstring& server, const std:
     signal.replace(0, secure ? 5 : 4, secure ? L"wss" : L"ws");
     auth.SetNamedValue(L"signalUrl", JsonValue::CreateStringValue(signal + L"/signal"));
     if (relay_only) auth.SetNamedValue(L"iceTransportPolicy", JsonValue::CreateStringValue(L"relay"));
-    auto connection = ParseInternetConfig(auth.Stringify());
+    const bool address_book = auth.GetNamedBoolean(L"addressBook", false);
+    auto connection = ParseInternetConfig(auth.Stringify(), address_book);
     return {origin, std::wstring(auth.GetNamedString(L"currentDeviceId")), std::move(installation),
-        std::move(connection)};
+        std::move(connection), address_book};
 }
 
 AccountDeviceList AccountDevices(std::stop_token stop, const AccountLogin& login) {
@@ -189,6 +191,14 @@ void RemoveAccountDevice(std::stop_token stop, const AccountLogin& login, const 
 
 void SignOut(std::stop_token stop, const AccountLogin& login) {
     AccountRequest(stop, login.server + L"/api/v2/logout", HttpMethod::Post(), login.connection.access_token);
+}
+
+std::string AccountAddressBook(std::stop_token stop, const AccountLogin& login, unsigned operation, std::string_view json) {
+    const auto target = login.server + (operation == P2P_BOOK_STATUS ? L"/api/v2/address-book/status" :
+        operation == P2P_BOOK_LOAD_LEGACY ? L"/api/v2/address-book" : L"/api/v2/saved-devices");
+    const bool loading = operation == P2P_BOOK_LOAD || operation == P2P_BOOK_LOAD_LEGACY;
+    return winrt::to_string(AccountRequest(stop, target, loading ? HttpMethod::Get() : HttpMethod::Post(),
+        login.connection.access_token, loading ? JsonObject{nullptr} : JsonObject::Parse(winrt::to_hstring(json))));
 }
 
 } // namespace p2premote

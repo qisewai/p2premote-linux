@@ -26,17 +26,24 @@
 
 // Stand in for the media transport at its C ABI. The host still runs its
 // production callbacks, capture thread, input gates and status publisher.
-struct Peer { Params callbacks; };
+struct Peer { Params callbacks; std::vector<std::string> data_channels; };
 static Peer mock_peer{};
 extern "C" int AddAudioStream(PeerPtr*, const char*) { return 0; }
 extern "C" const p2premote::native_minirtc::Api* P2PRemoteMiniRtcApi(unsigned version) {
     using namespace p2premote::native_minirtc;
     static const Api api = [] {
         Api value{};
-        value.create = [](const Params* params) { mock_peer.callbacks = *params; return &mock_peer; };
+        value.create = [](const Params* params) {
+            mock_peer.callbacks = *params;
+            mock_peer.data_channels.clear();
+            return &mock_peer;
+        };
         value.destroy = [](PeerPtr** peer) { *peer = nullptr; };
         value.add_video = [](PeerPtr*, const char*) { return 0; };
-        value.add_data = [](PeerPtr*, const char*, bool) { return 0; };
+        value.add_data = [](PeerPtr* peer, const char* channel, bool) {
+            peer->data_channels.emplace_back(channel);
+            return 0;
+        };
         value.init = [](PeerPtr*, SendSignal, void*) { return 0; };
         value.send_video = [](PeerPtr*, const MiniRtcVideoFrame*, const char*) { return 0; };
         value.send_reliable = [](PeerPtr*, const char*, std::size_t, const char*) { return 0; };
@@ -575,7 +582,8 @@ void CheckMockHostSession() {
     desktop->state = DesktopSessionState::ready;
     desktop->permit_input = true;
     desktop->frames.Push({64, 64, VideoPixelFormat::bgra32, pixels.data(), 256, nullptr, 0, 2, 0, {}, 1});
-    Check(host.StartCloudPeer(TurnDisabled, false));
+    Check(host.StartCloudPeer(TurnDisabled, false, true));
+    Check(mock_peer.data_channels == std::vector<std::string>{"control-v3", "plugin"});
     peer.on_connection_status(Connected, nullptr, 0, peer.user_data);
     expect("display");
     expect("viewing");

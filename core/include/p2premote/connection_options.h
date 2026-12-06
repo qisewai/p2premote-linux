@@ -32,13 +32,14 @@ struct ConnectionOptions {
     bool diagnostics{};
     bool lan_direct{};
     bool lan_browser_enabled{};
+    std::filesystem::path lan_browser_certificate_dir;
     std::wstring lan_host;
     std::uint16_t lan_port{27887};
     std::wstring lan_access_code;
     bool video_cursor{};
 };
 
-ConnectionOptions ParseInternetConfig(std::wstring_view text);
+ConnectionOptions ParseInternetConfig(std::wstring_view text, bool address_book = false);
 std::wstring MachineSignalUrl(std::wstring_view server);
 std::vector<IceServerOptions> ParseMachineIce(std::string_view text, bool relay_only);
 void ApplyIceOverrides(ConnectionOptions& connection, const std::string& stun_url, bool stun_only);

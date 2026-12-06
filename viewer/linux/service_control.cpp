@@ -279,7 +279,7 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
     case HostConfigUpdate::lan:
         command = enabled ? QStringLiteral("--enable-service") : QStringLiteral("--disable-service");
         if (enabled) {
-            payload = QByteArray::number(config.lan_port) + "\ntrust\n";
+            payload = QByteArray::number(config.lan_port) + '\n' + config.lan_access_code.toUtf8() + '\n';
         }
         break;
     case HostConfigUpdate::cloud:

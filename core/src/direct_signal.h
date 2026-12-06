@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,17 +36,19 @@ class DirectSignalServer final : public ISignalTransport {
 public:
     DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address, std::uint16_t port,
         std::wstring access_code, std::uint16_t discovery_port = kLanDiscoveryPort, bool browser_enabled = false,
-        std::shared_ptr<LanTrustHost> trust = {});
+        std::shared_ptr<LanTrustHost> trust = {}, std::filesystem::path browser_certificate_dir = {});
     ~DirectSignalServer() override;
 
     void Send(std::string kind, std::string payload = {}) override;
     void EndSession() noexcept override { end_session_.store(true); }
     std::uint16_t BrowserPort() const noexcept { return browser_port_.load(); }
+    const char* BrowserAuthority() const noexcept { return BrowserPort() ? browser_authority_.c_str() : ""; }
     void ReplacePeerEvents(std::shared_ptr<StreamEvents> events);
 
 private:
     void Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port, std::wstring access_code,
-        std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust);
+        std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
+        const std::filesystem::path& browser_certificate_dir);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;
@@ -53,6 +56,7 @@ private:
     std::deque<std::pair<std::string, std::string>> pending_;
     std::atomic_bool end_session_{};
     std::atomic_uint16_t browser_port_{};
+    std::string browser_authority_;
     std::jthread worker_;
 };
 
@@ -67,7 +71,7 @@ public:
     void ConfirmLanHost(bool allowed) noexcept override;
 
 private:
-    void Run(std::stop_token stop, std::wstring host_address, std::uint16_t port, std::wstring access_code);
+    void Run(std::stop_token stop, std::wstring host_address, std::uint16_t port, std::wstring access_code, bool takeover);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;

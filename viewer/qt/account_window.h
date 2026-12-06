@@ -27,7 +27,7 @@ class QSocketNotifier;
 class QSystemTrayIcon;
 class QVBoxLayout;
 class DeviceHeroWidget;
-class LanTrustUi;
+class AddressBookDialog;
 class SettingsDialog;
 class TitleBar;
 class ToggleSwitch;
@@ -50,7 +50,7 @@ protected:
     bool nativeEvent(const QByteArray& type, void* message, qintptr* result) override;
 
 private:
-    enum class Request { none, login, devices, add_device, remove_device, logout };
+    enum class Request { none, login, devices, add_device, remove_device, logout, address_book };
 
     struct SelectedDevice {
         QString id;
@@ -97,15 +97,18 @@ private:
     void stopClientAliveBeacon();
     void syncCloudHostIfEnabled(bool enable_cloud, std::function<void(bool)> completed = {});
     void copyLanConnectionInfo();
+    void configureLanCode();
     void openLanConnectDialog();
     void openMachineConnectDialog();
+    void openAddressBook();
+    AddressBookDialog* addressBook();
     void configureMachineHost();
     bool canConnectSelectedDevice() const;
     void connectSelectedDevice(DeviceAction action = DeviceAction::desktop);
     void refreshServiceStatus();
 #if defined(Q_OS_LINUX)
     void setHardwareEncodingEnabled(bool enabled);
-    void changeLinuxHostService(bool enabled);
+    void changeLinuxHostService(bool enabled, QString code = {});
     void changeLinuxCloudReceiving(bool enabled, std::function<void(bool)> completed = {});
     QWidget* makeVirtualDesktopCard(QWidget* parent);
     void toggleVirtualDesktop();
@@ -134,11 +137,11 @@ private:
     QPushButton* update_close_btn_{};
     std::unique_ptr<p2p_account, decltype(&p2p_account_destroy)> account_{nullptr, p2p_account_destroy};
     std::uint16_t lan_host_port_{P2P_LAN_DEFAULT_PORT};
-    LanTrustUi* lan_trust_{};
 
     DeviceSessions device_sessions_;
     void showDesktop(DeviceSession* session);
     QPointer<RemoteWindow> viewer_;
+    QPointer<AddressBookDialog> address_book_;
     QPointer<SettingsDialog> settings_dialog_;
     TitleBar* title_bar_{};
     QPushButton* account_btn_{};
@@ -165,6 +168,7 @@ private:
     QPushButton* local_nav_btn_{};
     QListWidget* cloud_list_{};
     QPushButton* cloud_refresh_btn_{};
+    QPushButton* address_book_btn_{};
 
     // Right stage
     QStackedWidget* right_stack_{};
@@ -204,6 +208,7 @@ private:
     QPushButton* lan_copy_btn_{};
 #if defined(Q_OS_WIN)
     QPushButton* lan_browser_copy_{};
+    QPushButton* lan_browser_export_{};
     QLabel* lan_browser_hint_{};
 #endif
     QComboBox* screens_{};
