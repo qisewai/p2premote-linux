@@ -10,9 +10,8 @@
 
 namespace {
 
-bool isBundledService(const QUrl& url) {
-    const QUrl bundled(QString::fromWCharArray(p2premote::wuhan_service_address));
-    return url.host() == bundled.host() && url.port() == bundled.port();
+const p2premote::BundledServiceIdentity* bundledServiceIdentity(const QUrl& url) {
+    return p2premote::FindBundledServiceIdentity(url.host().toStdWString(), url.port());
 }
 
 } // namespace
@@ -102,8 +101,8 @@ QNetworkRequest cloudRequest(const QUrl& url, const QByteArray& token) {
     if (url.scheme() == "https" || url.scheme() == "wss") {
         auto tls = QSslConfiguration::defaultConfiguration();
         tls.setProtocol(QSsl::TlsV1_2OrLater);
-        if (isBundledService(url)) {
-            tls.setCaCertificates(QSslCertificate::fromData(p2premote::wuhan_ca_certificate));
+        if (const auto* identity = bundledServiceIdentity(url)) {
+            tls.setCaCertificates(QSslCertificate::fromData(identity->ca_certificate));
         }
         request.setSslConfiguration(tls);
     }
@@ -111,7 +110,8 @@ QNetworkRequest cloudRequest(const QUrl& url, const QByteArray& token) {
 }
 
 bool cloudPeerMatches(const QUrl& url, const QSslCertificate& peer) {
-    if (!isBundledService(url)) return true;
+    const auto* identity = bundledServiceIdentity(url);
+    if (!identity) return true;
     const auto hash = QCryptographicHash::hash(peer.publicKey().toDer(), QCryptographicHash::Sha256).toBase64();
-    return "sha256//" + hash == p2premote::wuhan_public_key_pin;
+    return "sha256//" + hash == QByteArrayView(identity->public_key_pin.data(), identity->public_key_pin.size());
 }

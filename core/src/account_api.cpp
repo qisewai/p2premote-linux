@@ -93,11 +93,11 @@ winrt::hstring AccountRequest(std::stop_token stop, const std::wstring& endpoint
     const Filters::HttpBaseProtocolFilter filter;
     filter.AllowAutoRedirect(false);
     const Uri address(endpoint);
-    if (IsWuhanService(address)) {
+    if (const auto* identity = FindBundledServiceIdentity(address)) {
         filter.UseProxy(false);
-        filter.ServerCustomValidationRequested([](const Filters::HttpBaseProtocolFilter&,
+        filter.ServerCustomValidationRequested([identity](const Filters::HttpBaseProtocolFilter&,
             const Filters::HttpServerCustomValidationRequestedEventArgs& args) {
-            if (!MatchesWuhanServerKey(args.ServerCertificate())) args.Reject();
+            if (!MatchesBundledServiceKey(args.ServerCertificate(), *identity)) args.Reject();
         });
         filter.IgnorableServerCertificateErrors().Append(
             winrt::Windows::Security::Cryptography::Certificates::ChainValidationResult::Untrusted);

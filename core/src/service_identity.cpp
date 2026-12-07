@@ -9,14 +9,17 @@
 
 namespace p2premote {
 
-bool IsWuhanService(const winrt::Windows::Foundation::Uri& endpoint) {
+const BundledServiceIdentity* FindBundledServiceIdentity(const winrt::Windows::Foundation::Uri& endpoint) {
     const auto scheme = endpoint.SchemeName();
-    return (scheme == L"https" || scheme == L"wss")
-        && endpoint.Host() == L"111.170.34.243" && endpoint.Port() == 8443;
+    if (scheme != L"https" && scheme != L"wss") {
+        return nullptr;
+    }
+    return FindBundledServiceIdentity(endpoint.Host(), endpoint.Port());
 }
 
-bool MatchesWuhanServerKey(
-    const winrt::Windows::Security::Cryptography::Certificates::Certificate& certificate) noexcept {
+bool MatchesBundledServiceKey(
+    const winrt::Windows::Security::Cryptography::Certificates::Certificate& certificate,
+    const BundledServiceIdentity& identity) noexcept {
     try {
         using winrt::Windows::Security::Cryptography::CryptographicBuffer;
         if (!certificate) return false;
@@ -40,7 +43,7 @@ bool MatchesWuhanServerKey(
             return false;
         }
         const auto pin = CryptographicBuffer::EncodeToBase64String(CryptographicBuffer::CreateFromByteArray(hash));
-        return pin == winrt::to_hstring(wuhan_public_key_pin + sizeof("sha256//") - 1);
+        return pin == winrt::to_hstring(identity.public_key_pin.substr(sizeof("sha256//") - 1));
     } catch (...) {
         return false;
     }

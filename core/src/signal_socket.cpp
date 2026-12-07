@@ -77,10 +77,10 @@ void SignalSocket::Run(std::stop_token stop, const std::wstring& endpoint, const
                        const std::string& payload, const std::wstring& token) {
     MessageWebSocket socket;
     const Uri address(endpoint);
-    if (IsWuhanService(address)) {
-        socket.ServerCustomValidationRequested([](const MessageWebSocket&,
+    if (const auto* identity = FindBundledServiceIdentity(address)) {
+        socket.ServerCustomValidationRequested([identity](const MessageWebSocket&,
             const WebSocketServerCustomValidationRequestedEventArgs& args) {
-            if (!MatchesWuhanServerKey(args.ServerCertificate())) args.Reject();
+            if (!MatchesBundledServiceKey(args.ServerCertificate(), *identity)) args.Reject();
         });
         socket.Control().IgnorableServerCertificateErrors().Append(
             winrt::Windows::Security::Cryptography::Certificates::ChainValidationResult::Untrusted);
