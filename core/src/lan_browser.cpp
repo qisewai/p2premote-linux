@@ -1,40 +1,22 @@
 #include "lan_browser.h"
 
+#include "lan_browser_files.h"
+#include "lan_browser_file_rules.h"
 #include "lan_socket_io.h"
 #include "lan_web_assets.h"
 
 #include <array>
-#include <map>
 #include <string_view>
 
 namespace p2premote {
 namespace {
 
 using winrt::Windows::Data::Json::JsonObject;
-constexpr std::size_t max_header_size = 8192;
 constexpr std::size_t max_message_size = 128 * 1024;
 
-struct HttpRequest {
-    std::string path;
-    std::map<std::string, std::string, std::less<>> headers;
-
-    std::string_view Header(std::string_view name) const {
-        const auto it = headers.find(name);
-        return it == headers.end() ? std::string_view{} : std::string_view(it->second);
-    }
-};
-
-std::string LowerAscii(std::string_view text) {
-    std::string lower(text);
-    for (auto& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
-    return lower;
-}
-
-std::string_view Trim(std::string_view value) {
-    const auto first = value.find_first_not_of(" \t");
-    if (first == std::string_view::npos) return {};
-    return value.substr(first, value.find_last_not_of(" \t") - first + 1);
-}
+using lan_files::HttpRequest;
+using lan_files::LowerAscii;
+using lan_files::Trim;
 
 int Read(SOCKET socket, LanTlsSocket* tls, char* bytes, int size) {
     if (tls) return tls->Read(bytes, size);
@@ -46,39 +28,18 @@ bool ReadRequest(SOCKET socket, LanTlsSocket* tls, HttpRequest& request, std::st
     const auto deadline = GetTickCount64() + 1500;
     std::string header;
     char buffer[2048];
-    while (header.size() <= max_header_size && !stop.stop_requested() && GetTickCount64() < deadline) {
+    while (header.size() <= lan_files::max_header_size && !stop.stop_requested() && GetTickCount64() < deadline) {
         const auto count = Read(socket, tls, buffer, sizeof(buffer));
         if (count > 0) {
             header.append(buffer, static_cast<std::size_t>(count));
-            if (header.ends_with("\r\n\r\n")) break;
-            if (header.find("\r\n\r\n") != std::string::npos) return false;
+            if (header.find("\r\n\r\n") != std::string::npos) break;
         } else {
             if (count != -1) return false;
             WSAPOLLFD fd{socket, POLLIN, 0};
             if (WSAPoll(&fd, 1, 25) < 0) return false;
         }
     }
-    if (header.size() > max_header_size || !header.ends_with("\r\n\r\n")) return false;
-    std::string_view remaining(header);
-    const auto first_line = remaining.find("\r\n");
-    const auto line = remaining.substr(0, first_line);
-    if (line.size() < 14 || !line.starts_with("GET ") || !line.ends_with(" HTTP/1.1")) return false;
-    request.path = line.substr(4, line.size() - 13);
-    remaining.remove_prefix(first_line + 2);
-    while (!remaining.starts_with("\r\n")) {
-        const auto end = remaining.find("\r\n");
-        const auto field = remaining.substr(0, end);
-        remaining.remove_prefix(end + 2);
-        const auto colon = field.find(':');
-        if (colon == 0 || colon == std::string_view::npos) return false;
-        const auto name = LowerAscii(field.substr(0, colon));
-        if (name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos) return false;
-        const auto value = Trim(field.substr(colon + 1));
-        for (const unsigned char c : value) if ((c < 32 && c != '\t') || c == 127) return false;
-        if (!request.headers.emplace(name, value).second) return false;
-    }
-    const auto length = request.Header("content-length");
-    return !request.headers.contains("transfer-encoding") && (length.empty() || length == "0");
+    return lan_files::ParseHead(header, request);
 }
 
 bool HasUpgradeToken(std::string_view value) {
@@ -114,7 +75,7 @@ std::string_view Asset(const unsigned char (&bytes)[Size]) {
 } // namespace
 
 std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::string_view authority,
-    std::stop_token stop, bool connection_approval, const LanTlsContext* tls_context) {
+    std::stop_token stop, bool connection_approval, const LanTlsContext* tls_context, LanBrowserFiles* files) {
     auto connection = std::unique_ptr<LanBrowserSocket>(new LanBrowserSocket(socket));
     if (tls_context) {
         connection->tls_ = std::make_unique<LanTlsSocket>(*tls_context, socket);
@@ -123,6 +84,21 @@ std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::st
     const auto tls = connection->tls_.get();
     HttpRequest request;
     if (!ReadRequest(socket, tls, request, stop) || request.Header("host") != authority) return {};
+    if (request.path == lan_files::route) {
+        const auto origin = request.Header("origin");
+        if (!tls || !files) Reply(socket, tls, "404 Not Found", "text/plain", {}, authority);
+        else if ((request.post || request.headers.contains("origin")) && origin != "https://" + std::string(authority)) {
+            Reply(socket, tls, "403 Forbidden", "text/plain", {}, authority);
+        } else if (request.post && request.Header("content-type") != "application/octet-stream") {
+            Reply(socket, tls, "415 Unsupported Media Type", "text/plain", {}, authority);
+        } else {
+            const auto length = request.post ? *lan_files::Length(request.Header("content-length")) : 0;
+            files->Serve(socket, *tls, request.post, request.Header("x-p2p-file-token"),
+                request.Header("x-p2p-file-name"), length, request.initial, stop);
+        }
+        if (tls) tls->Shutdown();
+        return {};
+    }
     if (request.path != "/signal") {
         if (request.path == "/") {
             const auto index = Asset(lan_index);

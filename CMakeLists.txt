@@ -17,6 +17,11 @@ if(P2PREMOTE_RELEASE_TOOLS_ONLY)
     return()
 endif()
 
+enable_testing()
+add_executable(lan_browser_file_test core/src/lan_browser_file_test.cpp)
+target_compile_features(lan_browser_file_test PRIVATE cxx_std_20)
+add_test(NAME lan_browser_file_test COMMAND lan_browser_file_test)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(GNUInstallDirs)
     option(P2PREMOTE_BUILD_LINUX_HOST "Build the Linux unattended host daemon" ON)
@@ -94,6 +99,7 @@ add_library(core STATIC
     core/src/signal_socket.cpp
     core/src/direct_signal.cpp
     core/src/lan_browser.cpp
+    core/src/lan_browser_files.cpp
     core/src/win_lan_trust.cpp
     core/src/desktop_input.cpp
     core/src/cursor_shape.cpp

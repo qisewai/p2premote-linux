@@ -1,0 +1,137 @@
+// Optional UI smoke: use Node, OpenSSL, and a separately installed Playwright/Chromium.
+// The loopback server fixtures only the host reply, not Windows filesystem or service behavior.
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const https = require("node:https");
+const os = require("node:os");
+const path = require("node:path");
+const { chromium } = require("playwright");
+const web = path.resolve(__dirname, "../signaling/cmd/minirtcsignal/web");
+const token = "a".repeat(64);
+
+async function main() {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "p2p-browser-smoke-"));
+    let browser, secure, plain, origin;
+    let observedUpload = false, holdUpload = false, uploadPaused, finishUpload, fixtureError;
+    const serve = async (request, response) => {
+        const url = new URL(request.url, origin);
+        if (url.pathname === "/api/lan-file") {
+            assert.equal(request.headers["x-p2p-file-token"], token);
+            assert.equal(decodeURIComponent(request.headers["x-p2p-file-name"]), "测试.txt");
+            if (request.method === "POST") {
+                assert.equal(request.headers.origin, origin);
+                assert.equal(request.headers["content-type"], "application/octet-stream");
+                assert.equal(request.headers["content-length"], "5");
+                const chunks = [];
+                for await (const chunk of request) chunks.push(chunk);
+                assert.equal(Buffer.concat(chunks).toString(), "hello");
+                observedUpload = true;
+                if (holdUpload) {
+                    await new Promise(resolve => { finishUpload = resolve; uploadPaused(); });
+                }
+                response.writeHead(201, {"content-length": "0"}).end();
+            } else {
+                assert.equal(request.method, "GET");
+                response.writeHead(200, {"content-type": "application/octet-stream", "content-length": "5"}).end("world");
+            }
+            return;
+        }
+        const names = {
+            "/": ["index.html", "text/html; charset=utf-8"],
+            "/viewer.js": ["viewer.js", "application/javascript; charset=utf-8"],
+            "/viewer.css": ["viewer.css", "text/css; charset=utf-8"],
+        };
+        if (!names[url.pathname]) return response.writeHead(404).end();
+        const [name, contentType] = names[url.pathname];
+        let body = fs.readFileSync(path.join(web, name), "utf8");
+        if (url.searchParams.has("account") && name === "index.html") {
+            body = body.replace("</head>", '<meta name="p2premote-account" content="1"></head>');
+        }
+        response.writeHead(200, {"content-type": contentType, "content-security-policy":
+            "default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'"}).end(body);
+    };
+    const handler = (req, res) => serve(req, res).catch(error => {
+        fixtureError = error;
+        res.writeHead(500).end();
+        uploadPaused?.();
+    });
+    const listen = server => new Promise((resolve, reject) => {
+        server.once("error", reject).listen(0, "127.0.0.1", () => resolve(server.address().port));
+    });
+    try {
+        const key = path.join(temp, "key.pem"), cert = path.join(temp, "cert.pem");
+        execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+            "-subj", "/CN=127.0.0.1", "-keyout", key, "-out", cert], {stdio: "ignore"});
+        secure = https.createServer({key: fs.readFileSync(key), cert: fs.readFileSync(cert)}, handler);
+        plain = http.createServer(handler);
+        origin = `https://127.0.0.1:${await listen(secure)}`;
+        const plainOrigin = `http://127.0.0.1:${await listen(plain)}`;
+        browser = await chromium.launch({executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined});
+        const page = await browser.newPage({ignoreHTTPSErrors: true});
+        page.setDefaultTimeout(8000);
+        // Supply the same accepted message the authorized WSS connection would
+        // send, without replacing the real browser HTTP requests with interception.
+        const authorize = () => page.evaluate(async grant => {
+            active = {
+                socket: {readyState: WebSocket.CLOSED, close() {}},
+                peer: {close() {}},
+                hostProof: "test-proof", authorizedIce: true, mediaStarted: true,
+            };
+            await receiveSignal(active, {type: "accepted", payload: "control", hmac: "test-proof", file_token: grant});
+            sessionTools.hidden = false;
+        }, token);
+        await page.goto(origin);
+        assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
+        await authorize();
+        await page.locator("#control-center").click();
+        await page.locator("#lan-file-controls summary").click();
+        await page.locator("#lan-upload-file").setInputFiles({
+            name: "测试.txt", mimeType: "text/plain", buffer: Buffer.from("hello"),
+        });
+        await page.locator("#lan-upload").click();
+        await page.getByText("已保存到被控端。").waitFor();
+        assert.equal(observedUpload, true);
+
+        await page.locator("#lan-download-name").fill("测试.txt");
+        await page.locator("#lan-download").click();
+        await page.getByText("下载完成，点「保存到本机」。").waitFor();
+        const saved = page.waitForEvent("download", {timeout: 8000});
+        await page.locator("#lan-download-save").click();
+        const download = await saved;
+        assert.equal(download.suggestedFilename(), "测试.txt");
+        assert.equal(fs.readFileSync(await download.path(), "utf8"), "world");
+
+        holdUpload = true;
+        const paused = new Promise(resolve => { uploadPaused = resolve; });
+        await page.locator("#lan-upload").click();
+        await paused;
+        if (fixtureError) throw fixtureError;
+        assert.notEqual(await page.locator("#lan-transfer-status").textContent(), "已保存到被控端。");
+        await page.locator("#disconnect").click();
+        assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
+        assert.equal(await page.evaluate(() => active === undefined), true);
+        finishUpload();
+
+        for (const address of [plainOrigin, origin + "/?account=1"]) {
+            await page.goto(address);
+            await authorize();
+            assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
+        }
+        console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS and account-scope checks");
+    } catch (error) {
+        throw fixtureError || error;
+    } finally {
+        finishUpload?.();
+        try { await browser?.close(); } finally {
+            secure?.closeAllConnections();
+            plain?.closeAllConnections();
+            secure?.close();
+            plain?.close();
+            fs.rmSync(temp, {recursive: true, force: true});
+        }
+    }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });

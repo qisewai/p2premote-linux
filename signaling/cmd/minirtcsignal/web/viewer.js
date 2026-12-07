@@ -28,6 +28,7 @@ const disconnect = document.querySelector("#disconnect");
 const network = document.querySelector("#network");
 const showConnectionInfo = document.querySelector("#show-connection-info");
 const status = document.querySelector("#status");
+const lanFileControls = document.querySelector("#lan-file-controls");
 const accountHosted = document.querySelector('meta[name="p2premote-account"]')?.content === "1";
 const serviceHosted = accountHosted || typeof lanAccessProof === "function";
 const connectionApproval = document.querySelector('meta[name="p2premote-lan-approval"]')?.content === "trust";
@@ -112,6 +113,7 @@ function stop(session, reason) {
     if (!session || active !== session) return;
     sendInput(input.reset);
     session.clipboard?.close();
+    resetLanFiles(session);
     session.code = "";
     session.save = undefined;
     active = undefined;
@@ -142,6 +144,130 @@ function stop(session, reason) {
     status.textContent = reason;
     if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
 }
+
+const maxLanFile = 32 * 1024 * 1024;
+const lanUploadFile = document.querySelector("#lan-upload-file");
+const lanDownloadName = document.querySelector("#lan-download-name");
+const lanUpload = document.querySelector("#lan-upload");
+const lanDownload = document.querySelector("#lan-download");
+const lanTransferCancel = document.querySelector("#lan-transfer-cancel");
+const lanTransferStatus = document.querySelector("#lan-transfer-status");
+const lanDownloadSave = document.querySelector("#lan-download-save");
+
+function lanFileBusy(busy) {
+    lanUpload.disabled = lanDownload.disabled = busy;
+    lanTransferCancel.disabled = !busy;
+}
+
+function clearLanDownload(session) {
+    if (session.downloadUrl) URL.revokeObjectURL(session.downloadUrl);
+    session.downloadUrl = undefined;
+    lanDownloadSave.removeAttribute("href");
+    lanDownloadSave.hidden = true;
+}
+
+function resetLanFiles(session) {
+    if (!lanFileControls) return;
+    const transfer = session.transfer;
+    session.transfer = undefined;
+    session.fileToken = undefined;
+    transfer?.abort();
+    clearLanDownload(session);
+    lanFileControls.hidden = true;
+    lanFileControls.open = false;
+    lanUploadFile.value = "";
+    lanDownloadName.value = "";
+    lanTransferStatus.textContent = "";
+    lanFileBusy(false);
+}
+
+function lanTransfer(session, upload, name, file) {
+    if (!session?.fileToken || !session.mediaStarted || session.transfer) return;
+    if (!name || name === "." || name === ".." || /^[ ]|[ .]$/.test(name) ||
+        /[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 240) {
+        lanTransferStatus.textContent = "请输入有效的单个文件名，不要带路径。";
+        return;
+    }
+    if (file && file.size > maxLanFile) {
+        lanTransferStatus.textContent = "单个文件不能超过 32 MiB。";
+        return;
+    }
+    clearLanDownload(session);
+    const request = new XMLHttpRequest();
+    request.open(upload ? "POST" : "GET", "/api/lan-file");
+    request.setRequestHeader("X-P2P-File-Token", session.fileToken);
+    request.setRequestHeader("X-P2P-File-Name", encodeURIComponent(name));
+    if (upload) request.setRequestHeader("Content-Type", "application/octet-stream");
+    else request.responseType = "blob";
+    request.timeout = 95000;
+    session.transfer = request;
+    lanFileBusy(true);
+    lanTransferStatus.textContent = upload ? "正在上传…" : "正在读取被控端文件…";
+    const current = () => active === session && session.transfer === request;
+    const finish = message => {
+        if (!current()) return;
+        session.transfer = undefined;
+        lanFileBusy(false);
+        lanTransferStatus.textContent = message;
+    };
+    const progress = event => {
+        if (!current() || !event.lengthComputable) return;
+        if (upload && event.loaded >= event.total) lanTransferStatus.textContent = "已发送，正在等待被控端保存确认…";
+        else if (event.total) lanTransferStatus.textContent =
+            `${upload ? "上传" : "下载"} ${Math.floor(100 * event.loaded / event.total)}%`;
+    };
+    if (upload) {
+        request.upload.addEventListener("progress", progress);
+        request.upload.addEventListener("load", () => {
+            if (current()) lanTransferStatus.textContent = "已发送，正在等待被控端保存确认…";
+        });
+    } else {
+        request.addEventListener("progress", event => {
+            if (event.loaded > maxLanFile) {
+                finish("单个文件不能超过 32 MiB。");
+                request.abort();
+            } else progress(event);
+        });
+    }
+    request.addEventListener("load", () => {
+        if (!current()) return;
+        if (upload && request.status === 201) return finish("已保存到被控端。");
+        if (!upload && request.status === 200 && request.response?.size <= maxLanFile &&
+            request.response.size === Number((request.getResponseHeader("Content-Length") ?? -1))) {
+            session.downloadUrl = URL.createObjectURL(request.response);
+            lanDownloadSave.href = session.downloadUrl;
+            lanDownloadSave.download = name;
+            lanDownloadSave.hidden = false;
+            return finish("下载完成，点「保存到本机」。");
+        }
+        const errors = {
+            400: "文件名或请求格式无效。",
+            403: "文件授权已失效，请确认被控端已解锁，必要时重新连接。",
+            404: "被控端共享目录里没有这个文件，或该文件不允许下载。",
+            409: upload ? "同名文件已存在，或另一个传输正在进行。" : "另一个传输正在进行。",
+            412: "请在被控端创建说明中的共享目录。",
+            413: "文件超过 32 MiB，或本次会话已达到上传额度。",
+        };
+        finish(errors[request.status] ?? "传输未完成。");
+    });
+    request.addEventListener("abort", () => finish(upload
+        ? "已取消等待；如果文件已发完，请在被控端确认是否已保存。"
+        : "已取消下载。"));
+    request.addEventListener("timeout", () => finish("传输超时，未收到完成确认。"));
+    request.addEventListener("error", () => finish("连接中断，未收到完成确认。"));
+    try {
+        request.send(file ?? null);
+    } catch {
+        finish("无法启动文件传输。");
+    }
+}
+lanUpload?.addEventListener("click", () => {
+    const file = lanUploadFile.files[0];
+    if (file) lanTransfer(active, true, file.name, file);
+    else lanTransferStatus.textContent = "请先选择一个文件。";
+});
+lanDownload?.addEventListener("click", () => lanTransfer(active, false, lanDownloadName.value));
+lanTransferCancel?.addEventListener("click", () => active?.transfer?.abort());
 
 function setToolbarExpanded(expanded) {
     const label = expanded ? "收起工具栏" : "展开工具栏";
@@ -723,6 +849,11 @@ async function receiveSignal(session, message) {
         session.waitingForApproval = false;
         session.accepted = true;
         session.viewOnly = message.payload === "view";
+        if (lanFileControls && !accountHosted && !session.viewOnly && location.protocol === "https:" &&
+            typeof message.file_token === "string" && /^[a-f0-9]{64}$/.test(message.file_token)) {
+            session.fileToken = message.file_token;
+            lanFileControls.hidden = false;
+        }
         session.hostProof = "";
         status.textContent = "正在连接被控端…";
         clearTimeout(session.timeout);

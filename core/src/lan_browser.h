@@ -13,12 +13,14 @@
 
 namespace p2premote {
 
+class LanBrowserFiles;
+
 // The LAN listener owns the TCP socket. This object drives the system WebSocket
 // protocol component for the lifetime of an upgraded browser connection.
 class LanBrowserSocket final {
 public:
     static std::unique_ptr<LanBrowserSocket> Serve(SOCKET socket, std::string_view authority,
-        std::stop_token stop, bool connection_approval = false, const LanTlsContext* tls = nullptr);
+        std::stop_token stop, bool connection_approval = false, const LanTlsContext* tls = nullptr, LanBrowserFiles* files = nullptr);
     ~LanBrowserSocket();
     bool Send(const winrt::Windows::Data::Json::JsonObject& message);
     bool ReadAuth(winrt::Windows::Data::Json::JsonObject& message, std::stop_token stop);

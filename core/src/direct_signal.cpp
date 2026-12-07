@@ -3,6 +3,7 @@
 #include "direct_signal.h"
 #include <p2premote/lan_device.h>
 #include "lan_browser.h"
+#include "lan_browser_files.h"
 #include "lan_socket_io.h"
 #include "win_lan_trust.h"
 #include "winrt_apartment.h"
@@ -548,6 +549,10 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     std::string active_id, active_owner;
     bool active_remembered{}, active_approved{};
     std::string active_host_mac, active_identity_mac;
+    std::string file_owner;
+    LanBrowserFiles browser_files;
+    std::stop_callback revoke_on_stop(stop, [&] { browser_files.Revoke(); });
+    ULONGLONG next_file_owner_check{};
     bool browser_accepted{};
     bool browser_joined{};
     ULONGLONG next_beacon = 0;
@@ -567,7 +572,12 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     std::future<Admission> pending_admission;
     std::jthread admission_worker;
 
+    const auto revoke_files = [&] {
+        browser_files.Revoke();
+        file_owner.clear();
+    };
     const auto reset_client = [&] {
+        revoke_files();
         browser_client.reset();
         client_tls.reset();
         client_sock.Reset();
@@ -586,6 +596,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         return SendJsonFrame(client_sock.Get(), message);
     };
     const auto close_peer = [&](std::string reason, bool notify_viewer = false) {
+        revoke_files();
         if (preserve_listener) {
             // Block old input before publishing the handoff and before waiting for the viewer's socket.
             events_->CloseDesktopInput();
@@ -632,31 +643,23 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         }
         return candidate;
     };
-    const auto accept_client = [&](SOCKET listener, bool web) {
-        sockaddr_in peer_addr{};
-        int peer_len = sizeof(peer_addr);
-        SocketHandle incoming(accept(listener, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len));
-        if (!incoming || !SetNonBlocking(incoming.Get(), true)) return;
-        BOOL nodelay = TRUE;
-        setsockopt(incoming.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        std::string authority;
-        if (web || trust) {
-            sockaddr_in local{};
-            int local_len = sizeof(local);
-            if (getsockname(incoming.Get(), reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
-                !SameLan(local, peer_addr)) return;
-            authority = FormatPeerIp(local) + ":" + std::to_string(ntohs(local.sin_port));
-        }
+    // TLS, HTTP asset reads and file I/O run outside the signal loop. An upgraded
+    // socket is handed back exactly once; all other requests end on the worker.
+    struct BrowserAdmission {
+        SocketHandle socket;
         std::unique_ptr<LanBrowserSocket> browser;
-        if (web) {
-            browser = LanBrowserSocket::Serve(incoming.Get(), authority, stop, static_cast<bool>(trust),
-                browser_tls ? &*browser_tls : nullptr);
-            if (!browser) return;
-        }
+        std::string peer_ip;
+    };
+    struct BrowserWorker {
+        std::future<BrowserAdmission> completion;
+        std::jthread thread;
+    };
+    std::array<BrowserWorker, 12> web_workers;
+    const auto admit_client = [&](SocketHandle incoming, std::unique_ptr<LanBrowserSocket> browser,
+                                  std::string peer_ip) {
         const auto send = [&](const JsonObject& message) {
             return browser ? browser->Send(message) : SendJsonFrame(incoming.Get(), message);
         };
-        const auto peer_ip = FormatPeerIp(peer_addr);
         const auto now = GetTickCount64();
         if (failures.size() >= 256 && !failures.contains(peer_ip)) return;
         auto& failure = failures[peer_ip];
@@ -743,6 +746,42 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         }
     };
 
+    const auto accept_client = [&](SOCKET listener, bool web) {
+        sockaddr_in peer_addr{};
+        int peer_len = sizeof(peer_addr);
+        SocketHandle incoming(accept(listener, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len));
+        if (stop.stop_requested() || !incoming || !SetNonBlocking(incoming.Get(), true)) return;
+        BOOL nodelay = TRUE;
+        setsockopt(incoming.Get(), IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        std::string authority;
+        if (web || trust) {
+            sockaddr_in local{};
+            int local_len = sizeof(local);
+            if (getsockname(incoming.Get(), reinterpret_cast<sockaddr*>(&local), &local_len) != 0 ||
+                !SameLan(local, peer_addr)) return;
+            authority = FormatPeerIp(local) + ":" + std::to_string(ntohs(local.sin_port));
+        }
+        auto peer_ip = FormatPeerIp(peer_addr);
+        if (!web) return admit_client(std::move(incoming), {}, std::move(peer_ip));
+        const auto available = std::ranges::find_if(web_workers, [](const auto& job) { return !job.completion.valid(); });
+        if (available == web_workers.end()) return;
+        std::promise<BrowserAdmission> output;
+        auto completion = output.get_future();
+        available->thread = std::jthread([&, incoming = std::move(incoming), authority = std::move(authority),
+            peer_ip = std::move(peer_ip), output = std::move(output)](std::stop_token cancel) mutable {
+            try {
+                const WinrtApartment apartment;
+                auto browser = LanBrowserSocket::Serve(incoming.Get(), authority, cancel, static_cast<bool>(trust),
+                    browser_tls ? &*browser_tls : nullptr, &browser_files);
+                if (browser) {
+                    output.set_value({std::move(incoming), std::move(browser), std::move(peer_ip)});
+                    return;
+                }
+            } catch (...) {}
+            output.set_value(BrowserAdmission{});
+        });
+        available->completion = std::move(completion);
+    };
     const auto valid_grant = [&](const LanViewerAuthorization& authorization, bool browser) {
         return authorization.decision != LanTrustDecision::deny && trust->Owner().id == authorization.owner_id &&
             (authorization.decision != LanTrustDecision::remember || trust->IsTrusted(authorization.peer_id, authorization.owner_id, browser));
@@ -800,6 +839,17 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             SendUdpBroadcasts(udp_sock.Get(), discovery_port, payload, false);
         }
 
+        if (!file_owner.empty()) {
+            if (end_session_.load()) revoke_files();
+            else if (now >= next_file_owner_check) {
+                next_file_owner_check = now + 250;
+                try {
+                    if (LanBrowserFileOwner() != file_owner) revoke_files();
+                } catch (...) {
+                    revoke_files();
+                }
+            }
+        }
         bool owner_changed{};
         if (client_sock && !active_owner.empty() && now >= next_owner_check) {
             next_owner_check = now + 250;
@@ -824,6 +874,19 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     obj.SetNamedValue(L"hmac", JsonValue::CreateStringValue(winrt::to_hstring(active_host_mac)));
                     if (!active_identity_mac.empty()) obj.SetNamedValue(L"host_id_hmac",
                         JsonValue::CreateStringValue(winrt::to_hstring(active_identity_mac)));
+                    if (browser_client && browser_tls && payload == "control" && !active_approved && !end_session_.load()) {
+                        try {
+                            file_owner = LanBrowserFileOwner();
+                            if (!file_owner.empty() && (active_owner.empty() || file_owner.ends_with(":" + active_owner))) {
+                                const auto token = RandomHex(32);
+                                browser_files.Grant(token, file_owner);
+                                if (stop.stop_requested() || end_session_.load()) revoke_files();
+                                else obj.SetNamedValue(L"file_token", JsonValue::CreateStringValue(winrt::to_hstring(token)));
+                            } else file_owner.clear();
+                        } catch (...) {
+                            revoke_files(); // File sharing is optional; don't break the media handshake.
+                        }
+                    }
                     ok = client_tls && !browser_client ? SendLanFrame(*client_tls, payload, stop) : send_client(obj);
                     active_approved = ok;
                     browser_accepted = ok && static_cast<bool>(browser_client);
@@ -916,10 +979,20 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                 }
             }
         }
+        for (auto& job : web_workers) {
+            if (!job.completion.valid() || job.completion.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+            auto admission = job.completion.get();
+            job.thread.join();
+            if (admission.browser && !stop.stop_requested()) {
+                admit_client(std::move(admission.socket), std::move(admission.browser), std::move(admission.peer_ip));
+            }
+        }
         if (fds[0].revents & POLLIN) accept_client(listen_sock.Get(), false);
         if (browser_idx >= 0 && (fds[browser_idx].revents & POLLIN)) accept_client(browser_listener.Get(), true);
     }
 
+    revoke_files();
+    for (auto& job : web_workers) job.thread.request_stop();
     if (client_sock && end_session_.load()) {
         send_client(TypedMessage("ended", "Host 已结束会话"));
     }

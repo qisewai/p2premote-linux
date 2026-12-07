@@ -269,8 +269,8 @@ form button:enabled:hover { background: #b6d2ff; }
 }
 .connection-info-option input { margin: 0; accent-color: #a0c4fc; }
 
-#clipboard-controls { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--toolbar-border); }
-#clipboard-controls summary { cursor: pointer; }
+#clipboard-controls, #lan-file-controls { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--toolbar-border); }
+#clipboard-controls summary, #lan-file-controls summary { cursor: pointer; }
 #clipboard-text {
     display: block;
     box-sizing: border-box;
@@ -305,3 +305,9 @@ form button:enabled:hover { background: #b6d2ff; }
 
 :focus-visible { outline: 2px solid #a0c4fc; outline-offset: -2px; }
 #status:empty, #quality-status:empty, #clipboard-status:empty, #clipboard-notice:empty, [hidden] { display: none !important; }
+
+#lan-file-controls p { color: #cbd5e4; font-size: 12px; overflow-wrap: anywhere; }
+#lan-file-controls label { display: block; margin: 8px 0 4px; font-size: 13px; }
+#lan-file-controls input { max-width: 100%; }
+#lan-download-name { box-sizing: border-box; width: 100%; }
+#lan-download-save { color: #a0c4fc; }

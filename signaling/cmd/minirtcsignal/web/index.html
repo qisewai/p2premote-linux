@@ -67,6 +67,22 @@
                     <input id="show-connection-info" type="checkbox" aria-controls="network" checked>
                     显示连接信息
                 </label>
+                <details id="lan-file-controls" hidden>
+                    <summary>局域网文件</summary>
+                    <p>被控端需手动创建 <code>%LOCALAPPDATA%\P2P Remote\LAN Share</code>。只传该目录内的单个文件，每个最多 32 MiB，不覆盖同名文件。</p>
+                    <label for="lan-upload-file">上传到被控端</label>
+                    <input id="lan-upload-file" type="file">
+                    <div class="clipboard-actions"><button id="lan-upload" type="button">上传</button></div>
+                    <label for="lan-download-name">下载被控端文件</label>
+                    <input id="lan-download-name" maxlength="240" type="text" autocomplete="off" spellcheck="false"
+                           placeholder="输入文件名（含扩展名）">
+                    <div class="clipboard-actions">
+                        <button id="lan-download" type="button">下载</button>
+                        <button id="lan-transfer-cancel" type="button" disabled>取消传输</button>
+                    </div>
+                    <p id="lan-transfer-status" role="status"></p>
+                    <a id="lan-download-save" hidden>保存到本机</a>
+                </details>
                 <details id="clipboard-controls" hidden>
                     <summary>剪贴板</summary>
                     <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"
