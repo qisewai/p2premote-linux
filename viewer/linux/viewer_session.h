@@ -52,7 +52,9 @@ public:
     ViewerSession();
     ~ViewerSession() override;
 
-    void open(const QString& host, quint16 port, const QString& code);
+    void open(const QString& host, quint16 port, const QString& code, std::string expected_id = {});
+    const std::string& lanDeviceId() const { return lan_device_id_; }
+    const std::string& lanDeviceName() const { return lan_device_name_; }
     void openCloud(CloudConnection connection, const QString& device, bool diagnostics);
     void close();
     const std::string& lanPairingCode() const { return lan_pairing_code_; }
@@ -155,7 +157,8 @@ private:
     QTimer ws_ping_timer_;
     QByteArray incoming_;
     QByteArray key_;
-    QByteArray expected_host_mac_;
+    QByteArray expected_host_mac_, expected_identity_mac_;
+    std::string expected_lan_id_, pending_lan_id_, pending_lan_name_, lan_device_id_, lan_device_name_;
     QString lan_host_;
     quint16 lan_port_{};
     QByteArray lan_key_;

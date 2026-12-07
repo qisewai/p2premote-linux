@@ -99,6 +99,9 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     QString cloud_state;
     const auto fields = unit->status.split(u' ');
     const bool machine = fields.contains(QStringLiteral("machine=1"));
+    for (const auto& field : fields) {
+        if (field.startsWith(QStringLiteral("lan_id="))) info.lan_device_id = field.mid(7);
+    }
     if (fields.size() >= 3 && fields[0] == QStringLiteral("p2premote") &&
         fields[1].startsWith(QStringLiteral("lan=")) && fields[2].startsWith(QStringLiteral("cloud="))) {
         const auto lan_parts = fields[1].mid(4).split(u':');
@@ -279,18 +282,23 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
     case HostConfigUpdate::lan:
         command = enabled ? QStringLiteral("--enable-service") : QStringLiteral("--disable-service");
         if (enabled) {
-            payload = QByteArray::number(config.lan_port) + '\n' + config.lan_access_code.toUtf8() + '\n';
+            payload = QByteArray::number(config.lan_port) + '\n' + config.connection_code.toUtf8() + '\n' +
+                QByteArray::number(config.connection_code_expires_at) + '\n';
         }
         break;
     case HostConfigUpdate::cloud:
         command = enabled ? QStringLiteral("--enable-cloud-service") : QStringLiteral("--disable-cloud-service");
         if (enabled) payload = cloudCredentials(config);
         break;
+    case HostConfigUpdate::connection_code:
+        command = QStringLiteral("--set-connection-code");
+        payload = config.connection_code.toUtf8() + '\n' + QByteArray::number(config.connection_code_expires_at) + '\n';
+        break;
     case HostConfigUpdate::machine:
         command = enabled ? QStringLiteral("--enable-machine-service") : QStringLiteral("--disable-machine-service");
         if (enabled) {
             payload = QJsonDocument(QJsonObject{{"server", config.machine_server},
-                {"accessCode", config.machine_code}, {"codeExpiresAt", config.machine_code_expires_at},
+                {"accessCode", config.connection_code}, {"codeExpiresAt", config.connection_code_expires_at},
                 {"relayOnly", config.machine_relay_only}}).toJson(QJsonDocument::Compact);
         }
         break;

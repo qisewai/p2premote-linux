@@ -744,6 +744,10 @@ QPushButton#sidebarIconBtn:hover {
     background: %SURF_HOVER%;
     color: %TEXT%;
 }
+QPushButton#sidebarIconBtn:disabled {
+    color: %BORDER_STRONG%;
+    background: transparent;
+}
 QListWidget#sidebarList {
     background: transparent;
     border: 0;
@@ -870,9 +874,9 @@ QLabel#ipDisplay {
 QLabel#codeDisplay {
     color: %TEXT%;
     font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 23px;
+    font-size: 20px;
     font-weight: 700;
-    letter-spacing: 3px;
+    letter-spacing: 1.5px;
 }
 QLabel#summaryValue {
     color: %TEXT%;
@@ -907,20 +911,6 @@ QPushButton#heroStripBtn:hover {
 QPushButton#heroStripBtn:disabled {
     color: %TEXT_MUTED%;
     background: transparent;
-}
-QPushButton#quickAddTile {
-    background: %SURFACE%;
-    color: %TEXT_SEC%;
-    border: 1px dashed %BORDER_STRONG%;
-    border-radius: 12px;
-    padding: 18px 24px;
-    min-height: 68px;
-    font-size: %FONT_SM%px;
-}
-QPushButton#quickAddTile:hover {
-    background: %SURF_HOVER%;
-    border-color: %ACCENT%;
-    color: %TEXT%;
 }
 QLabel#codeBadge {
     background: %SURFACE%;

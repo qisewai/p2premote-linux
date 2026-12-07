@@ -2,6 +2,14 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.7.0
+
+- Unify the host connection code across LAN native, LAN browser, and public machine-number access, with 24-hour rotating or fixed codes.
+- Persist a stable 128-bit LAN device identity and display its nine-digit LAN number; save offline LAN favorites with optional system-keychain code storage and automatic address updates on rediscovery.
+- Redesign the main Qt window into a clean Master-Detail layout: flatten both encrypted cloud devices ("我的设备") and offline LAN favorites ("局域网收藏") in the left sidebar, and unify the right detail stage for connecting, file transfer, port forwarding, editing, and removing devices.
+- Remove duplicate panels and redundant status cards from the main window, and fix the remote desktop viewer on Windows so it uses pure custom frameless chrome without a native double title bar while preserving edge resize handles.
+- Require public sign-in with an encrypted cross-platform address book and prefer direct ICE candidates before nominating relay in web sessions.
+
 ## 0.6.1
 
 - Connect over the internet without signing in on Windows and Linux. Hosts receive a persistent nine-digit machine number and can use a 24-hour or fixed connection code.

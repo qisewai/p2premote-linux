@@ -1,5 +1,6 @@
 #include "port_forward_policy.h"
 #include "viewer_session.h"
+#include <p2premote/lan_device.h>
 #include <p2premote/machine_auth.h>
 #include "audio.h"
 
@@ -231,7 +232,10 @@ std::filesystem::path lanViewerIdentityDirectory() {
     return std::filesystem::path(path.toStdString()) / "lan-viewer";
 }
 
-void ViewerSession::open(const QString& host, quint16 port, const QString& code) {
+void ViewerSession::open(const QString& host, quint16 port, const QString& code, std::string expected_id) {
+    expected_lan_id_ = std::move(expected_id);
+    lan_device_id_.clear();
+    lan_device_name_.clear();
     if (isOpen()) close();
     else clearReconnect();
     if (!api_) {
@@ -239,8 +243,8 @@ void ViewerSession::open(const QString& host, quint16 port, const QString& code)
         return;
     }
     const auto address = host.trimmed();
-    if (address.isEmpty() || !port || (!code.isEmpty() && (code.size() < 6 || code.size() > 32))) {
-        stop(QStringLiteral("请输入有效的被控端地址。独立测试主机的验证码为 6 至 32 位。"));
+    if (address.isEmpty() || !port || (!code.isEmpty() && (code.size() < 6 || code.size() > 64))) {
+        stop(QStringLiteral("请输入有效的被控端地址。独立测试主机的验证码为 6 至 64 位。"));
         return;
     }
 
@@ -406,6 +410,9 @@ void ViewerSession::teardownTransport() {
     key_.fill('\0');
     key_.clear();
     expected_host_mac_.clear();
+    expected_identity_mac_.clear();
+    pending_lan_id_.clear();
+    pending_lan_name_.clear();
     control_allowed_ = false;
     transport_ready_ = false;
     diagnostics_ = false;
@@ -618,6 +625,15 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
         const auto viewer_nonce = random.toHex();
         const auto host = host_nonce.toStdString();
         const auto viewer = viewer_nonce.toStdString();
+        pending_lan_id_ = message.value("host_id").toString().toStdString();
+        pending_lan_name_ = message.value("host_name").toString().left(256).toStdString();
+        if ((!pending_lan_id_.empty() && !p2premote::ValidLanHostId(pending_lan_id_)) ||
+            (!expected_lan_id_.empty() && pending_lan_id_ != expected_lan_id_)) {
+            stop(QStringLiteral("目标地址上的设备与收藏设备不一致。"));
+            return;
+        }
+        if (!pending_lan_id_.empty()) expected_identity_mac_ = authenticationMac(key_,
+            QByteArray::fromStdString(p2premote::LanHostIdentityProof(host, viewer, pending_lan_id_)));
         const auto role = !reconnect_ && message.value("code_takeover").toBool()
             ? LanProofRole::viewer_takeover : LanProofRole::viewer;
         const auto proof = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, role)));
@@ -638,6 +654,17 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
             return;
         }
         expected_host_mac_.clear();
+        if (!pending_lan_id_.empty()) {
+            const auto identity_mac = message.value("host_id_hmac").toString().toLatin1();
+            if (identity_mac.size() != expected_identity_mac_.size() ||
+                CRYPTO_memcmp(identity_mac.data(), expected_identity_mac_.data(), identity_mac.size())) {
+                stop(QStringLiteral("被控端设备标识校验失败。"));
+                return;
+            }
+            lan_device_id_ = std::exchange(pending_lan_id_, {});
+            lan_device_name_ = std::exchange(pending_lan_name_, {});
+            expected_identity_mac_.clear();
+        }
         accept(payload);
         return;
     }

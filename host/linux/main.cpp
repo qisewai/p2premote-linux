@@ -2,6 +2,8 @@
 #include "cloud_host.h"
 #include "desktop_audio.h"
 #include "service_support.h"
+#include <p2premote/lan_device.h>
+#include <p2premote/session_policy.h>
 #include "backend_factory.h"
 #include "virtual_desktop.h"
 #if P2PREMOTE_LINUX_HOST_KMS
@@ -35,7 +37,7 @@ std::string DefaultHostname() {
 
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage: " << argv0
-              << " --code <6-32 chars> [--port 27887] [--fps " << p2premote::linux_host::kDefaultHostFps
+              << " --code <6-64 chars> [--port 27887] [--fps " << p2premote::linux_host::kDefaultHostFps
               << "] [--max-height 1080] [--name <hostname>] [--backend=auto|x11|wayland|kms|virtual|x11-virtual|wayland-virtual] [--probe]\n"
               << "  Independent desktop profiles: --virtual-desktop=auto|ubuntu|ukui|xfce|plasma\n"
               << "  Environment fallback: P2PREMOTE_ACCESS_CODE\n";
@@ -60,6 +62,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--disable-port-forward") return SetServicePortForward(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-hardware-encoding") return SetServiceHardwareEncoding(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-hardware-encoding") return SetServiceHardwareEncoding(false);
+    if (argc == 2 && std::string_view(argv[1]) == "--set-connection-code") return ManageConnectionCode();
     if (argc == 2 && std::string_view(argv[1]) == "--enable-service") return ManageHostService(true);
     if (argc == 2 && std::string_view(argv[1]) == "--disable-service") return ManageHostService(false);
     if (argc == 2 && std::string_view(argv[1]) == "--enable-cloud-service") {
@@ -180,8 +183,8 @@ int main(int argc, char** argv) {
         }
         return RunSystemService(argc, argv, std::move(cfg));
     }
-    if (cfg.access_code.size() < 6 || cfg.access_code.size() > 32) {
-        std::cerr << "Error: --code (or P2PREMOTE_ACCESS_CODE) must be 6 to 32 characters.\n";
+    if (!p2premote::ValidLanAccessCode(cfg.access_code)) {
+        std::cerr << "Error: --code (or P2PREMOTE_ACCESS_CODE) must be 6 to 64 characters.\n";
         PrintUsage(argv[0]);
         return 2;
     }
@@ -200,6 +203,16 @@ int main(int argc, char** argv) {
 
     if (IsVirtualBackend(cfg.backend)) {
         return RunVirtualDesktop(argc, argv, std::move(cfg), virtual_profile, virtual_control);
+    }
+    try {
+        if (const auto* state = std::getenv("XDG_STATE_HOME"); state && *state && std::filesystem::path(state).is_absolute()) {
+            cfg.lan_host_id = p2premote::LoadLanHostId(std::filesystem::path(state) / "p2premote");
+        } else if (const auto* home = std::getenv("HOME"); home && *home) {
+            cfg.lan_host_id = p2premote::LoadLanHostId(std::filesystem::path(home) / ".local/state/p2premote");
+        }
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
     }
     auto desktop = CreateDesktopSession(cfg.backend, cfg.fps);
     if (!desktop) {

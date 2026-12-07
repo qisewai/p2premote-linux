@@ -43,6 +43,7 @@ esac
     setup = """
         mount -t tmpfs tmpfs /etc
         mount -t tmpfs tmpfs /run
+        mount -t tmpfs tmpfs /var/lib
         mkdir -p /run/lock /etc/systemd/system
         mount --bind "$1" /usr/bin/systemctl
         ip link set lo up

@@ -7,6 +7,7 @@
 #include <QWidget>
 #include <windowsx.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -45,6 +46,31 @@ public:
         QMetaObject::invokeMethod(widget, [widget] {
             if (widget->fullscreen_) widget->fullscreen_();
         }, Qt::QueuedConnection);
+    }
+
+protected:
+    bool nativeEvent(const QByteArray& type, void* message, qintptr* result) override {
+        if (type == "windows_generic_MSG") {
+            const auto* msg = static_cast<const MSG*>(message);
+            if (msg->message == WM_NCHITTEST) {
+                const auto* top = window();
+                if (top && !top->isMaximized() && !top->isFullScreen()) {
+                    const auto root = reinterpret_cast<HWND>(top->winId());
+                    RECT rect{};
+                    if (root && GetWindowRect(root, &rect)) {
+                        const int margin = std::max(4, static_cast<int>(6 * top->devicePixelRatioF()));
+                        const int x = GET_X_LPARAM(msg->lParam);
+                        const int y = GET_Y_LPARAM(msg->lParam);
+                        if (x < rect.left + margin || x >= rect.right - margin
+                            || y < rect.top + margin || y >= rect.bottom - margin) {
+                            *result = HTTRANSPARENT;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return QWidget::nativeEvent(type, message, result);
     }
 
 private:

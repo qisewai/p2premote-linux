@@ -36,6 +36,9 @@ struct ConnectionOptions {
     std::wstring lan_host;
     std::uint16_t lan_port{27887};
     std::wstring lan_access_code;
+    std::int64_t lan_code_expires_at{};
+    std::filesystem::path lan_identity_directory;
+    std::string expected_lan_id;
     bool video_cursor{};
 };
 

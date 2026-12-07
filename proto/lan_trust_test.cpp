@@ -1,3 +1,4 @@
+#include <p2premote/lan_device.h>
 #include <p2premote/lan_trust.h>
 #include <p2premote/lan_trust_client.h>
 #include <p2premote/machine_auth.h>
@@ -236,7 +237,16 @@ int main() {
 #endif
     const auto directory = std::filesystem::temp_directory_path() / ("p2premote-trust-" + LanRandomId());
     int status{};
-    try { TestTrust(directory); TestMachineAuth(directory); }
+    try {
+        const auto id = LoadLanHostId(directory / "lan-host");
+        Require(ValidLanHostId(id) && id == LoadLanHostId(directory / "lan-host"),
+            "LAN host identity changed when reopened");
+        Require(id != LoadLanHostId(directory / "another-installation"), "LAN installations shared an identity");
+        Require(LanHostNumber("89abcdef0123456789abcdef01234567") == "746199715",
+            "LAN number must use the same SHA-256 bytes and byte order on every platform");
+        TestTrust(directory);
+        TestMachineAuth(directory);
+    }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; status = 1; }
     std::error_code unused;
     std::filesystem::remove_all(directory, unused);

@@ -3,6 +3,7 @@
 
 #include "desktop_target.h"
 #include "lan_signal_server.h"
+#include <p2premote/lan_device.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -398,10 +399,11 @@ std::string RelayMiniRtcJson(std::string_view payload, bool from_host) {
 }
 
 LanSignalServer::LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
-    Callbacks callbacks, std::uint16_t discovery_port, bool device_trust, std::unique_ptr<LanTrustHost> trust)
+    Callbacks callbacks, std::uint16_t discovery_port, bool device_trust, std::unique_ptr<LanTrustHost> trust,
+    std::string lan_host_id, std::int64_t expires_at)
     : callbacks_(std::move(callbacks)), display_name_(std::move(display_name)),
       port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port),
-      device_trust_(device_trust), trust_(std::move(trust)) {}
+      device_trust_(device_trust), trust_(std::move(trust)), lan_host_id_(std::move(lan_host_id)), code_expires_at_(expires_at) {}
 
 LanSignalServer::~LanSignalServer() {
     Stop();
@@ -467,7 +469,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     const auto port = port_;
     const auto discovery_port = discovery_port_;
     const auto key = Sha256(lan_access_key_prefix + access_code_);
-    const auto instance_id = trust_ ? trust_->Identity().DeviceId() : RandomHex(8);
+    const auto instance_id = trust_ ? trust_->Identity().DeviceId() : lan_host_id_.empty() ? RandomHex(8) : lan_host_id_;
 
     int yes = 1;
 
@@ -712,6 +714,8 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                         (failure == failures.end() || failure->second.expires <= now)) {
                         accept_trusted(std::move(incoming), std::move(ip));
                     }
+                } else if (LanCodeExpired(code_expires_at_)) {
+                    SendTyped(incoming.Get(), "error", "本机连接码已过期", 0);
                 } else if (failure != failures.end() && failure->second.count >= kMaxAuthFailures &&
                     failure->second.expires > now) {
                     SendTyped(incoming.Get(), "error", "验证码错误次数过多，请稍后再试", 0);
@@ -720,7 +724,8 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                 } else {
                     auto nonce = RandomHex(32);
                     const std::string challenge = "{\"type\":\"challenge\",\"nonce\":\"" + nonce +
-                        "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"version\":1,\"code_takeover\":true}";
+                        "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"host_id\":\"" + lan_host_id_ +
+                        "\",\"version\":1,\"code_takeover\":true}";
                     if (SendFramedJson(incoming.Get(), challenge, 0)) {
                         pending.push_back({std::move(incoming), std::move(ip), std::move(nonce),
                             NowMs() + kAuthTimeoutMs, {}});
@@ -742,6 +747,10 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                     VerifyLanProof(candidate.nonce, viewer_nonce, role, viewer_hmac,
                         [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual);
             };
+            if (LanCodeExpired(code_expires_at_)) {
+                SendTyped(candidate.socket.Get(), "error", "本机连接码已过期", 0);
+                return true;
+            }
             const bool takeover = matches(LanProofRole::viewer_takeover);
             if (!takeover && !matches(LanProofRole::viewer)) {
                 if (failures.size() < 4096 || failures.contains(candidate.ip)) {
@@ -762,7 +771,12 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             const auto host_mac = HmacSha256Hex(key, LanProofMessage(candidate.nonce, viewer_nonce, LanProofRole::host));
             const bool control = callbacks_.allow_control && callbacks_.allow_control();
             const auto mode = control ? "control" : "view";
-            const std::string accept = std::string{"{\"type\":\"accepted\",\"payload\":\""} + mode + "\",\"hmac\":\"" + host_mac + "\"}";
+            auto accept = std::string{"{\"type\":\"accepted\",\"payload\":\""} + mode + "\",\"hmac\":\"" + host_mac + "\"";
+            if (!lan_host_id_.empty()) {
+                accept += ",\"host_id_hmac\":\"" +
+                    HmacSha256Hex(key, LanHostIdentityProof(candidate.nonce, viewer_nonce, lan_host_id_)) + "\"";
+            }
+            accept += '}';
             if (SendFramedJson(candidate.socket.Get(), accept, 0)) {
                 failures.erase(candidate.ip);
                 if (client_fd) {

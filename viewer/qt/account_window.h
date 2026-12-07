@@ -6,6 +6,7 @@
 
 #include <QElapsedTimer>
 #include <QPointer>
+#include <QMap>
 #include <QWidget>
 
 #include <thread>
@@ -53,12 +54,17 @@ private:
     enum class Request { none, login, devices, add_device, remove_device, logout, address_book };
 
     struct SelectedDevice {
+        enum class Kind { none, cloud_bound, saved_machine, lan_favorite };
+        Kind kind{Kind::none};
         QString id;
         QString name;
-        QString state;    // "online" | "busy" | "offline"
+        QString state;    // "online" | "busy" | "offline" | ""
         QString platform;
         bool is_self{};
-        bool valid() const { return !id.isEmpty(); }
+        bool valid() const { return kind != Kind::none && !id.isEmpty(); }
+        bool isLan() const { return kind == Kind::lan_favorite; }
+        bool isSavedMachine() const { return kind == Kind::saved_machine; }
+        bool isCloudBound() const { return kind == Kind::cloud_bound; }
     };
 
     QWidget* makeSidebar(QWidget* parent);
@@ -98,9 +104,22 @@ private:
     void syncCloudHostIfEnabled(bool enable_cloud, std::function<void(bool)> completed = {});
     void copyLanConnectionInfo();
     void configureLanCode();
+    QString localConnectionCode() const;
+    qint64 localCodeExpiry() const;
+    void readLanFavorites();
+    void writeLanFavorites();
+    void refreshLanFavorites();
+    void renderLanFavorites(bool force = false);
+    void showLocalPage();
+    void selectSavedMachine(const QString& number);
+    void selectLanFavorite(const QString& id);
+    void connectLanFavorite(const QString& id, DeviceAction action, bool renew_code = false);
+    void startLanConnection(const LanConnectOptions& target, const QString& name, DeviceAction action,
+        bool save, bool remember_code, bool existing_favorite);
+    void editSelectedDevice();
+    void editLanFavorite();
     void openLanConnectDialog();
     void openMachineConnectDialog();
-    void openAddressBook();
     AddressBookDialog* addressBook();
     void configureMachineHost();
     bool canConnectSelectedDevice() const;
@@ -167,8 +186,29 @@ private:
     // Left sidebar
     QPushButton* local_nav_btn_{};
     QListWidget* cloud_list_{};
+    QListWidget* lan_favorites_list_{};
+    struct LanFavorite {
+        QString name, address;
+        std::uint16_t port{};
+        qint64 last_connected{};
+    };
+    struct LanDiscovery {
+        QString address;
+        std::uint16_t port{};
+        bool busy{};
+        bool operator==(const LanDiscovery&) const = default;
+    };
+    QMap<QString, LanFavorite> lan_favorites_;
+    QMap<QString, LanDiscovery> lan_locations_;
+    std::shared_ptr<p2p_lan_scanner> lan_favorite_scanner_;
+    QTimer lan_favorites_refresh_;
+    QPushButton* cloud_add_btn_{};
     QPushButton* cloud_refresh_btn_{};
-    QPushButton* address_book_btn_{};
+    QPushButton* lan_add_btn_{};
+    QPushButton* lan_refresh_btn_{};
+    QStringList last_cloud_sig_;
+    QStringList last_lan_fav_sig_;
+    int book_refresh_ticks_{};
 
     // Right stage
     QStackedWidget* right_stack_{};
@@ -176,13 +216,20 @@ private:
 
     // Local machine page widgets
     QLabel *local_title_{}, *local_status_pill_{};
+    QLabel* local_lan_number_{};
+    QLabel *local_code_value_{}, *local_code_sub_{};
+    QPushButton *local_code_toggle_btn_{}, *local_code_copy_btn_{}, *local_code_edit_btn_{};
+    bool local_code_visible_{};
     QFrame* local_host_card_{};
+    QFrame* host_div_{};
     ToggleSwitch* host_enable_switch_{};
     QLabel* local_host_desc_{};
-    QWidget *host_active_area_{}, *host_off_hint_{};
+    QWidget* host_active_area_{};
+#if defined(Q_OS_LINUX)
     ToggleSwitch* lan_allow_switch_{};
     QLabel* local_lan_desc_{};
-    QLabel* machine_host_status_{};
+#endif
+    QLabel *machine_host_status_{}, *machine_number_badge_{};
     QPushButton* machine_host_configure_{};
     QPushButton* machine_number_copy_{};
     QWidget *lan_info_area_{}, *lan_off_hint_{};
@@ -212,18 +259,15 @@ private:
     QLabel* lan_browser_hint_{};
 #endif
     QComboBox* screens_{};
-    QLabel *local_summary_ip_{}, *local_summary_display_{}, *privilege_status_{};
-#if defined(Q_OS_LINUX)
-    QLabel* local_summary_account_{};
-#endif
-    QWidget* cloud_host_section_{};
-    QLabel *cloud_host_status_{}, *cloud_guest_hint_{};
+    QFrame* cloud_host_section_{};
+    QLabel* cloud_host_status_{};
     QPushButton* add_device_{};
 
     // Remote detail page widgets
-    QLabel *detail_status_pill_{}, *detail_name_{};
+    QLabel *detail_status_pill_{}, *detail_name_{}, *detail_kind_tag_{};
     DeviceHeroWidget* hero_widget_{};
-    QPushButton *file_transfer_btn_{}, *port_forward_btn_{}, *remove_device_btn_{};
+    QFrame* edit_device_sep_{};
+    QPushButton *file_transfer_btn_{}, *port_forward_btn_{}, *edit_device_btn_{}, *remove_device_btn_{};
     bool file_transfer_enabled_{};
     bool port_forward_enabled_{};
 

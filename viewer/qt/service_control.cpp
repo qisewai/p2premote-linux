@@ -122,6 +122,8 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
             if (browser_port > 0 && browser_port <= 65535) info.lan_browser_port = static_cast<std::uint16_t>(browser_port);
             info.lan_browser_authority = obj.value(QStringLiteral("lan_browser_authority")).toString();
             info.lan_access_code = obj.value(QStringLiteral("lan_access_code")).toString();
+            info.lan_device_id = obj.value(QStringLiteral("lan_device_id")).toString();
+            info.connection_code_expires_at = obj.value(QStringLiteral("connection_code_expires_at")).toInteger();
             info.lan_desktop_control = obj.value(QStringLiteral("lan_desktop_control")).toBool();
             info.unattended = obj.value(QStringLiteral("unattended")).toBool();
             info.monitor_index = obj.value(QStringLiteral("monitor_index")).toInt();
@@ -144,6 +146,7 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     case HostConfigUpdate::lan: obj.insert(QStringLiteral("update"), QStringLiteral("lan")); break;
     case HostConfigUpdate::cloud: obj.insert(QStringLiteral("update"), QStringLiteral("cloud")); break;
     case HostConfigUpdate::machine: obj.insert(QStringLiteral("update"), QStringLiteral("machine")); break;
+    case HostConfigUpdate::connection_code: obj.insert(QStringLiteral("update"), QStringLiteral("connection_code")); break;
     case HostConfigUpdate::monitor: obj.insert(QStringLiteral("update"), QStringLiteral("monitor")); break;
     case HostConfigUpdate::install:
         obj.insert(QStringLiteral("port_forward_enabled"), AppSettings::portForwardEnabled());
@@ -162,7 +165,11 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
         obj.insert(QStringLiteral("device_id"), config.device_id);
         obj.insert(QStringLiteral("relay_only"), config.relay_only);
     }
-    if (!config.machine_server.isEmpty() && !config.machine_code.isEmpty()) {
+    if (!config.connection_code.isEmpty()) {
+        obj.insert(QStringLiteral("connection_code"), config.connection_code);
+        obj.insert(QStringLiteral("connection_code_expires_at"), config.connection_code_expires_at);
+    }
+    if (!config.machine_server.isEmpty()) {
         obj.insert(QStringLiteral("machine_server"), config.machine_server);
         obj.insert(QStringLiteral("machine_code"), config.machine_code);
         obj.insert(QStringLiteral("machine_code_expires_at"), config.machine_code_expires_at);
@@ -218,6 +225,7 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
         return runElevatedAndWait(serviceExePath(), L"--upgrade", error);
     case HostConfigUpdate::lan:
     case HostConfigUpdate::machine:
+    case HostConfigUpdate::connection_code:
     case HostConfigUpdate::monitor:
         return installHostService(config, update, error);
     }

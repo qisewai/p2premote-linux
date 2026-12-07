@@ -98,6 +98,11 @@ public:
     std::uint16_t LanBrowserPort() const noexcept;
     const char* LanBrowserAuthority() const noexcept;
     const char* MachineNumber() const noexcept;
+    const char* LanDeviceId() const noexcept;
+    const char* LanDeviceName() const noexcept;
+    void SetLanHostIdentity(std::filesystem::path directory, std::int64_t expires_at);
+    void SetLanCode(std::wstring_view code);
+    void SetExpectedLanId(std::string_view id);
     void SetMachineCode(std::string_view code);
     const char* LanPairingCode() const noexcept;
     bool ConfirmLanHost(bool verified) noexcept;

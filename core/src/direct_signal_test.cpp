@@ -2,6 +2,7 @@
 #include "stream_events.h"
 
 #include <p2premote/lan_trust.h>
+#include <p2premote/lan_device.h>
 #include <p2premote/lan_trust_client.h>
 
 #include <winhttp.h>
@@ -286,10 +287,16 @@ int main() {
     using winrt::Windows::Data::Json::JsonObject;
     constexpr std::uint16_t tcp_port = 39887;
     constexpr std::uint16_t udp_port = 39888;
-    const std::wstring code = L"LanSecret2026";
+    const std::wstring code(64, L'x');
+    TestDirectory host_identity;
+    const auto device_id = LoadLanHostId(host_identity.path);
+    const auto other_id = LoadLanHostId(host_identity.path / "other-installation");
+    if (!Check(ValidLanHostId(device_id) && device_id == LoadLanHostId(host_identity.path) &&
+        ValidLanHostId(other_id) && device_id != other_id && LanHostNumber(device_id).size() == 9,
+        "reopened LAN identities are stable and separate across installations")) return 1;
 
     auto host_events = std::make_shared<StreamEvents>();
-    DirectSignalServer server(host_events, L"127.0.0.1", tcp_port, code, udp_port);
+    DirectSignalServer server(host_events, L"127.0.0.1", tcp_port, code, udp_port, false, {}, {}, device_id);
     if (!Check(WaitForEvent(*host_events, "ready").has_value(), "server did not emit ready")) return 1;
 
     // 1. Test UDP auto-discovery on dedicated test port.
@@ -300,7 +307,7 @@ int main() {
             scanner.Probe();
             Sleep(50);
             for (const auto& peer : scanner.Snapshot()) {
-                if (peer.port == tcp_port && !peer.busy) {
+                if (peer.port == tcp_port && !peer.busy && winrt::to_string(peer.id) == device_id) {
                     found = true;
                     break;
                 }
@@ -317,16 +324,42 @@ int main() {
         if (!Check(err.has_value(), "wrong access code was not rejected with error")) return 1;
     }
 
+    {
+        auto wrong_device = std::make_shared<StreamEvents>();
+        DirectSignalClient client(wrong_device, L"127.0.0.1", tcp_port, code, false, other_id);
+        if (!Check(WaitForEvent(*wrong_device, "", StreamEventType::error).has_value(),
+            "a LAN favorite cannot connect to a different device with the same code")) return 1;
+    }
+    {
+        auto expired_events = std::make_shared<StreamEvents>();
+        DirectSignalServer expired(expired_events, L"127.0.0.1", 39895, code, 0, false, {}, {}, device_id, 1);
+        if (!Check(WaitForEvent(*expired_events, "ready").has_value(), "expired-code test listener")) return 1;
+        auto expired_viewer = std::make_shared<StreamEvents>();
+        DirectSignalClient client(expired_viewer, L"127.0.0.1", 39895, code);
+        if (!Check(WaitForEvent(*expired_viewer, "", StreamEventType::error).has_value(),
+            "expired code must fail LAN authentication")) return 1;
+    }
+
     // 3. Test valid mutual HMAC handshake + MiniRTC signal relay + clean end.
     {
         auto viewer_events = std::make_shared<StreamEvents>();
-        DirectSignalClient client(viewer_events, L"127.0.0.1", tcp_port, code);
+        DirectSignalClient client(viewer_events, L"127.0.0.1", tcp_port, code, false, device_id);
         const auto req = WaitForEvent(*host_events, "request", StreamEventType::signal, 5000);
         if (!Check(req.has_value(), "server did not emit request for valid viewer")) return 1;
 
         server.Send("accept", "control");
-        const auto acc = WaitForEvent(*viewer_events, "accepted", StreamEventType::signal, 5000);
-        if (!Check(acc.has_value() && acc->payload == "control", "viewer did not receive accepted control")) return 1;
+        // The two events can arrive in a single batch.
+        bool authenticated{}, identified{};
+        const auto deadline = GetTickCount64() + 5000;
+        while ((!authenticated || !identified) && GetTickCount64() < deadline) {
+            WaitForSingleObject(viewer_events->Ready(), 50);
+            for (const auto& event : viewer_events->Drain()) {
+                if (event.type != StreamEventType::signal) continue;
+                if (event.name == "accepted") authenticated = event.payload == "control";
+                if (event.name == "lan_identity") identified = event.payload == device_id;
+            }
+        }
+        if (!Check(authenticated && identified, "viewer verified the device ID and accepted the 64-character code")) return 1;
 
         client.Send("minirtc", R"({"type":"join_transmission","user_id":"viewer","transmission_id":"host"})");
         const auto joined = WaitForEvent(*host_events, "minirtc");

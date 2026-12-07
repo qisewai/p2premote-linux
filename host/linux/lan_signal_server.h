@@ -37,7 +37,7 @@ public:
 
     LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
         Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort, bool device_trust = false,
-        std::unique_ptr<LanTrustHost> trust = {});
+        std::unique_ptr<LanTrustHost> trust = {}, std::string lan_host_id = {}, std::int64_t expires_at = 0);
     ~LanSignalServer();
 
     LanSignalServer(const LanSignalServer&) = delete;
@@ -62,6 +62,8 @@ private:
     std::uint16_t discovery_port_{};
     bool device_trust_{};
     std::unique_ptr<LanTrustHost> trust_;
+    std::string lan_host_id_;
+    std::int64_t code_expires_at_{};
     std::mutex mutex_;
     std::deque<std::pair<std::string, std::string>> outbound_;
     std::atomic_bool end_client_{false};

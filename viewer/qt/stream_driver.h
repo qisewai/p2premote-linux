@@ -28,6 +28,7 @@ struct LanConnectOptions {
     std::wstring host;
     std::uint16_t port{P2P_LAN_DEFAULT_PORT};
     std::wstring access_code;
+    QString expected_id{};
 };
 
 struct MachineConnectOptions {

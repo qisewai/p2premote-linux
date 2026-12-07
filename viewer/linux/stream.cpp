@@ -1,4 +1,5 @@
 #include "viewer_session.h"
+#include <p2premote/lan_device.h>
 #include "tcp_tunnel.h"
 #include "video_surface.h"
 #include "plugin_host.h"
@@ -17,6 +18,7 @@
 
 #include <openssl/crypto.h>
 
+#include <cstring>
 #include <deque>
 #include <utility>
 
@@ -26,6 +28,7 @@ struct p2p_stream {
     struct Lan {
         QString host, code;
         quint16 port{};
+        std::string expected_id{};
     };
 
     explicit p2p_stream(QWidget* widget) : video(widget) {
@@ -178,7 +181,7 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         return nullptr;
     }
     if (!ValidLanAccessCode(options->access_code ? options->access_code : "")) {
-        fail(QStringLiteral("请输入 6 至 32 位局域网验证码"));
+        fail(QStringLiteral("请输入 6 至 64 位局域网验证码"));
         return nullptr;
     }
     return bindFullscreen(createLan(host, video, QString::fromUtf8(options->host_address),
@@ -261,7 +264,7 @@ int32_t p2p_stream_start(p2p_stream* stream, void*, uint32_t) {
     stream->commands.clear();
     if (stream->lan) {
         const auto& target = *stream->lan;
-        stream->session.open(target.host, target.port, target.code);
+        stream->session.open(target.host, target.port, target.code, target.expected_id);
     } else if (stream->machine) {
         stream->session.openCloud(*stream->machine, stream->device, false);
     } else {
@@ -272,6 +275,36 @@ int32_t p2p_stream_start(p2p_stream* stream, void*, uint32_t) {
         stream->session.openCloud(std::move(*options), stream->device, stream->diagnostics);
     }
     return P2P_OK;
+}
+
+int32_t p2p_stream_set_lan_code(p2p_stream* stream, const char* access_code) {
+    if (!stream || !stream->lan || (p2p_stream_state(stream) != P2P_IDLE && p2p_stream_state(stream) != P2P_STOPPED) ||
+        !ValidLanAccessCode(access_code ? access_code : "")) return P2P_ERROR;
+    stream->lan->code.fill(u'\0');
+    stream->lan->code = QString::fromUtf8(access_code);
+    return P2P_OK;
+}
+
+int32_t p2p_lan_device_number(const char* id, char number[10]) {
+    if (!id || !number) return P2P_ERROR;
+    const auto value = p2premote::LanHostNumber(id);
+    if (value.empty()) return P2P_ERROR;
+    std::memcpy(number, value.c_str(), 10);
+    return P2P_OK;
+}
+
+int32_t p2p_stream_expect_lan_device(p2p_stream* stream, const char* id) {
+    if (!stream || !stream->lan || !id || !ValidLanHostId(id)) return P2P_ERROR;
+    stream->lan->expected_id = id;
+    return P2P_OK;
+}
+
+const char* p2p_stream_lan_device_id(const p2p_stream* stream) {
+    return stream ? stream->session.lanDeviceId().c_str() : "";
+}
+
+const char* p2p_stream_lan_device_name(const p2p_stream* stream) {
+    return stream ? stream->session.lanDeviceName().c_str() : "";
 }
 
 int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {

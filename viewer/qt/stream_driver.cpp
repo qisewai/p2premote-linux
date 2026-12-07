@@ -51,6 +51,8 @@ StreamDriver::StreamDriver(const LanConnectOptions& lan, const p2p_render_target
     const p2p_lan_options_v2 settings{address.constData(), lan.port, code.constData(), 0,
         ice_trace.constData(), latency_trace.constData()};
     stream_.reset(p2p_stream_create_lan_v2(0, &target, &settings));
+    if (stream_ && !lan.expected_id.isEmpty() &&
+        p2p_stream_expect_lan_device(stream_.get(), lan.expected_id.toLatin1().constData()) != P2P_OK) stream_.reset();
     initTimersAndWaits();
 }
 

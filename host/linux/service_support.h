@@ -11,6 +11,10 @@ namespace p2premote::linux_host {
 struct HostConfig;
 
 bool LoadServiceConfig(HostConfig& config);
+bool LoadConnectionCode(HostConfig& config, bool& found);
+bool PersistMigratedConnectionCode(const HostConfig& config);
+int ManageConnectionCode();
+void SetLanStatusIdentity(std::string_view id) noexcept;
 int ManageHostService(bool enable);
 bool LoadCloudServiceConfig(std::optional<std::string>& config);
 bool LoadMachineServiceConfig(std::optional<std::string>& config);

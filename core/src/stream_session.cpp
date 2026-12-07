@@ -11,6 +11,7 @@
 #include "desktop_input.h"
 #include "desktop_switch.h"
 #include "direct_signal.h"
+#include <p2premote/lan_device.h>
 #include "dxgi_capturer.h"
 #include "minirtc_call.h"
 #include "plugin_host.h"
@@ -241,6 +242,7 @@ struct StreamSession::Impl {
 
     bool agent_prompt_input_blocked{};
     std::string machine_number;
+    std::string lan_device_id, lan_device_name;
 
     Impl(bool is_host, ConnectionOptions options) : host(is_host), connection(std::move(options)) {
         if (connection.signal_url.empty()) connection.signal_url = L"ws://127.0.0.1:8787/signal";
@@ -370,6 +372,8 @@ StreamSession::~StreamSession() = default;
 void StreamSession::Start(HMONITOR monitor, HWND surface, StreamFrameRate frame_rate) {
     if (impl_->active) return;
     impl_->reconnect.reset();
+    impl_->lan_device_id.clear();
+    impl_->lan_device_name.clear();
     Open(monitor, surface, frame_rate);
 }
 
@@ -388,6 +392,30 @@ void StreamSession::EnableLanBrowser(bool enabled, std::filesystem::path certifi
 
 const char* StreamSession::MachineNumber() const noexcept {
     return impl_->machine_number.empty() ? nullptr : impl_->machine_number.c_str();
+}
+
+const char* StreamSession::LanDeviceId() const noexcept { return impl_->lan_device_id.c_str(); }
+const char* StreamSession::LanDeviceName() const noexcept { return impl_->lan_device_name.c_str(); }
+
+void StreamSession::SetLanHostIdentity(std::filesystem::path directory, std::int64_t expires_at) {
+    if (!impl_->host || impl_->active || !impl_->connection.lan_direct) throw std::logic_error("Invalid LAN host configuration");
+    impl_->connection.lan_identity_directory = std::move(directory);
+    impl_->connection.lan_code_expires_at = expires_at;
+}
+
+void StreamSession::SetLanCode(std::wstring_view code) {
+    if (impl_->host || impl_->active || !impl_->connection.lan_direct ||
+        !ValidLanAccessCode(winrt::to_string(code))) throw std::invalid_argument("Invalid LAN access code update");
+    auto& previous = impl_->connection.lan_access_code;
+    SecureZeroMemory(previous.data(), previous.size() * sizeof(wchar_t));
+    previous.assign(code);
+}
+
+void StreamSession::SetExpectedLanId(std::string_view id) {
+    if (impl_->host || impl_->active || !impl_->connection.lan_direct || !ValidLanHostId(id)) {
+        throw std::invalid_argument("Invalid LAN device identity");
+    }
+    impl_->connection.expected_lan_id = id;
 }
 
 void StreamSession::SetMachineCode(std::string_view code) {
@@ -486,11 +514,12 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
             } else {
                 active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
                     connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled,
-                    nullptr, connection.lan_browser_certificate_dir);
+                    nullptr, connection.lan_browser_certificate_dir,
+                    impl_->lan_device_id = LoadLanHostId(connection.lan_identity_directory), connection.lan_code_expires_at);
             }
         } else {
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
-                connection.lan_port, connection.lan_access_code, !impl_->reconnect);
+                connection.lan_port, connection.lan_access_code, !impl_->reconnect, connection.expected_lan_id);
         }
     } else if (!connection.machine_code.empty()) {
         if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(connection.machine_identity);
@@ -795,6 +824,14 @@ void StreamSession::ProcessEvents() {
             Stop(winrt::to_hstring(event.payload).c_str());
             return;
         case StreamEventType::signal: {
+            if (event.name == "lan_identity") {
+                impl_->lan_device_id = event.payload;
+                break;
+            }
+            if (event.name == "lan_name") {
+                impl_->lan_device_name = event.payload;
+                break;
+            }
             auto& connection = impl_->connection;
             if (!connection.machine_code.empty() && impl_->state == StreamState::waiting) {
                 if (event.name == "machine_identity_challenge" && active.machine_auth && !active.machine_challenge_seen) {

@@ -81,7 +81,8 @@ enum class LanProofRole { host, viewer, viewer_takeover };
 inline constexpr char lan_access_key_prefix[] = "p2premote-lan-v1:";
 
 constexpr bool ValidLanAccessCode(std::string_view code) noexcept {
-    return code.size() >= 6 && code.size() <= 32 && std::ranges::all_of(code, [](unsigned char ch) {
+    // Existing LAN-only peers may still use a six- or seven-character code.
+    return code.size() >= 6 && code.size() <= 64 && std::ranges::all_of(code, [](unsigned char ch) {
         return ch >= '!' && ch <= '~';
     });
 }

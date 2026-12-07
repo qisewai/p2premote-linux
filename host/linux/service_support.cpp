@@ -1,5 +1,6 @@
 #include "service_support.h"
 #include <p2premote/session_policy.h>
+#include <p2premote/machine_auth.h>
 
 #include "host_session.h"
 #include "update/update_archive.h"
@@ -43,7 +44,9 @@ constexpr char unattended_marker[] = "host.unattended";
 constexpr char hardware_encoding_marker[] = "host.hardware-encoding";
 constexpr char config_name[] = "host.conf";
 constexpr char service_name[] = "p2premote-host.service";
-constexpr std::size_t max_config_size = 40;
+constexpr std::size_t max_config_size = 96;
+constexpr char connection_code_name[] = "connection-code.conf";
+constexpr char migrated_code_path[] = "/var/lib/p2premote/connection-code.conf";
 constexpr char cloud_config_name[] = "cloud-host.conf";
 constexpr char machine_config_name[] = "machine-host.conf";
 constexpr std::size_t max_cloud_config_size = 4096;
@@ -90,18 +93,36 @@ bool ReadConfig(int directory, const char* name, std::size_t limit, std::optiona
     return ReadBounded(file.get(), *value, limit);
 }
 
+bool ParseConnectionCode(std::string_view data, HostConfig& config);
+
 bool ParseConfig(std::string_view data, HostConfig& config) {
     const auto newline = data.find('\n');
     if (newline == std::string_view::npos || newline + 1 >= data.size() || !data.ends_with('\n')) return false;
     unsigned port{};
     const auto parsed = std::from_chars(data.data(), data.data() + newline, port);
-    const auto code = data.substr(newline + 1, data.size() - newline - 2);
+    const auto credential = data.substr(newline + 1);
+    const auto code = credential.substr(0, credential.find('\n'));
     if (parsed.ec != std::errc{} || parsed.ptr != data.data() + newline || port == 0 || port > 65535 ||
         (code != "trust" && !ValidLanAccessCode(code))) {
         return false;
     }
     config.port = static_cast<std::uint16_t>(port);
+    if (credential.find('\n') + 1 < credential.size()) return ParseConnectionCode(credential, config);
     if (code != "trust") config.access_code.assign(code);
+    return true;
+}
+
+bool ParseConnectionCode(std::string_view data, HostConfig& config) {
+    const auto newline = data.find('\n');
+    if (newline == data.npos || !data.ends_with('\n') || data.size() <= newline + 2) return false;
+    const auto code = data.substr(0, newline);
+    const auto expiry = data.substr(newline + 1, data.size() - newline - 2);
+    std::int64_t seconds{};
+    const auto parsed = std::from_chars(expiry.data(), expiry.data() + expiry.size(), seconds);
+    if (!ValidMachineCode(code) || parsed.ec != std::errc{} || parsed.ptr != expiry.data() + expiry.size() ||
+        seconds < 0 || seconds > 4'102'444'800) return false;
+    config.access_code.assign(code);
+    config.lan_code_expires_at = seconds;
     return true;
 }
 
@@ -179,6 +200,26 @@ bool LoadServiceConfig(HostConfig& config) {
         (!data || ParseConfig(*data, config));
 }
 
+bool LoadConnectionCode(HostConfig& config, bool& found) {
+    const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    std::optional<std::string> saved;
+    if (!TrustedDirectory(directory.get()) ||
+        !ReadConfig(directory.get(), connection_code_name, max_config_size, saved)) return false;
+    if (!saved) {
+        auto migrated = ReadLanState(migrated_code_path, max_config_size);
+        if (!migrated.empty()) saved = std::move(migrated);
+    }
+    found = saved.has_value();
+    return !saved || ParseConnectionCode(*saved, config);
+}
+
+bool PersistMigratedConnectionCode(const HostConfig& config) {
+    if (mkdir("/var/lib/p2premote", 0700) != 0 && errno != EEXIST) return false;
+    const Fd directory(open("/var/lib/p2premote", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (!TrustedDirectory(directory.get())) return false;
+    return WriteLanState(migrated_code_path, config.access_code + '\n' + std::to_string(config.lan_code_expires_at) + '\n', false);
+}
+
 bool LoadCloudServiceConfig(std::optional<std::string>& config) {
     const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (directory.get() < 0) return errno == ENOENT;
@@ -252,6 +293,7 @@ int ManageChannel(const char* name, std::size_t limit, bool enable,
 struct CombinedNotifyState {
     std::mutex mutex;
     std::string lan_state = "off";
+    std::string lan_id;
     std::uint16_t lan_port = 0;
     std::string cloud_state = "off";
     std::string cloud_device = "-";
@@ -278,12 +320,12 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
     if (fd.get() < 0) return;
     char message[256];
     const auto length = std::snprintf(message, sizeof(message),
-        "%sSTATUS=p2premote lan=%s:%u cloud=%s:%s machine=%u",
+        "%sSTATUS=p2premote lan=%s:%u cloud=%s:%s machine=%u lan_id=%s",
         send_ready ? "READY=1\n" : "",
         state.lan_state.c_str(),
         static_cast<unsigned>(state.lan_port),
         state.cloud_state.c_str(),
-        state.cloud_device.empty() ? "-" : state.cloud_device.c_str(), static_cast<unsigned>(state.machine));
+        state.cloud_device.empty() ? "-" : state.cloud_device.c_str(), static_cast<unsigned>(state.machine), state.lan_id.c_str());
     if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(message)) return;
     const auto address_size = offsetof(sockaddr_un, sun_path) + size + (*endpoint == '/' ? 1 : 0);
     sendto(fd.get(), message, static_cast<std::size_t>(length), MSG_NOSIGNAL,
@@ -291,6 +333,17 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
 }
 
 } // namespace
+
+int ManageConnectionCode() {
+    return ManageChannel(connection_code_name, max_config_size, true,
+        [](std::string_view data) { HostConfig config; return ParseConnectionCode(data, config); });
+}
+
+void SetLanStatusIdentity(std::string_view id) noexcept {
+    auto& state = NotifyStore();
+    const std::lock_guard lock(state.mutex);
+    state.lan_id = id;
+}
 
 int ManageHostService(bool enable) {
     return ManageChannel(config_name, max_config_size, enable,
@@ -464,9 +517,12 @@ int UninstallHostServices() {
     if (!RemoveFile(units.get(), service_name)) return 1;
     if (!Systemctl(nullptr, "daemon-reload")) return 1;
 
+    const Fd state_directory(open("/var/lib/p2premote", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (state_directory.get() >= 0 &&
+        (!TrustedDirectory(state_directory.get()) || !RemoveFile(state_directory.get(), connection_code_name))) return 1;
     if (config.get() < 0) return 0;
     for (auto name : {"port-forward.disabled", unattended_marker, hardware_encoding_marker,
-             config_name, cloud_config_name, machine_config_name, enabled_marker, changing_marker}) {
+             config_name, cloud_config_name, machine_config_name, connection_code_name, enabled_marker, changing_marker}) {
         if (!RemoveFile(config.get(), name)) return 1;
     }
     // Preserve any unrelated administrator-owned files.

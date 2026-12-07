@@ -3,6 +3,7 @@
 #include "cloud_connection.h"
 #include "host_session.h"
 #include "service_support.h"
+#include <p2premote/lan_device.h>
 #include "update/update_archive.h"
 #include "backend_factory.h"
 #include "virtual_desktop.h"
@@ -724,6 +725,45 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
         cloud_cfg = saved_machine ? ParseMachineConfig(*saved_machine) : ParseConfig(*saved_cloud);
         if (!cloud_cfg) {
             std::cerr << "[host] Invalid cloud service configuration\n";
+            return 1;
+        }
+    }
+
+    HostConfig shared_code;
+    bool code_saved{};
+    if (!LoadConnectionCode(shared_code, code_saved)) {
+        std::cerr << "[host] Could not read the protected connection code\n";
+        return 1;
+    }
+    if (!code_saved) {
+        if (ValidMachineCode(lan_cfg.access_code)) {
+            shared_code.access_code = lan_cfg.access_code;
+            shared_code.lan_code_expires_at = lan_cfg.lan_code_expires_at;
+        } else if (saved_machine) {
+            shared_code.access_code = cloud_cfg->machine_code;
+            shared_code.lan_code_expires_at = cloud_cfg->machine_code_expires_at;
+        }
+        if (!shared_code.access_code.empty() && !PersistMigratedConnectionCode(shared_code)) {
+            if (!LoadConnectionCode(shared_code, code_saved) || !code_saved) {
+                std::cerr << "[host] Could not persist the shared connection code\n";
+                return 1;
+            }
+        }
+    }
+    if (!shared_code.access_code.empty()) {
+        lan_cfg.access_code = lan_configured ? shared_code.access_code : std::string{};
+        lan_cfg.lan_code_expires_at = shared_code.lan_code_expires_at;
+        if (saved_machine) {
+            cloud_cfg->machine_code = shared_code.access_code;
+            cloud_cfg->machine_code_expires_at = shared_code.lan_code_expires_at;
+        }
+    }
+    if (lan_configured) {
+        try {
+            lan_cfg.lan_host_id = LoadLanHostId("/var/lib/p2premote/lan-host");
+            SetLanStatusIdentity(lan_cfg.lan_host_id);
+        } catch (const std::exception& error) {
+            std::cerr << "[host] " << error.what() << '\n';
             return 1;
         }
     }

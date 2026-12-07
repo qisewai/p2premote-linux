@@ -288,6 +288,12 @@ P2P_CORE_API p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_re
 P2P_CORE_API p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
     const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
 /* Update the code before retrying a stopped machine viewer. Call on the stream's owning thread. */
+/* The destination holds nine digits and a terminating null byte. */
+P2P_CORE_API int32_t p2p_lan_device_number(const char* id, char number[10]);
+P2P_CORE_API int32_t p2p_stream_set_lan_code(p2p_stream* stream, const char* access_code);
+P2P_CORE_API int32_t p2p_stream_expect_lan_device(p2p_stream* stream, const char* id);
+P2P_CORE_API const char* p2p_stream_lan_device_id(const p2p_stream* stream);
+P2P_CORE_API const char* p2p_stream_lan_device_name(const p2p_stream* stream);
 P2P_CORE_API int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code);
 /* Borrowed code for the UI thread. Null when no host verification is pending. */
 P2P_CORE_API const char* p2p_stream_lan_pairing_code(const p2p_stream* stream);

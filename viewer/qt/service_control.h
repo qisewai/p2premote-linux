@@ -31,6 +31,8 @@ struct HostServiceInfo {
     QString status;
     QString lan_status;
     QString lan_access_code;
+    QString lan_device_id;
+    qint64 connection_code_expires_at{};
     bool enabled{};
     bool cloud_installed{};
     bool needs_cleanup{};
@@ -62,11 +64,13 @@ struct HostServiceConfig {
     QString machine_server;
     QString machine_code;
     qint64 machine_code_expires_at{};
+    QString connection_code;
+    qint64 connection_code_expires_at{};
     bool machine_relay_only{};
 };
 
 enum class HostConfigUpdate {
-    install, lan, cloud, machine, monitor, unattended, upgrade, port_forward,
+    install, lan, cloud, machine, connection_code, monitor, unattended, upgrade, port_forward,
 #if defined(Q_OS_LINUX)
     hardware_encoding,
 #endif

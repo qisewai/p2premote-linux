@@ -112,9 +112,10 @@ QJsonArray readEntries(const QJsonObject& response, const QByteArray& key, const
 
 } // namespace
 
-AddressBookDialog::AddressBookDialog(QString user, QByteArray secret, Request submit, Connect connect, QWidget* parent)
+AddressBookDialog::AddressBookDialog(QString user, QByteArray secret, Request submit, Connect connect, Changed on_changed, QWidget* parent)
     : FramelessDialog(QStringLiteral("我的设备"), false, parent), user_(user.trimmed().toLower()),
-      secret_(std::move(secret)), request_(std::move(submit)), connect_(std::move(connect)) {
+      secret_(std::move(secret)), request_(std::move(submit)), connect_(std::move(connect)),
+      on_changed_(std::move(on_changed)) {
     resize(530, 390);
 
     entries_area_ = new QWidget(this);
@@ -133,29 +134,20 @@ AddressBookDialog::AddressBookDialog(QString user, QByteArray secret, Request su
         if (index < 0) return;
         const auto target = entries_.at(index).toObject();
         hide();
-        connect_(target.value("number").toString(), target.value("code").toString());
+        connect_(target.value("number").toString(), target.value("name").toString(), target.value("code").toString());
     };
     connect_button_ = button(QStringLiteral("连接"), connect_selected);
-    add_ = button(QStringLiteral("添加"), [this] { edit(false); });
-    edit_ = button(QStringLiteral("编辑"), [this] { edit(true); });
+    add_ = button(QStringLiteral("添加"), [this] { addDevice(); });
+    edit_ = button(QStringLiteral("编辑"), [this] {
+        const int index = selectedIndex();
+        if (index >= 0) editDevice(entries_.at(index).toObject().value("number").toString());
+    });
     remove_ = button(QStringLiteral("移除"), [this] {
         const int index = selectedIndex();
-        if (index < 0 || QMessageBox::question(this, windowTitle(), QStringLiteral("移除这台已保存的设备？")) != QMessageBox::Yes) return;
-        auto devices = entries_;
-        devices.removeAt(index);
-        write(std::move(devices));
+        if (index >= 0) removeDevice(entries_.at(index).toObject().value("number").toString());
     });
     button(QStringLiteral("刷新"), [this] { load(); });
-    import_ = button(QStringLiteral("导入旧地址簿"), [this] {
-        bool accepted{};
-        auto password = QInputDialog::getText(this, windowTitle(), QStringLiteral("输入旧地址簿的独立密码"),
-            QLineEdit::Password, {}, &accepted);
-        if (accepted && !password.isEmpty()) {
-            legacy_secret_ = password.toUtf8();
-            if (!request(Pending::import_legacy, P2P_BOOK_LOAD_LEGACY)) clear(legacy_secret_);
-        }
-        password.fill(u'\0');
-    });
+    import_ = button(QStringLiteral("导入旧地址簿"), [this] { importLegacyBook(); });
     entries->addLayout(actions);
     contentLayout()->addWidget(entries_area_, 1);
     status_ = new QLabel(this);
@@ -173,8 +165,90 @@ AddressBookDialog::~AddressBookDialog() {
     clear(legacy_secret_);
 }
 
+QString AddressBookDialog::statusText() const {
+    return status_ ? status_->text() : QString{};
+}
+
+QVector<AddressBookDialog::Entry> AddressBookDialog::entries() const {
+    QVector<Entry> result;
+    result.reserve(entries_.size());
+    for (const auto& value : entries_) {
+        const auto entry = value.toObject();
+        const auto number = entry.value("number").toString();
+        result.push_back({
+            number,
+            entry.value("name").toString(),
+            entry.value("code").toString(),
+            states_.value(number).toString(),
+        });
+    }
+    return result;
+}
+
+std::optional<AddressBookDialog::Entry> AddressBookDialog::find(const QString& number) const {
+    const int index = indexOf(number);
+    if (index < 0) return std::nullopt;
+    const auto entry = entries_.at(index).toObject();
+    return Entry{
+        number,
+        entry.value("name").toString(),
+        entry.value("code").toString(),
+        states_.value(number).toString(),
+    };
+}
+
+void AddressBookDialog::notifyChanged() {
+    if (on_changed_) on_changed_();
+}
+
+int AddressBookDialog::indexOf(const QString& number) const {
+    for (int i = 0; i < entries_.size(); ++i) {
+        if (entries_.at(i).toObject().value("number").toString() == number) return i;
+    }
+    return -1;
+}
+
 void AddressBookDialog::load() {
     if (pending_ == Pending::none) request(Pending::load, P2P_BOOK_LOAD);
+}
+
+void AddressBookDialog::addDevice() {
+    if (!unlocked()) return;
+    edit(false);
+}
+
+void AddressBookDialog::editDevice(const QString& number) {
+    if (!unlocked() || indexOf(number) < 0) return;
+    edit(true, number);
+}
+
+void AddressBookDialog::removeDevice(const QString& number) {
+    const int index = indexOf(number);
+    if (index < 0 || pending_ != Pending::none) return;
+    auto* host = isVisible() ? static_cast<QWidget*>(this) : parentWidget();
+    const auto entry = entries_.at(index).toObject();
+    const auto label = entry.value("name").toString().isEmpty() ? number : entry.value("name").toString();
+    QMessageBox confirm(QMessageBox::Question, QStringLiteral("移除设备"),
+        QStringLiteral("确定从我的设备中移除「%1」？").arg(label), QMessageBox::Yes | QMessageBox::No, host);
+    confirm.setTextFormat(Qt::PlainText);
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes) return;
+    auto devices = entries_;
+    devices.removeAt(index);
+    write(std::move(devices));
+}
+
+void AddressBookDialog::importLegacyBook() {
+    if (!unlocked()) return;
+    auto* host = isVisible() ? static_cast<QWidget*>(this) : parentWidget();
+    bool accepted{};
+    auto password = QInputDialog::getText(host, QStringLiteral("导入旧地址簿"),
+        QStringLiteral("输入旧地址簿的独立密码"), QLineEdit::Password, {}, &accepted);
+    if (accepted && !password.isEmpty()) {
+        legacy_secret_ = password.toUtf8();
+        if (!request(Pending::import_legacy, P2P_BOOK_LOAD_LEGACY)) clear(legacy_secret_);
+    }
+    password.fill(u'\0');
 }
 
 bool AddressBookDialog::request(Pending next, unsigned operation, const QJsonObject& body) {
@@ -222,6 +296,7 @@ void AddressBookDialog::complete(const QByteArray& response, const QString& erro
         saveDevice(device.number, device.name, device.code, device.preserve_name);
     }
     updateControls();
+    notifyChanged();
 }
 
 void AddressBookDialog::read(const QJsonObject& response) {
@@ -340,32 +415,47 @@ void AddressBookDialog::saveDevice(const QString& number, const QString& name, c
     write(std::move(updated));
 }
 
-void AddressBookDialog::edit(bool existing) {
-    const auto index = selectedIndex();
+void AddressBookDialog::edit(bool existing, const QString& target_number) {
+    const auto index = existing ? (target_number.isEmpty() ? selectedIndex() : indexOf(target_number)) : -1;
     if (existing && index < 0) return;
     const auto selected = existing ? entries_.at(index).toObject() : QJsonObject{};
-    FramelessDialog editor(existing ? QStringLiteral("编辑设备") : QStringLiteral("添加设备"), false, this);
+    auto* host = isVisible() ? static_cast<QWidget*>(this) : parentWidget();
+    FramelessDialog editor(existing ? QStringLiteral("编辑设备") : QStringLiteral("添加设备"), false, host);
+    editor.resize(420, 220);
     auto* fields = new QFormLayout;
     auto* number = new QLineEdit(selected.value("number").toString(), &editor);
-    number->setMaxLength(9);
+    number->setMaxLength(14);
+    number->setPlaceholderText(QStringLiteral("输入九位机器号"));
     number->setReadOnly(existing);
     auto* name = new QLineEdit(selected.value("name").toString(), &editor);
     name->setMaxLength(80);
+    name->setPlaceholderText(QStringLiteral("可选，便于在左侧边栏辨认"));
     auto* code = new QLineEdit(selected.value("code").toString(), &editor);
     code->setEchoMode(QLineEdit::Password);
     code->setMaxLength(64);
+    code->setPlaceholderText(QStringLiteral("输入 8 至 64 位连接码"));
     fields->addRow(QStringLiteral("机器号"), number);
     fields->addRow(QStringLiteral("备注"), name);
     fields->addRow(QStringLiteral("连接码"), code);
     editor.contentLayout()->addLayout(fields);
+    auto* buttons = new QHBoxLayout;
+    buttons->addStretch(1);
+    auto* cancel = new QPushButton(QStringLiteral("取消"), &editor);
     auto* save = new QPushButton(QStringLiteral("保存"), &editor);
-    editor.contentLayout()->addWidget(save);
+    save->setObjectName(QStringLiteral("primary"));
+    buttons->addWidget(cancel);
+    buttons->addWidget(save);
+    editor.contentLayout()->addLayout(buttons);
+    QObject::connect(cancel, &QPushButton::clicked, &editor, &QDialog::reject);
+    QString normalized_number;
     QObject::connect(save, &QPushButton::clicked, &editor, [&] {
-        if (!validEntry({{"number", number->text()}, {"name", name->text()}, {"code", code->text()}})) {
+        normalized_number = number->text();
+        normalized_number.remove(u' ');
+        if (!validEntry({{"number", normalized_number}, {"name", name->text().trimmed()}, {"code", code->text()}})) {
             QMessageBox::warning(&editor, editor.windowTitle(), QStringLiteral("请输入九位机器号和 8～64 位连接码。"));
             return;
         }
         editor.accept();
     });
-    if (editor.exec() == QDialog::Accepted) saveDevice(number->text(), name->text().trimmed(), code->text());
+    if (editor.exec() == QDialog::Accepted) saveDevice(normalized_number, name->text().trimmed(), code->text());
 }

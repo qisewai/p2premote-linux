@@ -84,7 +84,8 @@ LinuxHostSession::LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSes
         cb.on_minirtc = [this](const std::string& payload) { OnMiniRtcSignal(payload); };
         cb.on_ended = [this](const std::string& reason) { OnClientEnded(reason); };
         server_ = std::make_unique<LanSignalServer>(
-            config_.display_name, config_.port, config_.access_code, std::move(cb), config_.discovery_port, config_.lan_trust);
+            config_.display_name, config_.port, config_.access_code, std::move(cb), config_.discovery_port, config_.lan_trust,
+            nullptr, config_.lan_host_id, config_.lan_code_expires_at);
         if (!server_->Start()) return;
     }
     capture_thread_ = std::jthread([this](std::stop_token stop) { CaptureLoop(stop); });

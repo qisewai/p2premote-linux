@@ -36,7 +36,8 @@ class DirectSignalServer final : public ISignalTransport {
 public:
     DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address, std::uint16_t port,
         std::wstring access_code, std::uint16_t discovery_port = kLanDiscoveryPort, bool browser_enabled = false,
-        std::shared_ptr<LanTrustHost> trust = {}, std::filesystem::path browser_certificate_dir = {});
+        std::shared_ptr<LanTrustHost> trust = {}, std::filesystem::path browser_certificate_dir = {},
+        std::string lan_host_id = {}, std::int64_t expires_at = 0);
     ~DirectSignalServer() override;
 
     void Send(std::string kind, std::string payload = {}) override;
@@ -48,7 +49,7 @@ public:
 private:
     void Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port, std::wstring access_code,
         std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
-        const std::filesystem::path& browser_certificate_dir);
+        const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;
@@ -63,7 +64,7 @@ private:
 class DirectSignalClient final : public ISignalTransport {
 public:
     DirectSignalClient(std::shared_ptr<StreamEvents> events, std::wstring host_address, std::uint16_t port,
-        std::wstring access_code, bool takeover = false);
+        std::wstring access_code, bool takeover = false, std::string expected_id = {});
     ~DirectSignalClient() override;
 
     void Send(std::string kind, std::string payload = {}) override;
@@ -71,7 +72,7 @@ public:
     void ConfirmLanHost(bool allowed) noexcept override;
 
 private:
-    void Run(std::stop_token stop, std::wstring host_address, std::uint16_t port, std::wstring access_code, bool takeover);
+    void Run(std::stop_token stop, std::wstring host_address, std::uint16_t port, std::wstring access_code, bool takeover, std::string_view expected_id);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;

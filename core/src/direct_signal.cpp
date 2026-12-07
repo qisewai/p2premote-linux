@@ -1,6 +1,7 @@
 #include <p2premote/session_policy.h>
 
 #include "direct_signal.h"
+#include <p2premote/lan_device.h>
 #include "lan_browser.h"
 #include "lan_socket_io.h"
 #include "win_lan_trust.h"
@@ -385,14 +386,16 @@ bool SameLan(const sockaddr_in& local, const sockaddr_in& peer) {
 
 DirectSignalServer::DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address,
     std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled,
-    std::shared_ptr<LanTrustHost> trust, std::filesystem::path browser_certificate_dir)
+    std::shared_ptr<LanTrustHost> trust, std::filesystem::path browser_certificate_dir,
+    std::string lan_host_id, std::int64_t expires_at)
     : events_(std::move(events)),
       worker_([this, bind_address = std::move(bind_address), port, access_code = std::move(access_code),
                discovery_port, browser_enabled, trust = std::move(trust),
-               browser_certificate_dir = std::move(browser_certificate_dir)](std::stop_token stop) mutable {
+               browser_certificate_dir = std::move(browser_certificate_dir), lan_host_id = std::move(lan_host_id), expires_at](std::stop_token stop) mutable {
           try {
               const WinrtApartment apartment;
-              Run(stop, bind_address, port, access_code, discovery_port, browser_enabled, std::move(trust), browser_certificate_dir);
+              Run(stop, bind_address, port, access_code, discovery_port, browser_enabled, std::move(trust), browser_certificate_dir,
+                  lan_host_id, expires_at);
           } catch (const std::exception& error) {
               if (!stop.stop_requested()) {
                   events_->Push({StreamEventType::error, {}, error.what()});
@@ -424,12 +427,12 @@ void DirectSignalServer::ReplacePeerEvents(std::shared_ptr<StreamEvents> events)
 
 void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port,
     std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
-    const std::filesystem::path& browser_certificate_dir) {
+    const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at) {
     EnsureWinsock();
     if (!port) port = kLanDefaultPort;
     const auto key = DeriveAccessKey(access_code);
     if (access_code.empty() && !trust) trust = WinLanHostTrust();
-    const auto instance_id = trust ? trust->Identity().DeviceId() : RandomHex(8);
+    const auto instance_id = trust ? trust->Identity().DeviceId() : lan_host_id.empty() ? RandomHex(8) : std::string(lan_host_id);
     const auto host_name = ComputerDisplayName();
 
     SocketHandle listen_sock(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -529,7 +532,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
     LanTlsFrameReader trusted_reader;
     std::string active_id, active_owner;
     bool active_remembered{}, active_approved{};
-    std::string active_host_mac;
+    std::string active_host_mac, active_identity_mac;
     bool browser_accepted{};
     bool browser_joined{};
     ULONGLONG next_beacon = 0;
@@ -543,6 +546,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         std::string address;
         LanViewerAuthorization authorization;
         std::string host_mac;
+        std::string identity_mac{};
     };
     std::optional<Admission> replacement;
     std::future<Admission> pending_admission;
@@ -558,6 +562,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         active_owner.clear();
         active_remembered = active_approved = false;
         active_host_mac.clear();
+        active_identity_mac.clear();
         browser_accepted = browser_joined = false;
     };
     const auto send_client = [&](const JsonObject& message) {
@@ -576,7 +581,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         events_->Push({StreamEventType::signal, preserve_listener ? "lan_peer_closed" : "ended", std::move(reason)});
     };
     const auto admit = [trust](Admission candidate, bool occupied, std::stop_token cancel) -> Admission {
-        auto& [socket, tls, browser, address, authorization, host_mac] = candidate;
+        auto& [socket, tls, browser, address, authorization, host_mac, identity_mac] = candidate;
         if (browser) {
             JsonObject request{nullptr};
             if (!browser->ReadAuth(request, cancel) || request.GetNamedString(L"type", L"") != L"request_control") return {};
@@ -668,11 +673,16 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             send(TypedMessage("error", "设备正在被其他主控连接"));
             return;
         }
+        if (LanCodeExpired(expires_at)) {
+            send(TypedMessage("error", "本机连接码已过期"));
+            return;
+        }
         const auto host_nonce = RandomHex(32);
         JsonObject challenge;
         challenge.SetNamedValue(L"type", JsonValue::CreateStringValue(L"challenge"));
         challenge.SetNamedValue(L"nonce", JsonValue::CreateStringValue(winrt::to_hstring(host_nonce)));
         challenge.SetNamedValue(L"host_name", JsonValue::CreateStringValue(host_name));
+        if (!lan_host_id.empty()) challenge.SetNamedValue(L"host_id", JsonValue::CreateStringValue(winrt::to_hstring(lan_host_id)));
         challenge.SetNamedValue(L"version", JsonValue::CreateNumberValue(1));
         challenge.SetNamedValue(L"code_takeover", JsonValue::CreateBooleanValue(code_takeover));
         JsonObject auth_msg{nullptr};
@@ -692,6 +702,10 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                 VerifyLanProof(host_nonce, viewer_nonce, role, viewer_hmac,
                     [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEquals);
         };
+        if (LanCodeExpired(expires_at)) {
+            send(TypedMessage("error", "本机连接码已过期"));
+            return;
+        }
         const bool takeover = code_takeover && matches(LanProofRole::viewer_takeover);
         if (takeover || matches(LanProofRole::viewer)) {
             failures.erase(peer_ip);
@@ -700,7 +714,10 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                 return;
             }
             auto host_mac = HmacSha256Hex(key, LanProofMessage(host_nonce, viewer_nonce, LanProofRole::host));
-            replacement.emplace(Admission{std::move(incoming), {}, std::move(browser), peer_ip, {}, std::move(host_mac)});
+            auto identity_mac = lan_host_id.empty() ? std::string{} :
+                HmacSha256Hex(key, LanHostIdentityProof(host_nonce, viewer_nonce, lan_host_id));
+            replacement.emplace(Admission{std::move(incoming), {}, std::move(browser), peer_ip, {},
+                std::move(host_mac), std::move(identity_mac)});
             if (client_sock) close_peer("另一台主控已接管连接", true);
         } else {
             if (++failure.count >= kMaxAuthFailures) {
@@ -749,6 +766,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                 active_owner = std::move(candidate.authorization.owner_id);
                 active_remembered = candidate.authorization.decision == LanTrustDecision::remember;
                 active_host_mac = std::move(candidate.host_mac);
+                active_identity_mac = std::move(candidate.identity_mac);
                 client_sock = std::move(candidate.socket);
                 client_tls = std::move(candidate.tls);
                 browser_client = std::move(candidate.browser);
@@ -789,6 +807,8 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                     obj.SetNamedValue(L"type", JsonValue::CreateStringValue(L"accepted"));
                     obj.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
                     obj.SetNamedValue(L"hmac", JsonValue::CreateStringValue(winrt::to_hstring(active_host_mac)));
+                    if (!active_identity_mac.empty()) obj.SetNamedValue(L"host_id_hmac",
+                        JsonValue::CreateStringValue(winrt::to_hstring(active_identity_mac)));
                     ok = client_tls && !browser_client ? SendLanFrame(*client_tls, payload, stop) : send_client(obj);
                     active_approved = ok;
                     browser_accepted = ok && static_cast<bool>(browser_client);
@@ -891,7 +911,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
 }
 
 DirectSignalClient::DirectSignalClient(std::shared_ptr<StreamEvents> events, std::wstring host_address,
-    std::uint16_t port, std::wstring access_code, bool takeover)
+    std::uint16_t port, std::wstring access_code, bool takeover, std::string expected_id)
     : events_(std::move(events)) {
     if (access_code.empty()) {
         trusted_ = std::make_unique<LanTrustClient>(winrt::to_string(host_address), port ? port : kLanDefaultPort,
@@ -919,11 +939,12 @@ DirectSignalClient::DirectSignalClient(std::shared_ptr<StreamEvents> events, std
             }, takeover);
         return;
     }
-    worker_ = std::jthread([this, host_address = std::move(host_address), port, access_code = std::move(access_code), takeover](
+    worker_ = std::jthread([this, host_address = std::move(host_address), port, access_code = std::move(access_code), takeover,
+        expected_id = std::move(expected_id)](
                   std::stop_token stop) {
           try {
               const WinrtApartment apartment;
-              Run(stop, host_address, port, access_code, takeover);
+              Run(stop, host_address, port, access_code, takeover, expected_id);
           } catch (const std::exception& error) {
               if (!stop.stop_requested()) {
                   events_->Push({StreamEventType::signal_lost, {}, error.what()});
@@ -962,7 +983,7 @@ void DirectSignalClient::EndSession() noexcept {
 }
 
 void DirectSignalClient::Run(std::stop_token stop, std::wstring host_address, std::uint16_t port,
-    std::wstring access_code, bool takeover) {
+    std::wstring access_code, bool takeover, std::string_view expected_id) {
     EnsureWinsock();
     if (!port) port = kLanDefaultPort;
     const auto key = DeriveAccessKey(access_code);
@@ -1026,6 +1047,11 @@ void DirectSignalClient::Run(std::stop_token stop, std::wstring host_address, st
         return;
     }
 
+    const auto host_id = winrt::to_string(first.GetNamedString(L"host_id", L""));
+    if ((!host_id.empty() && !ValidLanHostId(host_id)) || (!expected_id.empty() && host_id != expected_id)) {
+        events_->Push({StreamEventType::error, {}, "目标地址上的设备与收藏设备不一致"});
+        return;
+    }
     const auto viewer_nonce = RandomHex(32);
     const auto role = takeover && first.GetNamedBoolean(L"code_takeover", false) ? LanProofRole::viewer_takeover : LanProofRole::viewer;
     const auto viewer_mac = HmacSha256Hex(key, LanProofMessage(host_nonce, viewer_nonce, role));
@@ -1051,6 +1077,15 @@ void DirectSignalClient::Run(std::stop_token stop, std::wstring host_address, st
         !ConstantTimeEquals(host_mac, expected_host_mac)) {
         events_->Push({StreamEventType::error, {}, "被控端身份校验失败"});
         return;
+    }
+    if (!host_id.empty()) {
+        const auto identity_mac = winrt::to_string(reply.GetNamedString(L"host_id_hmac", L""));
+        if (!ConstantTimeEquals(identity_mac, HmacSha256Hex(key, LanHostIdentityProof(host_nonce, viewer_nonce, host_id)))) {
+            events_->Push({StreamEventType::error, {}, "被控端设备标识校验失败"});
+            return;
+        }
+        events_->Push({StreamEventType::signal, "lan_identity", host_id});
+        events_->Push({StreamEventType::signal, "lan_name", winrt::to_string(first.GetNamedString(L"host_name", L""))});
     }
     events_->Push({StreamEventType::signal, "accepted", winrt::to_string(reply.GetNamedString(L"payload", L"control"))});
 

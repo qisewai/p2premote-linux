@@ -260,11 +260,12 @@ DeviceSession* DeviceSessions::cloud(p2p_account* account, const QString& id, co
 
 DeviceSession* DeviceSessions::local(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options) {
     const auto endpoint = QStringLiteral("%1:%2").arg(QString::fromStdWString(lan.host)).arg(lan.port);
-    return acquire(endpoint, name.isEmpty() ? endpoint : name, nullptr, &lan, nullptr, options);
+    return acquire(endpoint + u'/' + lan.expected_id, name.isEmpty() ? endpoint : name, nullptr, &lan, nullptr, options);
 }
 
-DeviceSession* DeviceSessions::machine(p2p_account* account, const MachineConnectOptions& machine, const LaunchOptions& options) {
-    return acquire(machine.server + u'/' + machine.number, machine.number, account, nullptr, &machine, options);
+DeviceSession* DeviceSessions::machine(p2p_account* account, const MachineConnectOptions& machine,
+    const LaunchOptions& options, const QString& name) {
+    return acquire(machine.server + u'/' + machine.number, name.isEmpty() ? machine.number : name, account, nullptr, &machine, options);
 }
 
 DeviceSession* DeviceSessions::acquire(const QString& device, const QString& name, p2p_account* account,
@@ -282,6 +283,10 @@ DeviceSession* DeviceSessions::acquire(const QString& device, const QString& nam
             if (!session->hasPortForwardWindow()) sessions_.erase(key);
             else if (session->active()) session->stop();
         }, Qt::QueuedConnection);
+    } else if (lan && !slot->active() && slot->driver()->handle()) {
+        auto code = QString::fromStdWString(lan->access_code).toUtf8();
+        p2p_stream_set_lan_code(slot->driver()->handle(), code.constData());
+        code.fill('\0');
     } else if (machine) {
         slot->updateMachineCode(machine->code);
     }
@@ -290,6 +295,10 @@ DeviceSession* DeviceSessions::acquire(const QString& device, const QString& nam
 
 bool DeviceSessions::activeCloud(const QString& id) const {
     const auto it = sessions_.find(QStringLiteral("cloud:") + id);
+    return it != sessions_.end() && it->second->active();
+}
+bool DeviceSessions::activeMachine(const QString& server, const QString& number) const {
+    const auto it = sessions_.find(QStringLiteral("machine:") + server + u'/' + number);
     return it != sessions_.end() && it->second->active();
 }
 bool DeviceSessions::busy() const {

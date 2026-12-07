@@ -23,13 +23,6 @@ namespace {
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
 constexpr DWORD kDwmwcpRound = 2;
 
-QSize resizeFrameSize(HWND hwnd) {
-    const UINT dpi = GetDpiForWindow(hwnd);
-    const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-    return {GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding,
-        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding};
-}
-
 } // namespace
 
 void applyWin32FramelessChrome(QWidget* window, bool allow_maximize, FramelessBorder border) {
@@ -56,24 +49,19 @@ void applyWin32FramelessChrome(QWidget* window, bool allow_maximize, FramelessBo
         SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result, FramelessBorder border) {
+bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* result, FramelessBorder) {
     const auto* msg = static_cast<const MSG*>(native_msg);
     if (msg->message == WM_NCCALCSIZE && msg->wParam) {
-        auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam)->rgrc[0];
-        if (GetWindowLongPtrW(msg->hwnd, GWL_STYLE) & WS_THICKFRAME) {
-            if (IsZoomed(msg->hwnd)) {
-                // The maximized resize frame extends beyond the monitor work area.
-                const auto monitor = MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST);
-                MONITORINFO info{};
-                info.cbSize = sizeof(info);
-                RECT visible{};
-                if (GetMonitorInfoW(monitor, &info) && IntersectRect(&visible, &client, &info.rcWork)) {
-                    client = visible;
-                }
-            } else if (border == FramelessBorder::Hidden && !window->isFullScreen()) {
-                // Keep the invisible resize frame outside the native video child.
-                const auto frame = resizeFrameSize(msg->hwnd);
-                InflateRect(&client, -frame.width(), -frame.height());
+        // Use the entire window as client area so Windows never paints a native caption bar.
+        // Maximized windows have an invisible resize border extending outside the monitor work area.
+        if (IsZoomed(msg->hwnd) && (GetWindowLongPtrW(msg->hwnd, GWL_STYLE) & WS_THICKFRAME)) {
+            auto& client = reinterpret_cast<NCCALCSIZE_PARAMS*>(msg->lParam)->rgrc[0];
+            const auto monitor = MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO info{};
+            info.cbSize = sizeof(info);
+            RECT visible{};
+            if (GetMonitorInfoW(monitor, &info) && IntersectRect(&visible, &client, &info.rcWork)) {
+                client = visible;
             }
         }
         *result = 0;
@@ -83,16 +71,15 @@ bool handleWin32FramelessChrome(QWidget* window, void* native_msg, qintptr* resu
 
     const auto dpr = window->devicePixelRatioF();
     const int margin = std::max(4, static_cast<int>(6 * dpr));
-    const auto frame = border == FramelessBorder::Hidden ? resizeFrameSize(msg->hwnd) : QSize(margin, margin);
     RECT rect{};
     if (!GetWindowRect(msg->hwnd, &rect)) return false;
 
     const int x = GET_X_LPARAM(msg->lParam);
     const int y = GET_Y_LPARAM(msg->lParam);
-    const bool left = x >= rect.left && x < rect.left + frame.width();
-    const bool right = x >= rect.right - frame.width() && x < rect.right;
-    const bool top = y >= rect.top && y < rect.top + frame.height();
-    const bool bottom = y >= rect.bottom - frame.height() && y < rect.bottom;
+    const bool left = x >= rect.left && x < rect.left + margin;
+    const bool right = x >= rect.right - margin && x < rect.right;
+    const bool top = y >= rect.top && y < rect.top + margin;
+    const bool bottom = y >= rect.bottom - margin && y < rect.bottom;
 
     if (top && left) { *result = HTTOPLEFT; return true; }
     if (top && right) { *result = HTTOPRIGHT; return true; }

@@ -34,7 +34,7 @@ if (connectionApproval) {
     start.textContent = "连接或接管";
 } else if (serviceHosted && !accountHosted) {
     codeField.minLength = 6;
-    codeField.maxLength = 32;
+    codeField.maxLength = 64;
 }
 
 const host = "host";
@@ -529,8 +529,8 @@ if (accountHosted) {
     form.addEventListener("submit", event => {
         event.preventDefault();
         const code = codeField.value.trim();
-        if (!connectionApproval && (serviceHosted ? code.length < 6 || code.length > 32 : !/^[0-9a-f]{64}$/i.test(code))) {
-            status.textContent = serviceHosted ? "请输入客户端中的 6～32 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
+        if (!connectionApproval && (serviceHosted ? code.length < 6 || code.length > 64 : !/^[0-9a-f]{64}$/i.test(code))) {
+            status.textContent = serviceHosted ? "请输入客户端中的 6～64 位局域网验证码。" : "请输入测试服务生成的 64 位验证码。";
             return;
         }
         connectDesktop({ code });

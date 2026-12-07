@@ -76,12 +76,7 @@ constexpr int kTabTextGap = 4;
 constexpr qreal kTopRadius = 10.0;
 constexpr qreal kFootRadius = 8.0;
 
-#if defined(Q_OS_WIN)
-// Qt accounts for the native resize frame while we draw the title bar ourselves.
-constexpr auto kRemoteWindowFlags = Qt::Window;
-#else
 constexpr auto kRemoteWindowFlags = Qt::Window | Qt::FramelessWindowHint;
-#endif
 
 QColor tabActiveColor(const ThemePalette& theme) {
     return theme.is_dark ? QColor(theme.surface_alt) : QColor(theme.surface);
@@ -1210,6 +1205,7 @@ void RemoteWindow::toggleFullscreen() {
         topbar_->show();
         if (was_maximized_) showMaximized();
         else showNormal();
+        applyWin32FramelessChrome(this, true, FramelessBorder::Hidden);
         refreshChrome();
     }
     if (auto* session = currentSession()) session->syncVideo();

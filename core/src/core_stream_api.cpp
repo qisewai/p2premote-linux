@@ -9,8 +9,13 @@
 #include "win_lan_trust.h"
 #include "../../host/service_storage.h"
 
+#include <p2premote/lan_device.h>
+
+#include <algorithm>
 #include <commctrl.h>
+#include <cstring>
 #include <objbase.h>
+#include <windowsx.h>
 #include <deque>
 #include <memory>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -120,6 +125,25 @@ struct p2p_stream {
             self.input.Attach(nullptr);
             RemoveWindowSubclass(window, SurfaceProc, 1);
         } else if (message == WM_NCHITTEST) {
+            // Let the frameless parent window handle outer edge resize hits.
+            if (const HWND root = GetAncestor(window, GA_ROOT);
+                root && !IsZoomed(root) && (GetWindowLongPtrW(root, GWL_STYLE) & WS_THICKFRAME)) {
+                RECT rect{};
+                if (GetWindowRect(root, &rect)) {
+                    const HMONITOR monitor = MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST);
+                    MONITORINFO info{sizeof(info)};
+                    const bool fullscreen = monitor && GetMonitorInfoW(monitor, &info) && EqualRect(&rect, &info.rcMonitor);
+                    if (!fullscreen) {
+                        const int margin = (std::max)(4, MulDiv(6, static_cast<int>(GetDpiForWindow(root)), 96));
+                        const int x = GET_X_LPARAM(lparam);
+                        const int y = GET_Y_LPARAM(lparam);
+                        if (x < rect.left + margin || x >= rect.right - margin
+                            || y < rect.top + margin || y >= rect.bottom - margin) {
+                            return HTTRANSPARENT;
+                        }
+                    }
+                }
+            }
             // STATIC normally lets mouse input pass through to the Qt parent.
             return DefWindowProcW(window, message, wparam, lparam);
         } else if (message == WM_ERASEBKGND) {
@@ -244,7 +268,7 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         const auto& opt = Required(options);
         const auto code = FromUtf8(opt.access_code);
         if (!ValidLanAccessCode(opt.access_code ? opt.access_code : "")) {
-            throw std::invalid_argument("请输入 6 至 32 位局域网验证码");
+            throw std::invalid_argument("请输入 6 至 64 位局域网连接码");
         }
         if (!host && (!opt.host_address || !*opt.host_address || !video_parent)) {
             throw std::invalid_argument("请输入目标 IP 地址并创建视频窗口");
@@ -254,6 +278,7 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
         connection.lan_host = FromUtf8(opt.host_address);
         connection.lan_port = opt.port ? opt.port : kLanDefaultPort;
         connection.lan_access_code = code;
+        if (host) connection.lan_identity_directory = WinLanViewerIdentityDirectory().parent_path() / L"lan-host";
         connection.auto_control = host && (opt.auto_control != 0);
         if (opt.ice_trace_directory && *opt.ice_trace_directory) {
             connection.ice_trace_dir = std::filesystem::absolute(FromUtf8(opt.ice_trace_directory));
@@ -314,6 +339,30 @@ p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v
 p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
     const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
     return CreateMachineStream(account, false, target, machine, options);
+}
+
+int32_t p2p_stream_set_lan_code(p2p_stream* stream, const char* access_code) {
+    return Guard([&] { Required(stream).session.SetLanCode(FromUtf8(access_code)); });
+}
+
+int32_t p2p_lan_device_number(const char* id, char number[10]) {
+    if (!id || !number) return P2P_ERROR;
+    const auto value = p2premote::LanHostNumber(id);
+    if (value.empty()) return P2P_ERROR;
+    std::memcpy(number, value.c_str(), 10);
+    return P2P_OK;
+}
+
+int32_t p2p_stream_expect_lan_device(p2p_stream* stream, const char* id) {
+    return Guard([&] { Required(stream).session.SetExpectedLanId(id ? id : ""); });
+}
+
+const char* p2p_stream_lan_device_id(const p2p_stream* stream) {
+    return stream ? stream->session.LanDeviceId() : "";
+}
+
+const char* p2p_stream_lan_device_name(const p2p_stream* stream) {
+    return stream ? stream->session.LanDeviceName() : "";
 }
 
 int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {
@@ -469,6 +518,17 @@ int32_t p2p_service_start_console_host(p2p_stream* stream) {
         state.session.UseConsoleCapture();
         state.session.Start(nullptr, nullptr, StreamFrameRate::fps60);
         state.SyncState();
+    });
+}
+
+int32_t p2p_service_configure_lan_identity(p2p_stream* stream, int64_t expires_at) {
+    return Guard([&] {
+        const auto root = service::ServiceDirectory();
+        const auto directory = root / L"lan-host";
+        if (root.empty() || !service::IsProtectedDirectory(root) || !service::EnsureProtectedDirectory(directory)) {
+            throw std::runtime_error("无法保护局域网设备标识");
+        }
+        Required(stream).session.SetLanHostIdentity(directory, expires_at);
     });
 }
 
