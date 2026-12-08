@@ -46,6 +46,7 @@ class DataChannelConnection : public ConnectionInterface {
   int UpdateVideoSettings(VideoQuality quality, int frame_rate,
                           VideoDegradationPreference preference) override;
   int UpdateVideoBitrateLimit(int max_bitrate_bps) override;
+  int SetLiveVideoTargetBitrate(int bitrate_bps) override;
 
   void ProcessIceWorkMsg(const IceWorkMsg& msg) override;
 

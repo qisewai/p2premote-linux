@@ -6,5 +6,6 @@
         SetAudioSendPaused;
         SetVideoSendPaused;
         UpdateVideoSettings;
+        SetLiveVideoTargetBitrate;
     local: *;
 };

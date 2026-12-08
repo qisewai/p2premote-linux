@@ -422,6 +422,18 @@ std::vector<ProbeClusterConfig> ProbeController::RequestProbe(
   return MaybeProbeAfterDrop(at_time);
 }
 
+std::vector<ProbeClusterConfig> ProbeController::RequestProbeAfterAlr(
+    Timestamp at_time) {
+  // Only advance the first pending recovery trial. Later attempts keep their
+  // original spacing and all trials still pass the same congestion checks.
+  if (!relay_path_ && pending_drop_recovery_ &&
+      pending_drop_recovery_->attempts == 0 && recovery_network_healthy_) {
+    pending_drop_recovery_->next_attempt = at_time;
+    return MaybeProbeAfterDrop(at_time);
+  }
+  return {};
+}
+
 std::vector<ProbeClusterConfig> ProbeController::MaybeProbeAfterDrop(
     Timestamp at_time) {
   if (!pending_drop_recovery_) return {};

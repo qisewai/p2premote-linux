@@ -138,6 +138,11 @@ int DataChannelConnection::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return dc_ready_ && transport ? transport->UpdateVideoBitrateLimit(max_bitrate_bps) : -1;
 }
 
+int DataChannelConnection::SetLiveVideoTargetBitrate(int bitrate_bps) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  return dc_ready_ && transport ? transport->SetLiveVideoTargetBitrate(bitrate_bps) : -1;
+}
+
 void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
   if ((!info_.transmission_id.empty() && !msg.transmission_id.empty() &&
        msg.transmission_id != info_.transmission_id) ||

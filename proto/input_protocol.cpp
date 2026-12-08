@@ -14,7 +14,9 @@ constexpr std::uint8_t media_version = 5;
 constexpr std::size_t media_header = 8;
 constexpr std::size_t capability_bytes = 10;
 constexpr std::size_t settings_bytes = 12;
-enum class MediaKind : std::uint8_t { capabilities = 1, request, reply };
+enum class MediaKind : std::uint8_t {
+    capabilities = 1, request, reply, browser_rate_support, automatic_request, automatic_reply, browser_feedback
+};
 
 void WriteLittleEndian(std::span<std::uint8_t> bytes, std::uint64_t value) {
     for (auto& byte : bytes) {
@@ -94,9 +96,31 @@ bool ValidMediaReply(const MediaSettings& value) noexcept {
     return ValidMediaSettings(settings);
 }
 
+bool ValidBrowserFeedback(const BrowserVideoFeedback& feedback) noexcept {
+    return feedback.sequence != 0 && feedback.receive_bps <= 100'000'000 &&
+        (feedback.loss_permille <= 1000 || feedback.loss_permille == BrowserVideoFeedback::unavailable);
+}
+
 } // namespace
 
 std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
+    if (std::holds_alternative<BrowserVideoRateSupport>(message)) {
+        return {media_version, static_cast<std::uint8_t>(MediaKind::browser_rate_support), 0, 0, 0, 0, 0, 0};
+    }
+    if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&message)) {
+        if (!ValidBrowserFeedback(*feedback)) return {};
+        std::array<std::uint8_t, 20> bytes{};
+        std::span wire(bytes);
+        wire[0] = media_version;
+        wire[1] = static_cast<std::uint8_t>(MediaKind::browser_feedback);
+        WriteLittleEndian(wire.subspan<4, 4>(), feedback->sequence);
+        WriteLittleEndian(wire.subspan<8, 4>(), feedback->receive_bps);
+        WriteLittleEndian(wire.subspan<12, 2>(), feedback->rtt_ms);
+        WriteLittleEndian(wire.subspan<14, 2>(), feedback->jitter_ms);
+        WriteLittleEndian(wire.subspan<16, 2>(), feedback->loss_permille);
+        wire[18] = feedback->path_generation;
+        return {bytes.begin(), bytes.end()};
+    }
     if (const auto* caps = std::get_if<MediaCapabilities>(&message)) {
         if (caps->video.size() > max_media_capabilities || !ValidSource(caps->source_width, caps->source_height) ||
             !std::ranges::all_of(caps->video, ValidCapability)) return {};
@@ -127,7 +151,9 @@ std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
     std::array<std::uint8_t, settings_bytes> bytes{};
     std::span wire(bytes);
     wire[0] = media_version;
-    wire[1] = static_cast<std::uint8_t>(request ? MediaKind::request : MediaKind::reply);
+    wire[1] = static_cast<std::uint8_t>(settings.automatic
+        ? (request ? MediaKind::automatic_request : MediaKind::automatic_reply)
+        : (request ? MediaKind::request : MediaKind::reply));
     wire[2] = settings.fps;
     wire[3] = static_cast<std::uint8_t>(settings.color);
     WriteLittleEndian(wire.subspan<4, 4>(), sequence);
@@ -138,6 +164,22 @@ std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
 std::optional<MediaMessage> DecodeMediaMessage(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < media_header || bytes[0] != media_version) return std::nullopt;
     const auto kind = static_cast<MediaKind>(bytes[1]);
+    if (kind == MediaKind::browser_feedback) {
+        if (bytes.size() != 20 || bytes[2] || bytes[3] || bytes[19]) return std::nullopt;
+        const auto sequence = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<4, 4>()));
+        const auto rate = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<8, 4>()));
+        const auto rtt = static_cast<std::uint16_t>(ReadLittleEndian(bytes.subspan<12, 2>()));
+        const auto jitter = static_cast<std::uint16_t>(ReadLittleEndian(bytes.subspan<14, 2>()));
+        const auto loss = static_cast<std::uint16_t>(ReadLittleEndian(bytes.subspan<16, 2>()));
+        const BrowserVideoFeedback feedback{sequence, rate, rtt, jitter, loss, bytes[18]};
+        if (!ValidBrowserFeedback(feedback)) return std::nullopt;
+        return feedback;
+    }
+    if (kind == MediaKind::browser_rate_support) {
+        if (bytes.size() != media_header ||
+            !std::ranges::all_of(bytes.subspan(2), [](auto byte) { return byte == 0; })) return std::nullopt;
+        return BrowserVideoRateSupport{};
+    }
     if (kind == MediaKind::capabilities) {
         const auto count = bytes[2];
         if (bytes[3] || count > max_media_capabilities || bytes.size() != media_header + count * capability_bytes) {
@@ -158,14 +200,16 @@ std::optional<MediaMessage> DecodeMediaMessage(std::span<const std::uint8_t> byt
         }
         return caps;
     }
-    if ((kind != MediaKind::request && kind != MediaKind::reply) || bytes.size() != settings_bytes) {
+    const bool request = kind == MediaKind::request || kind == MediaKind::automatic_request;
+    const bool automatic = kind == MediaKind::automatic_request || kind == MediaKind::automatic_reply;
+    if ((!request && kind != MediaKind::reply && kind != MediaKind::automatic_reply) || bytes.size() != settings_bytes) {
         return std::nullopt;
     }
     const auto sequence = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<4, 4>()));
     const MediaSettings settings{static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<8, 4>())),
-        bytes[2], static_cast<VideoColor>(bytes[3])};
+        bytes[2], static_cast<VideoColor>(bytes[3]), automatic};
     if (!sequence) return std::nullopt;
-    if (kind == MediaKind::request) {
+    if (request) {
         if (!ValidMediaSettings(settings)) return std::nullopt;
         return MediaSettingsRequest{sequence, settings};
     }

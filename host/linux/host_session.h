@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend_factory.h"
+#include "browser_video_rate.h"
 #include "desktop_access.h"
 #include "desktop_audio.h"
 #include "clipboard_relay.h"
@@ -77,6 +78,7 @@ private:
     void PublishState(std::string_view state);
     void CaptureLoop(std::stop_token stop);
     bool SendMedia(const MediaMessage& message);
+    bool SetBrowserVideoTarget(int bitrate);
     std::optional<DesktopAudioState> AudioState();
     void SendDesktopAudio(DesktopAudioState state, const char* data, std::size_t size);
     void HandleData(const char* data, std::size_t size, const char* remote_peer_id, std::size_t remote_peer_id_size,
@@ -103,6 +105,10 @@ private:
     PeerPtr* peer_{};
     MediaSettingsExchange media_;
     MediaCapabilities media_caps_;
+    BrowserVideoRate browser_rate_;
+    int browser_target_{};
+    bool browser_relay_{};
+    std::uint64_t next_browser_feedback_{};
     int console_lock_{-1};
     std::atomic_bool peer_active_{false};
     std::atomic_bool browser_peer_{false};

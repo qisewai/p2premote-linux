@@ -97,6 +97,7 @@ class ConnectionInterface {
   virtual int RequestAllVideoKeyFrames() = 0;
   // Legacy/web transports do not negotiate desktop live video settings.
   virtual int UpdateVideoBitrateLimit(int) { return -1; }
+  virtual int SetLiveVideoTargetBitrate(int) { return -1; }
   virtual int SetVideoSendPaused(bool) { return -1; }
   virtual int SetAudioSendPaused(bool) { return -1; }
   virtual int UpdateVideoResolution(int, int) { return -1; }

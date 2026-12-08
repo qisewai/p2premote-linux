@@ -48,6 +48,9 @@ class Stream {
   int source_width_ = 0;
   int source_height_ = 0;
   std::atomic_uint64_t video_generation_{0};
+  uint64_t target_generation_ = 0;  // Encode queue only.
+  int applied_target_bps_ = 0;
+  int64_t retry_target_at_ms_ = 0;
   uint64_t audio_sample_count_ = 0;
 };
 
@@ -103,6 +106,7 @@ class DataChannelTransport
   int UpdateVideoSettings(VideoQuality quality, int frame_rate,
                           VideoDegradationPreference preference);
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
+  int SetLiveVideoTargetBitrate(int bitrate_bps);
 
  public:
   void setState(State state) { state_ = state; }
@@ -160,6 +164,7 @@ class DataChannelTransport
   std::shared_ptr<TaskQueueLockFree> task_queue_encode_;
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::atomic<bool> shutdown_{false};
+  std::atomic<int> live_target_bps_{0};
 };
 }  // namespace minirtc
 #endif

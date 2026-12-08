@@ -198,6 +198,23 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
 
     std::shared_ptr<::rtc::Track> track_shared = track_ptr;
 
+    if (stream->target_generation_ != generation) {
+      stream->target_generation_ = generation;
+      stream->applied_target_bps_ = 0;
+      stream->retry_target_at_ms_ = 0;
+    }
+    const int target = self->live_target_bps_.load();
+    const int64_t now_ms = self->clock_->CurrentTimeMs();
+    if (target > 0 && stream->applied_target_bps_ != target && now_ms >= stream->retry_target_at_ms_) {
+      if (codec->SetTargetBitrate(target) == 0) {
+        stream->applied_target_bps_ = target;
+        LOG_DEBUG("Browser video encoder target applied: {} bps", target);
+      } else {
+        stream->retry_target_at_ms_ = now_ms + 1000;
+        LOG_WARN("Browser video encoder rejected live target: {} bps", target);
+      }
+    }
+
     if (should_force_i_frame) {
       codec->ForceIdr();
       LOG_INFO("Force I frame");
@@ -477,6 +494,14 @@ int DataChannelTransport::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return ReconfigureVideo(std::nullopt, max_bitrate_bps);
 }
 
+int DataChannelTransport::SetLiveVideoTargetBitrate(int bitrate_bps) {
+  std::shared_lock lock(video_streams_mutex_);
+  if (shutdown_.load() || !video_codec_inited_ || video_streams_.empty() ||
+      bitrate_bps <= 0 || bitrate_bps > media_config_.max_bitrate) return -1;
+  live_target_bps_.store(bitrate_bps);
+  return 0;
+}
+
 int DataChannelTransport::ReconfigureVideo(std::optional<int> frame_rate,
                                            std::optional<int> max_bitrate_bps) {
   // Discard queued work from replaced encoders. Release those encoders after
@@ -517,6 +542,7 @@ int DataChannelTransport::ReconfigureVideo(std::optional<int> frame_rate,
     stream->video_frame_cadence_ = {};
   }
   media_config_ = config;
+  if (max_bitrate_bps) live_target_bps_.store(0);
   return 0;
 }
 

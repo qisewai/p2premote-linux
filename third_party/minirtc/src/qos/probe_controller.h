@@ -154,6 +154,7 @@ class ProbeController {
   void SetAlrEndedTimeMs(int64_t alr_end_time);
 
   std::vector<ProbeClusterConfig> RequestProbe(Timestamp at_time);
+  std::vector<ProbeClusterConfig> RequestProbeAfterAlr(Timestamp at_time);
 
   void SetNetworkStateEstimate(webrtc::NetworkStateEstimate estimate);
 

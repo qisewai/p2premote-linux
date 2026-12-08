@@ -119,7 +119,33 @@ async function main() {
             await authorize();
             assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
         }
-        console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS and account-scope checks");
+        await page.goto(origin + "/?account=1");
+        await page.evaluate(() => {
+            let timestamp = 0;
+            window.rateFeedback = [];
+            Object.defineProperty(desktop, "videoWidth", {value: 1280});
+            active = {
+                browserFeedbackEnabled: true,
+                control: {readyState: "open", bufferedAmount: 0, send(bytes) {
+                    const packet = new DataView(bytes);
+                    if (packet.getUint8(0) === 5 && packet.getUint8(1) === 7) rateFeedback.push(packet.getUint16(12, true));
+                }},
+                socket: {readyState: WebSocket.CLOSED, close() {}},
+                peer: {close() {}, getStats() {
+                    timestamp += 300;
+                    return Promise.resolve(new Map([["video", {
+                        id: "video", type: "inbound-rtp", kind: "video", timestamp,
+                        bytesReceived: timestamp * 150, packetsReceived: timestamp / 5, packetsLost: 0,
+                    }]]));
+                }},
+            };
+            startDesktop(active);
+        });
+        await page.waitForFunction(() => window.rateFeedback.length >= 2);
+        assert.deepEqual(await page.evaluate(() => window.rateFeedback.slice(0, 2)), [65535, 65535]);
+        await page.locator("#disconnect").click();
+        assert.equal(await page.evaluate(() => active === undefined), true);
+        console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS, account scope and feedback without an ICE pair");
     } catch (error) {
         throw fixtureError || error;
     } finally {

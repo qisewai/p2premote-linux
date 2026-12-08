@@ -118,6 +118,7 @@ struct LoadedMiniRtc {
     const native_minirtc::Api* api{};
     decltype(&SetVideoSendPaused) set_video_paused{};
     decltype(&UpdateVideoSettings) update_video_settings{};
+    decltype(&SetLiveVideoTargetBitrate) set_live_video_target{};
     AudioApi audio;
 };
 
@@ -139,6 +140,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
                     GetProcAddress(module, "SetVideoSendPaused"));
                 out.update_video_settings = reinterpret_cast<decltype(&UpdateVideoSettings)>(
                     GetProcAddress(module, "UpdateVideoSettings"));
+                out.set_live_video_target = reinterpret_cast<decltype(&SetLiveVideoTargetBitrate)>(
+                    GetProcAddress(module, "SetLiveVideoTargetBitrate"));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -440,6 +443,14 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
         const std::span<const std::uint8_t> bytes(reinterpret_cast<const std::uint8_t*>(data), size);
         if (label == controls_name) {
             if (auto message = DecodeMediaMessage(bytes)) {
+                if (std::holds_alternative<BrowserVideoFeedback>(*message)) {
+                    if (!self.host_ || !self.browser_ || !self.allow_input_ || self.retired_.load()) return;
+                    const auto now = GetTickCount64();
+                    auto next = self.next_browser_feedback_.load();
+                    if (now < next || !self.next_browser_feedback_.compare_exchange_strong(next, now + 150)) return;
+                    self.events_->Push({.type = StreamEventType::media_settings, .media = std::move(message)});
+                    return;
+                }
                 if (std::holds_alternative<MediaCapabilities>(*message) ||
                     (self.host_ && std::holds_alternative<MediaSettingsRequest>(*message)) ||
                     (!self.host_ && std::holds_alternative<MediaSettingsReply>(*message))) {
@@ -629,6 +640,16 @@ bool MiniRtcCall::PauseVideo() {
 bool MiniRtcCall::SetVideoBitrate(int bitrate) {
     const auto remote = RemotePeer();
     return host_ && connected_ && api_->set_bitrate(peer_, remote.data(), remote.size(), bitrate) == 0;
+}
+
+bool MiniRtcCall::SupportsLiveVideoTarget() const {
+    return host_ && browser_ && LoadMiniRtc().set_live_video_target;
+}
+
+bool MiniRtcCall::SetLiveVideoTarget(int bitrate) {
+    if (!connected_ || !SupportsLiveVideoTarget()) return false;
+    const auto remote = RemotePeer();
+    return LoadMiniRtc().set_live_video_target(peer_, remote.data(), remote.size(), bitrate) == 0;
 }
 
 bool MiniRtcCall::SetVideoFrameRate(unsigned fps) {

@@ -47,6 +47,7 @@ struct MediaSettings {
     std::uint32_t bitrate{max_quality_bitrate};
     std::uint8_t fps{60};
     VideoColor color{VideoColor::standard};
+    bool automatic{};
     bool operator==(const MediaSettings&) const = default;
 };
 
@@ -67,7 +68,20 @@ struct MediaSettingsReply {
     MediaSettings settings;
 };
 
-using MediaMessage = std::variant<MediaCapabilities, MediaSettingsRequest, MediaSettingsReply>;
+struct BrowserVideoRateSupport {};
+
+struct BrowserVideoFeedback {
+    static constexpr std::uint16_t unavailable = 0xffff;
+    std::uint32_t sequence{};
+    std::uint32_t receive_bps{};
+    std::uint16_t rtt_ms{unavailable};
+    std::uint16_t jitter_ms{unavailable};
+    std::uint16_t loss_permille{unavailable};
+    std::uint8_t path_generation{};
+};
+
+using MediaMessage = std::variant<MediaCapabilities, MediaSettingsRequest, MediaSettingsReply,
+    BrowserVideoRateSupport, BrowserVideoFeedback>;
 
 constexpr bool ValidMediaSettings(const MediaSettings& settings) noexcept {
     return settings.bitrate >= min_quality_bitrate && settings.bitrate <= max_quality_bitrate &&

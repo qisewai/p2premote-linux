@@ -22,6 +22,11 @@ add_executable(lan_browser_file_test core/src/lan_browser_file_test.cpp)
 target_compile_features(lan_browser_file_test PRIVATE cxx_std_20)
 add_test(NAME lan_browser_file_test COMMAND lan_browser_file_test)
 
+add_executable(browser_video_rate_test core/src/browser_video_rate_test.cpp proto/input_protocol.cpp)
+target_include_directories(browser_video_rate_test PRIVATE proto/include)
+target_compile_features(browser_video_rate_test PRIVATE cxx_std_20)
+add_test(NAME browser_video_rate_test COMMAND browser_video_rate_test)
+
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     include(GNUInstallDirs)
     option(P2PREMOTE_BUILD_LINUX_HOST "Build the Linux unattended host daemon" ON)

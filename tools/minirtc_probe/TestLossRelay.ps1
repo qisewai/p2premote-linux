@@ -63,13 +63,23 @@ public static class LossRelay {
                     }
                     sampled = now;
                     try {
-                        var mode = File.ReadAllText(profileFile).Trim();
-                        if (mode != profile && (mode == "rate" || mode == "random" || mode == "clean")) {
+                        // Keep the old profile format. A suffix lets a running test
+                        // step the capacity without rebuilding the relayed session.
+                        var requested = File.ReadAllText(profileFile).Trim().Split(':');
+                        var mode = requested[0];
+                        int nextCapacity = capacityMbps;
+                        bool validCapacity = requested.Length == 1 ||
+                            (requested.Length == 2 && int.TryParse(requested[1], out nextCapacity) &&
+                             nextCapacity >= 1 && nextCapacity <= 100);
+                        if (validCapacity && (mode == "rate" || mode == "random" || mode == "clean") &&
+                            (mode != profile || nextCapacity != capacityMbps)) {
                             if (viewer == null)
                                 foreach (var link in links.Values)
                                     if (viewer == null || link.Traffic > viewer.Traffic) viewer = link;
                             profile = mode;
+                            capacityMbps = nextCapacity;
                             Console.WriteLine("PROFILE=" + profile);
+                            Console.WriteLine("ms={0} capacity_mbps={1}", now, capacityMbps);
                         }
                     } catch (IOException) {}
                 }

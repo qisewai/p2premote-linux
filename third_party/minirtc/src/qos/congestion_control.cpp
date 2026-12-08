@@ -408,7 +408,8 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   std::optional<int64_t> alr_start_time =
       alr_detector_->GetApplicationLimitedRegionStartTime();
 
-  if (previously_in_alr_ && !alr_start_time.has_value()) {
+  const bool exited_alr = previously_in_alr_ && !alr_start_time.has_value();
+  if (exited_alr) {
     int64_t now_ms = report.feedback_time.ms();
     acknowledged_bitrate_estimator_->SetAlrEndedTime(report.feedback_time);
     probe_controller_->SetAlrEndedTimeMs(now_ms);
@@ -484,6 +485,12 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
 
   recovered_from_overuse = result.recovered_from_overuse;
   MaybeApplyPendingProbe(&update, report.feedback_time);
+
+  if (exited_alr && ProbeNetworkHealthy() && update.probe_cluster_configs.empty()) {
+    auto probes = probe_controller_->RequestProbeAfterAlr(report.feedback_time);
+    update.probe_cluster_configs.insert(update.probe_cluster_configs.end(),
+                                        probes.begin(), probes.end());
+  }
 
   if (recovered_from_overuse) {
     probe_controller_->SetAlrStartTimeMs(alr_start_time);

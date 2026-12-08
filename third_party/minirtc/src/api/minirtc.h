@@ -542,6 +542,10 @@ MINIRTC_API int UpdateVideoBitrateLimit(PeerPtr* peer_ptr, const char* remote_id
                                        size_t remote_id_size,
                                        int max_bitrate_bps);
 
+/** Queue a target for the current browser encoder, within its configured max. */
+MINIRTC_API int SetLiveVideoTargetBitrate(PeerPtr* peer_ptr, const char* remote_id,
+                                         size_t remote_id_size, int bitrate_bps);
+
 /** Pause/resume all outgoing video channels for one peer. New frames and stale
  * encoder output are discarded while paused; queued video, RTX/FEC, probing
  * and padding are stopped on the pacer queue. Resume requests fresh keyframes.

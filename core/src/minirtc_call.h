@@ -38,6 +38,8 @@ public:
     void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
     bool PauseVideo();
     bool SetVideoBitrate(int max_bitrate_bps);
+    bool SupportsLiveVideoTarget() const;
+    bool SetLiveVideoTarget(int bitrate_bps);
     bool SetVideoFrameRate(unsigned fps);
     bool SupportsVideoFrameRateChange() const;
     void RequestStats();
@@ -88,6 +90,7 @@ private:
     std::vector<std::uint8_t> nv12_;
     bool video_paused_{};
     std::atomic_bool connected_{};
+    std::atomic<std::uint64_t> next_browser_feedback_{};
     std::atomic_bool retired_{};
     InputSendState input_send_;
     mutable std::mutex mutex_;

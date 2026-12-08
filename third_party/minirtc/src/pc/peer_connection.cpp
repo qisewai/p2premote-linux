@@ -843,6 +843,13 @@ int PeerConnection::UpdateVideoBitrateLimit(const std::string& remote_id,
   return it->second->UpdateVideoBitrateLimit(max_bitrate_bps);
 }
 
+int PeerConnection::SetLiveVideoTargetBitrate(const std::string& remote_id, int bitrate_bps) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(remote_id);
+  if (it == peer_connection_map_.end() || !it->second) return -1;
+  return it->second->SetLiveVideoTargetBitrate(bitrate_bps);
+}
+
 int PeerConnection::SetVideoSendPaused(const std::string& remote_id, bool paused) {
   std::shared_lock lock(peer_connection_map_mutex_);
   auto it = peer_connection_map_.find(remote_id);
