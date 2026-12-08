@@ -143,6 +143,13 @@ int DataChannelConnection::SetLiveVideoTargetBitrate(int bitrate_bps) {
   return dc_ready_ && transport ? transport->SetLiveVideoTargetBitrate(bitrate_bps) : -1;
 }
 
+int DataChannelConnection::GetBrowserVideoSentBytes(uint64_t& bytes) {
+  const auto transport = std::atomic_load(&dc_transport_);
+  if (!dc_ready_ || !transport) return -1;
+  bytes = transport->VideoSentBytes();
+  return 0;
+}
+
 void DataChannelConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
   if ((!info_.transmission_id.empty() && !msg.transmission_id.empty() &&
        msg.transmission_id != info_.transmission_id) ||

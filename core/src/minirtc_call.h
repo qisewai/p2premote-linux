@@ -40,6 +40,7 @@ public:
     bool SetVideoBitrate(int max_bitrate_bps);
     bool SupportsLiveVideoTarget() const;
     bool SetLiveVideoTarget(int bitrate_bps);
+    std::optional<std::uint64_t> BrowserVideoSentBytes() const;
     bool SetVideoFrameRate(unsigned fps);
     bool SupportsVideoFrameRateChange() const;
     void RequestStats();

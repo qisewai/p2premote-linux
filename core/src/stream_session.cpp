@@ -133,7 +133,7 @@ struct ActiveStream {
     bool browser_viewer{};
     BrowserVideoRate browser_rate;
     int browser_target{};
-    std::optional<int> reported_browser_target;
+    std::optional<BrowserVideoTarget> reported_browser_target;
     std::optional<PendingRelay> pending_relay;
     std::string relay_id;
     bool machine_view_only{};
@@ -259,7 +259,7 @@ struct ActiveStream {
                     pending_relay.reset();
                     browser_target = 0;
                     reported_browser_target.reset();
-                    if (browser_rate.Active()) browser_rate.Start(browser_rate.Cap(), true, GetTickCount64());
+                    if (browser_rate.Active()) browser_rate.ResetLink(GetTickCount64());
                     cursor_sent = false;
                     rtc->SetPluginsConnected(true);
                 }
@@ -278,8 +278,8 @@ struct ActiveStream {
                 } else if (event.type == StreamEventType::connected) {
                     pending_relay->connected = true;
                     if (pending_relay->rtc->SupportsLiveVideoTarget()) {
-                        const int target = browser_rate.Active() || bitrate <= 0
-                            ? BrowserVideoRate::StartingRate(true) : bitrate;
+                        const int target = browser_rate.Active() ? browser_rate.Target()
+                            : bitrate > 0 ? bitrate : BrowserVideoRate::BootstrapRate(true);
                         pending_relay->rtc->SetLiveVideoTarget(target);
                     } else if (bitrate > 0) {
                         pending_relay->rtc->SetVideoBitrate(bitrate);
@@ -393,7 +393,7 @@ struct StreamSession::Impl {
         if (stream.rtc->SupportsLiveVideoTarget()) {
             auto rate = stream.browser_rate;
             if (!automatic) rate = {};
-            else if (rate.Cap() != bitrate) rate.Start(bitrate, !stream.relay_id.empty(), GetTickCount64());
+            else if (rate.Cap() != bitrate) rate.Start(bitrate, GetTickCount64());
             if (!ApplyBrowserVideoTarget(stream, automatic ? rate.Target() : bitrate)) return false;
             stream.browser_rate = rate;
             stats.video_bitrate_limit_bps = bitrate;
@@ -1159,7 +1159,7 @@ void StreamSession::ProcessEvents() {
                     break;
                 }
                 if (impl_->host) impl_->ApplyVideoSettings(active, active.quality, active.rtc->SupportsLiveVideoTarget()
-                    ? BrowserVideoRate::StartingRate(false) : VideoBitrateLimit(VideoBitratePreset::automatic));
+                    ? BrowserVideoRate::BootstrapRate(false) : VideoBitrateLimit(VideoBitratePreset::automatic));
                 if (impl_->host && !active.console_capture) {
                     if (!active.device) active.device = CreateD3d11Device(true);
                     active.pixels = std::make_unique<CapturePixels>(active.device.get());
@@ -1316,10 +1316,10 @@ void StreamSession::ProcessEvents() {
                     }
                 }
                 active.media.Receive(std::move(*capabilities));
-                if (active.rtc->SupportsLiveVideoTarget()) active.reported_browser_target = 0;
+                if (active.rtc->SupportsLiveVideoTarget()) active.reported_browser_target = BrowserVideoTarget{};
             } else if (impl_->host) {
                 if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&*event.media)) {
-                    active.browser_rate.Update(*feedback, GetTickCount64());
+                    active.browser_rate.Update(*feedback, GetTickCount64(), active.rtc->BrowserVideoSentBytes());
                 } else if (const auto* request = std::get_if<MediaSettingsRequest>(&*event.media)) {
                     active.media.ApplyRequest(*request,
                         [&](MediaSettings requested) { return impl_->ApplyMediaSettings(active, requested); },
@@ -1811,14 +1811,15 @@ void StreamSession::Tick() {
         if (active.diagnostics) return;
         active.PumpRelay(impl_->stats.video_bitrate_limit_bps.value_or(0));
         if (active.rtc->SupportsLiveVideoTarget()) {
-            if (active.browser_rate.Active()) active.browser_rate.Tick(now_ms);
+            if (active.browser_rate.FeedbackTimedOut(now_ms)) {
+                active.browser_rate.CheckFeedbackTimeout(now_ms, active.rtc->BrowserVideoSentBytes());
+            }
             const int target = active.browser_rate.Active() ? active.browser_rate.Target()
                 : impl_->stats.video_bitrate_limit_bps.value_or(0);
-            if (target > 0) impl_->ApplyBrowserVideoTarget(active, target);
-            if (active.reported_browser_target && active.browser_target > 0 &&
-                active.browser_target != *active.reported_browser_target &&
-                active.rtc->SendMedia(BrowserVideoTarget{static_cast<std::uint32_t>(active.browser_target)})) {
-                active.reported_browser_target = active.browser_target;
+            if (target > 0 && impl_->ApplyBrowserVideoTarget(active, target)) {
+                const BrowserVideoTarget status{static_cast<std::uint32_t>(target)};
+                if (active.reported_browser_target && status != *active.reported_browser_target &&
+                    active.rtc->SendMedia(status)) active.reported_browser_target = status;
             }
         }
         if (active.console_frames) {

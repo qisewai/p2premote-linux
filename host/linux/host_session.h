@@ -79,6 +79,7 @@ private:
     void CaptureLoop(std::stop_token stop);
     bool SendMedia(const MediaMessage& message);
     bool SetBrowserVideoTarget(int bitrate);
+    std::optional<std::uint64_t> BrowserVideoSentBytes();
     std::optional<DesktopAudioState> AudioState();
     void SendDesktopAudio(DesktopAudioState state, const char* data, std::size_t size);
     void HandleData(const char* data, std::size_t size, const char* remote_peer_id, std::size_t remote_peer_id_size,
@@ -107,7 +108,7 @@ private:
     MediaCapabilities media_caps_;
     BrowserVideoRate browser_rate_;
     int browser_target_{};
-    std::optional<int> reported_browser_target_;
+    std::optional<BrowserVideoTarget> reported_browser_target_;
     bool browser_relay_{};
     std::uint64_t next_browser_feedback_{};
     int console_lock_{-1};

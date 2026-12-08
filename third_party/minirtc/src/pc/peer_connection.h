@@ -114,6 +114,7 @@ class PeerConnection {
   int RequestAllVideoKeyFrames();
   int UpdateVideoBitrateLimit(const std::string& remote_id, int max_bitrate_bps);
   int SetLiveVideoTargetBitrate(const std::string& remote_id, int bitrate_bps);
+  int GetBrowserVideoSentBytes(const std::string& remote_id, uint64_t& bytes);
   int SetVideoSendPaused(const std::string& remote_id, bool paused);
   int SetAudioSendPaused(const std::string& remote_id, bool paused);
   int UpdateVideoResolution(const std::string& remote_id, int width, int height);

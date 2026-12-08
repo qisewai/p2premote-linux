@@ -386,12 +386,12 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
             if (!peer_ || !connected_.load(std::memory_order_acquire)) return;
             if (auto* caps = std::get_if<MediaCapabilities>(&*message)) {
                 media_.Receive(std::move(*caps));
-                if (browser_peer_.load()) reported_browser_target_ = 0;
+                if (browser_peer_.load()) reported_browser_target_ = BrowserVideoTarget{};
             } else if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&*message)) {
                 const auto now = MonotonicMs();
                 if (browser_rate_.Active() && now >= next_browser_feedback_) {
                     next_browser_feedback_ = now + 150;
-                    browser_rate_.Update(*feedback, now);
+                    browser_rate_.Update(*feedback, now, BrowserVideoSentBytes());
                 }
             } else if (const auto* request = std::get_if<MediaSettingsRequest>(&*message)) {
                 media_.ApplyRequest(*request, [&](MediaSettings settings) {
@@ -412,7 +412,7 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
                     auto rate = browser_rate_;
                     const int cap = static_cast<int>(settings.bitrate);
                     if (!settings.automatic) rate = {};
-                    else if (rate.Cap() != cap) rate.Start(cap, browser_relay_, MonotonicMs());
+                    else if (rate.Cap() != cap) rate.Start(cap, MonotonicMs());
                     const bool applied = browser ? SetBrowserVideoTarget(rate.Active() ? rate.Target() : cap)
                         : api_->set_bitrate(peer_, peer_id.data(), peer_id.size(), cap) == 0;
                     if (!applied) {
@@ -520,6 +520,13 @@ bool LinuxHostSession::SendMedia(const MediaMessage& message) {
         api_->send_reliable(peer_, reinterpret_cast<const char*>(bytes.data()), bytes.size(), kControlStream) == 0;
 }
 
+std::optional<std::uint64_t> LinuxHostSession::BrowserVideoSentBytes() {
+    const auto peer_id = RemotePeerId();
+    std::uint64_t bytes{};
+    if (GetBrowserVideoSentBytes(peer_, peer_id.data(), peer_id.size(), &bytes) != 0) return std::nullopt;
+    return bytes;
+}
+
 bool LinuxHostSession::SetBrowserVideoTarget(int bitrate) {
     if (browser_target_ == bitrate) return true;
     const auto remote = RemotePeerId();
@@ -622,7 +629,7 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                     video_paused = SetVideoSendPaused(peer_, peer_id.data(), peer_id.size(), false) != 0;
                 }
                 if (current && browser_peer_.load() && !browser_target_) {
-                    SetBrowserVideoTarget(BrowserVideoRate::StartingRate(browser_relay_));
+                    SetBrowserVideoTarget(BrowserVideoRate::BootstrapRate(browser_relay_));
                 }
                 if (current && !video_paused && api_->send_video(peer_, &vf, kVideoStream) == 0) {
                     media_caps_.source_width = static_cast<std::uint16_t>(dst_w);
@@ -673,13 +680,15 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load()) {
                 const auto now = MonotonicMs();
                 if (browser_rate_.Active()) {
-                    browser_rate_.Tick(now);
+                    if (browser_rate_.FeedbackTimedOut(now)) {
+                        browser_rate_.CheckFeedbackTimeout(now, BrowserVideoSentBytes());
+                    }
                     SetBrowserVideoTarget(browser_rate_.Target());
                 }
                 if (reported_browser_target_ && browser_target_ > 0 &&
-                    browser_target_ != *reported_browser_target_ &&
-                    SendMedia(BrowserVideoTarget{static_cast<std::uint32_t>(browser_target_)})) {
-                    reported_browser_target_ = browser_target_;
+                    (!browser_rate_.Active() || browser_target_ == browser_rate_.Target())) {
+                    const BrowserVideoTarget status{static_cast<std::uint32_t>(browser_target_)};
+                    if (status != *reported_browser_target_ && SendMedia(status)) reported_browser_target_ = status;
                 }
                 media_.Publish(media_caps_, now, [&](const MediaMessage& message) {
                     if (browser_peer_.load()) SendMedia(BrowserVideoRateSupport{});

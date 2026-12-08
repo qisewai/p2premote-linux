@@ -72,7 +72,10 @@ struct BrowserVideoRateSupport {};
 
 struct BrowserVideoTarget {
     std::uint32_t bitrate{};
+    bool operator==(const BrowserVideoTarget&) const = default;
 };
+
+enum class BrowserVideoPath : std::uint8_t { unknown, direct, relay };
 
 struct BrowserVideoFeedback {
     static constexpr std::uint16_t unavailable = 0xffff;
@@ -82,6 +85,7 @@ struct BrowserVideoFeedback {
     std::uint16_t jitter_ms{unavailable};
     std::uint16_t loss_permille{unavailable};
     std::uint8_t path_generation{};
+    BrowserVideoPath path{BrowserVideoPath::unknown};
 };
 
 using MediaMessage = std::variant<MediaCapabilities, MediaSettingsRequest, MediaSettingsReply,

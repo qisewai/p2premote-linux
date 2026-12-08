@@ -119,6 +119,7 @@ struct LoadedMiniRtc {
     decltype(&SetVideoSendPaused) set_video_paused{};
     decltype(&UpdateVideoSettings) update_video_settings{};
     decltype(&SetLiveVideoTargetBitrate) set_live_video_target{};
+    decltype(&GetBrowserVideoSentBytes) get_browser_video_sent_bytes{};
     AudioApi audio;
 };
 
@@ -142,6 +143,8 @@ const LoadedMiniRtc& LoadMiniRtc() {
                     GetProcAddress(module, "UpdateVideoSettings"));
                 out.set_live_video_target = reinterpret_cast<decltype(&SetLiveVideoTargetBitrate)>(
                     GetProcAddress(module, "SetLiveVideoTargetBitrate"));
+                out.get_browser_video_sent_bytes = reinterpret_cast<decltype(&GetBrowserVideoSentBytes)>(
+                    GetProcAddress(module, "GetBrowserVideoSentBytes"));
                 out.audio.add_audio = reinterpret_cast<decltype(&AddAudioStream)>(GetProcAddress(module, "AddAudioStream"));
                 out.audio.send_audio = reinterpret_cast<decltype(&SendAudioFrame)>(GetProcAddress(module, "SendAudioFrame"));
                 out.audio.set_audio_paused = reinterpret_cast<decltype(&SetAudioSendPaused)>(GetProcAddress(module, "SetAudioSendPaused"));
@@ -650,6 +653,15 @@ bool MiniRtcCall::SetLiveVideoTarget(int bitrate) {
     if (!connected_ || !SupportsLiveVideoTarget()) return false;
     const auto remote = RemotePeer();
     return LoadMiniRtc().set_live_video_target(peer_, remote.data(), remote.size(), bitrate) == 0;
+}
+
+std::optional<std::uint64_t> MiniRtcCall::BrowserVideoSentBytes() const {
+    const auto get_bytes = LoadMiniRtc().get_browser_video_sent_bytes;
+    if (!connected_ || !SupportsLiveVideoTarget() || !get_bytes) return std::nullopt;
+    const auto remote = RemotePeer();
+    std::uint64_t bytes{};
+    if (get_bytes(peer_, remote.data(), remote.size(), &bytes) != 0) return std::nullopt;
+    return bytes;
 }
 
 bool MiniRtcCall::SetVideoFrameRate(unsigned fps) {

@@ -352,7 +352,7 @@ function receiveMediaSettings(session, buffer) {
         session.browserRateSupport = true;
         return;
     }
-    if (kind === mediaKind.browserVideoTarget && buffer.byteLength === 8 && !packet.getUint16(2, true)) {
+    if (kind === mediaKind.browserVideoTarget && buffer.byteLength === 16 && !packet.getUint16(2, true)) {
         const bitrate = packet.getUint32(4, true);
         if (bitrate > 0 && bitrate <= 30_000_000) session.browserVideoTarget = bitrate;
         return;
@@ -395,9 +395,10 @@ function receiveMediaSettings(session, buffer) {
         session.mediaApplied = { ...pending.desired, bitrate };
         session.browserFeedbackEnabled = Boolean(pending.automatic);
         session.browserFeedbackSample = undefined;
+        session.browserReportedRtt = undefined;
     }
-    qualityStatus.textContent = bitrate ? `${bitrate / 1_000_000} Mbps 上限 · ${pending.desired.fps} 帧` :
-        "被控端未能应用画质设置。";
+    const bitrateLabel = pending.automatic ? "自动降档" : `${bitrate / 1_000_000} Mbps 上限`;
+    qualityStatus.textContent = bitrate ? `${bitrateLabel} · ${pending.desired.fps} 帧` : "被控端未能应用画质设置。";
     renderMediaSettings(session);
 }
 
@@ -617,6 +618,7 @@ function applyRelay(session, id) {
     session.statsSample = undefined;
     session.browserFeedbackSample = undefined;
     session.browserVideoTarget = undefined;
+    session.browserReportedRtt = undefined;
     clearTimeout(session.mediaPending?.timer);
     session.mediaPending = undefined;
     session.clipboard?.close();
@@ -731,13 +733,17 @@ function updateConnectionInfo(session, stats) {
     const videoTarget = session.browserFeedbackEnabled ? session.browserVideoTarget
         : fixedBitrate ?? session.browserVideoTarget;
     const rateMode = session.browserFeedbackEnabled ? "（自动）" : fixedBitrate ? "（固定）" : "";
-    const videoLimit = videoTarget ? `${Number((videoTarget / 1_000_000).toFixed(2))} Mbps${rateMode}` : "—";
+    const formatBitrate = value => value ? `${Number((value / 1_000_000).toFixed(2))} Mbps` : "—";
+    const videoLimit = videoTarget ? formatBitrate(videoTarget) + rateMode : "—";
+    const videoBytes = reportDelta(video, previous?.video, "bytesReceived");
+    const videoRate = videoBytes >= 0 ? videoBytes * 8000 / (video.timestamp - previous.video.timestamp) : undefined;
+    const videoReceive = videoRate === 0 ? "0 Mbps" : formatBitrate(videoRate);
     const text = [
         `${duration}  ·  ${path}`,
         `${desktop.videoWidth}×${desktop.videoHeight}  ·  ${fps} fps`,
         `RTT ${milliseconds(pair?.currentRoundTripTime)}  ·  视频丢包 ${loss}`,
         `↓ ${bandwidth(pair, previous?.pair, "bytesReceived")}  ↑ ${bandwidth(pair, previous?.pair, "bytesSent")}`,
-        ...(session.viewOnly ? [] : [`视频码率上限 ${videoLimit}`]),
+        ...(session.viewOnly ? [] : [`视频接收 ${videoReceive}  ·  视频码率上限 ${videoLimit}`]),
         `接收缓冲 ${milliseconds(delay)}`,
     ].join("\n");
     if (network.textContent !== text) network.textContent = text;
@@ -769,6 +775,7 @@ function sendBrowserFeedback(session, stats) {
     if (!(bytes >= 0)) return;
     const packets = reportDelta(video, previous.video, "packetsReceived");
     const lost = Math.max(0, reportDelta(video, previous.video, "packetsLost"));
+    const retransmitted = reportDelta(video, previous.video, "retransmittedBytesReceived");
     const emitted = reportDelta(video, previous.video, "jitterBufferEmittedCount");
     const delay = reportDelta(video, previous.video, "jitterBufferDelay");
     const metric = value => Number.isFinite(value) && value >= 0 ? Math.min(65534, Math.round(value)) : 65535;
@@ -777,11 +784,21 @@ function sendBrowserFeedback(session, stats) {
     feedback.setUint8(1, mediaKind.browserFeedback);
     session.browserFeedbackSequence = (session.browserFeedbackSequence ?? 0) + 1;
     feedback.setUint32(4, session.browserFeedbackSequence, true);
-    feedback.setUint32(8, Math.min(100_000_000, Math.round(bytes * 8000 / duration)), true);
-    feedback.setUint16(12, metric(pair?.currentRoundTripTime * 1000), true);
+    const delivered = retransmitted > 0 ? Math.max(0, bytes - retransmitted) : bytes;
+    feedback.setUint32(8, Math.min(100_000_000, Math.round(delivered * 8000 / duration)), true);
+    // getStats can return the same ICE RTT for several consecutive polls.
+    const rttMeasurement = pair?.responsesReceived ?? pair?.totalRoundTripTime ?? pair?.currentRoundTripTime;
+    const reported = session.browserReportedRtt;
+    const freshRtt = Number.isFinite(rttMeasurement) && Number.isFinite(pair?.currentRoundTripTime) &&
+        (reported?.route !== route || reported?.measurement !== rttMeasurement);
+    if (freshRtt) session.browserReportedRtt = { route, measurement: rttMeasurement };
+    feedback.setUint16(12, metric(freshRtt ? pair.currentRoundTripTime * 1000 : NaN), true);
     feedback.setUint16(14, metric(emitted > 0 ? delay * 1000 / emitted : NaN), true);
     feedback.setUint16(16, packets >= 0 && packets + lost >= 24 ? metric(lost * 1000 / (packets + lost)) : 65535, true);
     feedback.setUint8(18, session.browserPathGeneration ?? 0);
+    const localType = stats.get(pair?.localCandidateId)?.candidateType;
+    const remoteType = stats.get(pair?.remoteCandidateId)?.candidateType;
+    feedback.setUint8(19, localType === "relay" || remoteType === "relay" ? 2 : localType && remoteType ? 1 : 0);
     channel.send(feedback.buffer);
 }
 

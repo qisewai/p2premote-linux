@@ -107,6 +107,7 @@ class DataChannelTransport
                           VideoDegradationPreference preference);
   int UpdateVideoBitrateLimit(int max_bitrate_bps);
   int SetLiveVideoTargetBitrate(int bitrate_bps);
+  uint64_t VideoSentBytes() const { return video_sent_bytes_.load(std::memory_order_relaxed); }
 
  public:
   void setState(State state) { state_ = state; }
@@ -165,6 +166,7 @@ class DataChannelTransport
   std::shared_ptr<TaskQueueLockFree> task_queue_decode_;
   std::atomic<bool> shutdown_{false};
   std::atomic<int> live_target_bps_{0};
+  std::atomic<uint64_t> video_sent_bytes_{0};
 };
 }  // namespace minirtc
 #endif

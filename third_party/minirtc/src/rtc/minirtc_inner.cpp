@@ -215,6 +215,14 @@ int SetLiveVideoTargetBitrate(PeerPtr* peer_ptr, const char* remote_id,
       std::string(remote_id, remote_id_size), bitrate_bps);
 }
 
+int GetBrowserVideoSentBytes(PeerPtr* peer_ptr, const char* remote_id,
+                             size_t remote_id_size, uint64_t* bytes) {
+  if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size || !bytes)
+    return -1;
+  return peer_ptr->peer_connection->GetBrowserVideoSentBytes(
+      std::string(remote_id, remote_id_size), *bytes);
+}
+
 int SetVideoSendPaused(PeerPtr* peer_ptr, const char* remote_id,
                        size_t remote_id_size, bool paused) {
   if (!peer_ptr || !peer_ptr->peer_connection || !remote_id || !remote_id_size)

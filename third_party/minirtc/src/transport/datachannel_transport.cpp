@@ -128,6 +128,9 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     track = stream->track_;
     generation = stream->video_generation_.load();
     if (task_queue_encode_->PendingTasks() > 0) return 0;
+    const int target = live_target_bps_.load(std::memory_order_relaxed);
+    if (target > 0 && track &&
+        track->bufferedAmount() > static_cast<size_t>(std::max(12'000, target / 160))) return 0;
     std::lock_guard admission_lock(stream->video_admission_mutex_);
     if (!stream->video_frame_cadence_.Accept(clock_->CurrentTimeUs(),
                                              media_config_.max_frame_rate)) return 0;
@@ -168,10 +171,11 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
   std::weak_ptr<::rtc::Track> weak_track = track;
   std::weak_ptr<Stream> weak_stream = stream;
   const bool should_force_i_frame = force_i_frame || force_stream_i_frame;
+  const auto queued_at_us = clock_->CurrentTimeUs();
 
   task_queue_encode_->PostTask([weak_self, weak_track, weak_stream, codec, generation,
                                 raw_frame = std::move(raw_frame),
-                                stream_id, should_force_i_frame]() mutable {
+                                stream_id, should_force_i_frame, queued_at_us]() mutable {
     auto self = weak_self.lock();
     auto stream = weak_stream.lock();
     if (!self || self->shutdown_.load() || !stream ||
@@ -181,6 +185,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
     if (!track_ptr || track_ptr->isClosed()) {
       return -1;
     }
+    if (!should_force_i_frame && self->clock_->CurrentTimeUs() - queued_at_us > 50'000) return 0;
 
     if (!codec) {
       LOG_WARN("[{}] Codec is null, drop frame", stream_id);
@@ -240,6 +245,7 @@ int DataChannelTransport::SendVideoFrame(const MiniRtcVideoFrame* video_frame,
               encoded_frame.Size(),
               std::chrono::duration<double, std::micro>(
                   encoded_frame.CapturedTimestamp()));
+          self_track->video_sent_bytes_.fetch_add(encoded_frame.Size(), std::memory_order_relaxed);
           return 0;
         });
     return 0;
