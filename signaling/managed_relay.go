@@ -72,11 +72,23 @@ func (r *mappedRelay) AllocatePacketConn(network string, publicPort int) (net.Pa
 }
 
 func (r *mappedRelay) listen(network string, publicPort, localPort int) (net.PacketConn, net.Addr, error) {
-	conn, err := net.ListenPacket(network, netip.AddrPortFrom(r.bind, uint16(localPort)).String())
+	conn, err := listenTURNPacket(network, netip.AddrPortFrom(r.bind, uint16(localPort)))
 	if err != nil {
 		return nil, nil, err
 	}
 	return conn, &net.UDPAddr{IP: r.advertise.AsSlice(), Port: publicPort}, nil
+}
+
+func listenTURNPacket(network string, addr netip.AddrPort) (*net.UDPConn, error) {
+	conn, err := net.ListenUDP(network, net.UDPAddrFromAddrPort(addr))
+	if err != nil {
+		return nil, err
+	}
+	// Video keyframes arrive as bursts. The kernel caps the request at the host limit.
+	if err := conn.SetReadBuffer(1 << 20); err != nil {
+		log.Printf("TURN UDP receive buffer: %v", err)
+	}
+	return conn, nil
 }
 
 func (r *mappedRelay) AllocateConn(string, int) (net.Conn, net.Addr, error) {
@@ -111,16 +123,21 @@ func (r *managedRelay) iceServers(s *accountSession) []managedIceServer {
 	return r.iceServersFor(s.digest)
 }
 
-func (r *managedRelay) iceServersFor(username string) []managedIceServer {
+func (r *managedRelay) stunIceServers() []managedIceServer {
 	stun := r.stunURLs
 	if len(stun) == 0 {
 		stun = []string{"stun:" + r.address}
 	}
-	return []managedIceServer{
-		{URLs: stun},
-		{URLs: []string{"turn:" + r.address + "?transport=udp", "turn:" + r.address + "?transport=tcp"},
-			Username: username, Credential: r.password(username)},
-	}
+	return []managedIceServer{{URLs: stun}}
+}
+
+func (r *managedRelay) iceServersFor(username string) []managedIceServer {
+	servers := r.stunIceServers()
+	return append(servers, managedIceServer{
+		URLs:       []string{"turn:" + r.address + "?transport=udp", "turn:" + r.address + "?transport=tcp"},
+		Username:   username,
+		Credential: r.password(username),
+	})
 }
 
 func (r *managedRelay) grantMachine() ([2]string, error) {
@@ -225,8 +242,9 @@ func startManagedRelay(m *managedService, config managedRelayConfig, local bool)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := netip.AddrPortFrom(bind, uint16(config.port)).String()
-	udp, err := net.ListenPacket("udp4", endpoint)
+	listenAddr := netip.AddrPortFrom(bind, uint16(config.port))
+	endpoint := listenAddr.String()
+	udp, err := listenTURNPacket("udp4", listenAddr)
 	if err != nil {
 		return nil, err
 	}

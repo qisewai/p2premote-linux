@@ -9,11 +9,17 @@
 </head>
 <body>
     <main id="workspace">
-        <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
         <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
+        <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
         <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
                   autocapitalize="off" inputmode="none" hidden></textarea>
-        <aside id="network" aria-label="连接信息" hidden></aside>
+        <aside id="network" aria-label="Connection info" data-path="pending" hidden>
+            <div class="network-primary">
+                <span class="network-badge"><span class="network-dot" aria-hidden="true"></span><span id="network-path">LINK</span></span>
+                <span id="network-video">—</span>
+            </div>
+            <div id="network-metrics" class="network-secondary"></div>
+        </aside>
         <form id="connect">
             <h1>局域网主控</h1>
             <label for="code">连接码</label>
@@ -24,75 +30,167 @@
         </form>
         <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
             <div id="toolbar-controls" class="toolbar-controls">
-                <span id="session-role" hidden>仅观看</span>
-                <button id="control-center" type="button" aria-controls="quality-panel"
-                        aria-expanded="false">控制中心</button>
-                <button id="fullscreen" type="button">全屏</button>
-                <button id="disconnect" type="button">断开</button>
+                <span id="session-role" class="role-badge" hidden>仅观看</span>
+                <button id="control-center" type="button" aria-controls="quality-panel" aria-expanded="false">
+                    <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2.5 4h3.5m3 0h4.5M2.5 8h7.5m3 0h0.5M2.5 12h1.5m3 0h6.5"/>
+                        <circle cx="7.5" cy="4" r="1.4"/>
+                        <circle cx="11.5" cy="8" r="1.4"/>
+                        <circle cx="5.5" cy="12" r="1.4"/>
+                    </svg>
+                    <span class="btn-label">控制中心</span>
+                    <svg class="caret" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M3 4.5 6 7.5 9 4.5"/>
+                    </svg>
+                </button>
+                <span class="toolbar-sep" aria-hidden="true"></span>
+                <button id="fullscreen" type="button">
+                    <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>
+                    </svg>
+                    <span class="btn-label">全屏</span>
+                </button>
+                <button id="disconnect" type="button">
+                    <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 2.2v4.3M4.8 3.8a5 5 0 1 0 6.4 0"/>
+                    </svg>
+                    <span class="btn-label">断开</span>
+                </button>
             </div>
             <button id="toolbar-toggle" class="toolbar-toggle" type="button" aria-controls="toolbar-controls"
-                    aria-expanded="true" aria-label="收起工具栏" title="收起工具栏"></button>
-            <section id="quality-panel" class="quality-panel" aria-label="画质" hidden>
-                <fieldset id="quality-controls" disabled>
-                    <legend>画质</legend>
-                    <label for="quality-mode">码率上限</label>
-                    <select id="quality-mode">
-                        <option value="automatic">自动</option>
-                        <option value="original">原画 30 Mbps</option>
-                        <option value="ultra">超清 14 Mbps</option>
-                        <option value="high">高清 8 Mbps</option>
-                        <option value="custom">自定义</option>
-                    </select>
+                    aria-expanded="true" aria-label="收起工具栏" title="收起工具栏">
+                <svg class="toggle-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 7.5 6 4l3.5 3.5"/>
+                </svg>
+            </button>
+            <section id="quality-panel" class="quality-panel" aria-label="控制中心" hidden>
+                <header class="panel-header">
+                    <h2 class="panel-title">控制中心</h2>
+                    <span id="quality-status" class="status-pill" role="status"></span>
+                </header>
+                <fieldset id="quality-controls" class="panel-card" disabled>
+                    <legend class="sr-only">画质</legend>
+                    <div class="section-head">
+                        <span class="section-title">画质与流畅度</span>
+                    </div>
+                    <div class="control-block">
+                        <span class="control-label">码率上限</span>
+                        <div id="quality-mode" class="preset-grid" role="group" aria-label="码率上限">
+                            <button type="button" class="preset-btn" data-mode="automatic" aria-pressed="true">
+                                <span class="preset-name">自动</span>
+                                <small>Auto</small>
+                            </button>
+                            <button type="button" class="preset-btn" data-mode="original" aria-pressed="false">
+                                <span class="preset-name">原画</span>
+                                <small>30M</small>
+                            </button>
+                            <button type="button" class="preset-btn" data-mode="ultra" aria-pressed="false">
+                                <span class="preset-name">超清</span>
+                                <small>14M</small>
+                            </button>
+                            <button type="button" class="preset-btn" data-mode="high" aria-pressed="false">
+                                <span class="preset-name">高清</span>
+                                <small>8M</small>
+                            </button>
+                            <button type="button" class="preset-btn" data-mode="custom" aria-pressed="false">
+                                <span class="preset-name">自定义</span>
+                                <small>手动</small>
+                            </button>
+                        </div>
+                    </div>
                     <div id="custom-quality" class="custom-quality" hidden>
-                        <label for="custom-bitrate">自定义上限</label>
-                        <output id="custom-bitrate-value" for="custom-bitrate">14 Mbps</output>
+                        <div class="custom-header">
+                            <label for="custom-bitrate">自定义上限</label>
+                            <output id="custom-bitrate-value" for="custom-bitrate">14 Mbps</output>
+                        </div>
                         <input id="custom-bitrate" type="range" min="2" max="30" value="14">
                     </div>
-                    <label for="frame-rate">帧率</label>
-                    <select id="frame-rate">
-                        <option value="30">30 帧</option>
-                        <option value="60" selected>60 帧</option>
-                    </select>
-                    <label for="video-color">色彩</label>
-                    <select id="video-color">
-                        <option value="1">常规色彩</option>
-                        <option value="2" disabled>真彩</option>
-                        <option value="3" disabled>HDR</option>
-                    </select>
+                    <div class="control-row">
+                        <span class="control-label">帧率</span>
+                        <div id="frame-rate" class="segmented" role="group" aria-label="帧率">
+                            <button type="button" class="seg-btn" data-fps="30" aria-pressed="false">30 FPS</button>
+                            <button type="button" class="seg-btn" data-fps="60" aria-pressed="true">60 FPS</button>
+                        </div>
+                    </div>
+                    <div class="control-row">
+                        <span class="control-label">色彩</span>
+                        <div id="video-color" class="segmented" role="group" aria-label="色彩">
+                            <button type="button" class="seg-btn" data-color="1" aria-pressed="true">标准</button>
+                            <button type="button" class="seg-btn" data-color="2" aria-pressed="false" disabled>真彩</button>
+                            <button type="button" class="seg-btn" data-color="3" aria-pressed="false" disabled>HDR</button>
+                        </div>
+                    </div>
                 </fieldset>
-                <p id="quality-status" role="status"></p>
-                <button id="relay-start" type="button" hidden>启动中转</button>
-                <p id="relay-status" role="status" hidden></p>
-                <label class="connection-info-option">
-                    <input id="show-connection-info" type="checkbox" aria-controls="network" checked>
-                    显示连接信息
-                </label>
-                <details id="lan-file-controls" hidden>
-                    <summary>局域网文件</summary>
-                    <p>被控端需手动创建 <code>%LOCALAPPDATA%\P2P Remote\LAN Share</code>。只传该目录内的单个文件，每个最多 32 MiB，不覆盖同名文件。</p>
-                    <label for="lan-upload-file">上传到被控端</label>
-                    <input id="lan-upload-file" type="file">
-                    <div class="clipboard-actions"><button id="lan-upload" type="button">上传</button></div>
-                    <label for="lan-download-name">下载被控端文件</label>
-                    <input id="lan-download-name" maxlength="240" type="text" autocomplete="off" spellcheck="false"
-                           placeholder="输入文件名（含扩展名）">
-                    <div class="clipboard-actions">
-                        <button id="lan-download" type="button">下载</button>
-                        <button id="lan-transfer-cancel" type="button" disabled>取消传输</button>
+                <div id="relay-card" class="panel-card relay-card" hidden>
+                    <div class="relay-row">
+                        <div class="relay-meta">
+                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <circle cx="8" cy="8" r="5.5"/>
+                                <path d="M2.7 8h10.6M8 2.5a8 8 0 0 1 0 11M8 2.5a8 8 0 0 0 0 11"/>
+                            </svg>
+                            <span class="card-title">TURN 中转</span>
+                            <span id="relay-badge" class="relay-badge" data-state="direct">直连</span>
+                        </div>
+                        <button id="relay-start" class="relay-action" type="button" data-state="idle">启动中转</button>
                     </div>
-                    <p id="lan-transfer-status" role="status"></p>
-                    <a id="lan-download-save" hidden>保存到本机</a>
+                    <p id="relay-status" class="panel-note" role="status" hidden></p>
+                </div>
+                <div class="panel-card toggle-card">
+                    <label class="connection-info-option" for="show-connection-info">
+                        <span class="toggle-meta">
+                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2 9h2.4l1.5-4.5 2.4 7 1.7-4.5L11.2 9H14"/>
+                            </svg>
+                            <span class="card-title">显示连接信息</span>
+                        </span>
+                        <input id="show-connection-info" class="toggle-switch" type="checkbox" aria-controls="network" checked>
+                    </label>
+                </div>
+                <details id="lan-file-controls" class="panel-card panel-accordion" hidden>
+                    <summary>
+                        <span class="summary-meta">
+                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2.5 4.2a1 1 0 0 1 1-1h3l1.3 1.5h4.7a1 1 0 0 1 1 1v6.1a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1z"/>
+                            </svg>
+                            <span>局域网文件</span>
+                        </span>
+                    </summary>
+                    <div class="accordion-body">
+                        <p class="panel-note">被控端需手动创建 <code>%LOCALAPPDATA%\P2P Remote\LAN Share</code>。只传该目录内的单个文件，每个最多 32 MiB，不覆盖同名文件。</p>
+                        <label for="lan-upload-file">上传到被控端</label>
+                        <input id="lan-upload-file" type="file">
+                        <div class="clipboard-actions"><button id="lan-upload" type="button">上传</button></div>
+                        <label for="lan-download-name">下载被控端文件</label>
+                        <input id="lan-download-name" maxlength="240" type="text" autocomplete="off" spellcheck="false"
+                               placeholder="输入文件名（含扩展名）">
+                        <div class="clipboard-actions">
+                            <button id="lan-download" type="button">下载</button>
+                            <button id="lan-transfer-cancel" type="button" disabled>取消传输</button>
+                        </div>
+                        <p id="lan-transfer-status" class="panel-note" role="status"></p>
+                        <a id="lan-download-save" hidden>保存到本机</a>
+                    </div>
                 </details>
-                <details id="clipboard-controls" hidden>
-                    <summary>剪贴板</summary>
-                    <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"
-                              placeholder="在此粘贴文本，或读取被控端剪贴板" autocomplete="off" spellcheck="false"></textarea>
-                    <div class="clipboard-actions">
-                        <button id="clipboard-send" type="button" disabled>发送到被控端</button>
-                        <button id="clipboard-read" type="button" disabled>读取被控端</button>
-                        <button id="clipboard-copy" type="button" disabled>复制到本机</button>
+                <details id="clipboard-controls" class="panel-card panel-accordion" hidden>
+                    <summary>
+                        <span class="summary-meta">
+                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <rect x="4" y="3.2" width="8" height="10.3" rx="1.4"/>
+                                <path d="M6 3.2V2.3h4v0.9"/>
+                            </svg>
+                            <span>剪贴板</span>
+                        </span>
+                    </summary>
+                    <div class="accordion-body">
+                        <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"
+                                  placeholder="在此粘贴文本，或读取被控端剪贴板" autocomplete="off" spellcheck="false"></textarea>
+                        <div class="clipboard-actions">
+                            <button id="clipboard-send" type="button" disabled>发送到被控端</button>
+                            <button id="clipboard-read" type="button" disabled>读取被控端</button>
+                            <button id="clipboard-copy" type="button" disabled>复制到本机</button>
+                        </div>
+                        <p id="clipboard-status" class="panel-note" role="status"></p>
                     </div>
-                    <p id="clipboard-status" role="status"></p>
                 </details>
             </section>
         </section>

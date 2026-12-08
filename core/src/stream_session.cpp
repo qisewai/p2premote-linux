@@ -92,6 +92,7 @@ struct ActiveStream {
         std::shared_ptr<StreamEvents> events;
         std::unique_ptr<MiniRtcCall> rtc;
         bool connected{};
+        bool relay_only{true};
     };
 
     explicit ActiveStream(std::shared_ptr<LatencyTrace> trace)
@@ -223,12 +224,22 @@ struct ActiveStream {
         const auto id = body.substr(0, separator);
         const auto payload = separator == std::string_view::npos ? std::string_view{} : body.substr(separator + 1);
         if (id.size() != 22) return;
-        if (kind == "relay_prepare" && !pending_relay && relay_id.empty()) {
+        if (kind == "relay_prepare" || kind == "relay_direct_prepare") {
+            if (pending_relay) {
+                signal->Send("relay_cancel", std::string(id));
+                return;
+            }
+            const bool relay_only = kind == "relay_prepare";
+            if (!relay_only && connection.relay_only) {
+                signal->Send("relay_cancel", std::string(id));
+                return;
+            }
             try {
                 auto options = connection;
-                options.relay_only = true;
-                options.ice_servers = ParseMachineIce(payload, true);
-                PendingRelay relay{std::string(id), std::make_shared<StreamEvents>()};
+                options.relay_only = relay_only;
+                options.ice_servers = ParseMachineIce(payload, relay_only);
+                if (!relay_only) ApplyIceOverrides(options, connection.stun_override, false);
+                PendingRelay relay{std::string(id), std::make_shared<StreamEvents>(), {}, false, relay_only};
                 relay.rtc = std::make_unique<MiniRtcCall>(true, relay.events, options, true,
                     stats.target_fps, device.get(), nullptr, false, true);
                 pending_relay.emplace(std::move(relay));
@@ -278,8 +289,11 @@ struct ActiveStream {
                 } else if (event.type == StreamEventType::connected) {
                     pending_relay->connected = true;
                     if (pending_relay->rtc->SupportsLiveVideoTarget()) {
-                        const int target = browser_rate.Active() ? browser_rate.Target()
-                            : bitrate > 0 ? bitrate : BrowserVideoRate::BootstrapRate(true);
+                        // Both paths share the uplink until commit. Send the initial keyframe
+                        // with the startup budget, then apply the session target after handoff.
+                        const int startup = BrowserVideoRate::BootstrapRate(pending_relay->relay_only);
+                        const int limit = browser_rate.Active() ? browser_rate.Target() : bitrate;
+                        const int target = limit > 0 ? std::min(startup, limit) : startup;
                         pending_relay->rtc->SetLiveVideoTarget(target);
                     } else if (bitrate > 0) {
                         pending_relay->rtc->SetVideoBitrate(bitrate);
@@ -289,7 +303,12 @@ struct ActiveStream {
                     return;
                 }
             }
-            if (pending_relay->connected && browser_frame) pending_relay->rtc->Submit(*browser_frame, QpcNow());
+            // Console Capture() already submits both changes and idle refreshes to both paths.
+            if (!console_frames && pending_relay->connected && browser_frame &&
+                GetTickCount64() >= browser_refresh_at) {
+                pending_relay->rtc->Submit(*browser_frame, QpcNow());
+                browser_refresh_at = GetTickCount64() + 2000 / static_cast<unsigned>(requested_frame_rate);
+            }
         } catch (...) {
             CancelRelay();
         }
@@ -1701,7 +1720,10 @@ void StreamSession::Capture() {
     if (trace) trace->Record("frame_submitted", frame->metadata.frame_id);
     const auto captured_at = frame->metadata.source_qpc ? frame->metadata.source_qpc : frame->metadata.capture_qpc;
     active.SubmitFrame(*nv12, captured_at);
-    if (active.browser_viewer && active.observers) active.browser_frame = nv12;
+    if (active.browser_viewer && active.observers) {
+        active.browser_frame = nv12;
+        active.browser_refresh_at = GetTickCount64() + 2000 / static_cast<unsigned>(active.requested_frame_rate);
+    }
     if (active.observers) {
         active.observers->SetFrame(nv12, captured_at);
         active.observers->Submit();

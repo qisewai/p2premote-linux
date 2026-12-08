@@ -145,7 +145,115 @@ async function main() {
         assert.deepEqual(await page.evaluate(() => window.rateFeedback.slice(0, 2)), [65535, 65535]);
         await page.locator("#disconnect").click();
         assert.equal(await page.evaluate(() => active === undefined), true);
+        const handoff = await page.evaluate(() => {
+            const control = {};
+            const peer = {close() {}};
+            const relay = {committing: true, peer: {close() {}}};
+            const session = {
+                peer, control, relay,
+                socket: {readyState: WebSocket.CLOSED, close() {}},
+            };
+            active = session;
+            bindControl(session, control, peer);
+            control.onclose();
+            const waitingForConfirmation = active === session && session.relay === relay;
+            if (waitingForConfirmation) abortRelay(session, false);
+            return {waitingForConfirmation, stoppedAfterAbort: active === undefined};
+        });
+        assert.deepEqual(handoff, {waitingForConfirmation: true, stoppedAfterAbort: true});
+        const relayClick = await page.evaluate(() => {
+            const requests = [];
+            const session = {
+                canRelay: true, mediaStarted: true,
+                peer: {close() {}},
+                socket: {readyState: WebSocket.OPEN, close() {}, send(message) {
+                    requests.push(JSON.parse(message).type);
+                }},
+            };
+            active = session;
+            renderRelayStatus(session);
+            relayStart.click();
+            if (session.relay) session.relay.id = "a".repeat(22);
+            relayStart.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+            const result = {keptPending: Boolean(session.relay), disabled: relayStart.disabled, requests: [...requests]};
+            stop(session);
+            return result;
+        });
+        assert.deepEqual(relayClick, {keptPending: true, disabled: true, requests: ["relay_start"]});
+        await page.goto(origin + "/?account=1");
+        const mediaGate = await page.evaluate(async () => {
+            const requests = [];
+            const makeSource = color => {
+                const canvas = document.createElement("canvas");
+                canvas.width = canvas.height = 16;
+                const context = canvas.getContext("2d");
+                const stream = canvas.captureStream(30);
+                const repaint = setInterval(() => {
+                    context.fillStyle = color;
+                    context.fillRect(0, 0, 16, 16);
+                }, 40);
+                return {stream, repaint};
+            };
+            const old = makeSource("red"), next = makeSource("lime");
+            desktop.hidden = false;
+            desktop.srcObject = old.stream;
+            await desktop.play();
+            const video = {type: "inbound-rtp", kind: "video", transportId: "transport", framesReceived: 0};
+            const stats = new Map([
+                ["video", video],
+                ["transport", {selectedCandidatePairId: "pair"}],
+                ["pair", {localCandidateId: "local", remoteCandidateId: "remote"}],
+                ["local", {candidateType: "relay"}],
+                ["remote", {candidateType: "srflx"}],
+            ]);
+            const relay = {
+                id: "a".repeat(22), mode: "relay", videoTrack: next.stream.getVideoTracks()[0],
+                control: {readyState: "open", send() {}},
+                peer: {getStats: async () => stats, close() {}},
+            };
+            const session = {
+                canRelay: true, mediaStarted: true, relay, peer: {close() {}},
+                socket: {readyState: WebSocket.OPEN, close() {}, send(message) {
+                    requests.push(JSON.parse(message).type);
+                }},
+            };
+            active = session;
+            await maybeCommitRelay(session);
+            const beforeVideo = requests.length;
+            const frameCallback = desktop.requestVideoFrameCallback.bind(desktop);
+            let present;
+            desktop.requestVideoFrameCallback = callback => frameCallback((...args) => {
+                present = () => callback(...args);
+            });
+            video.framesReceived = 1;
+            await maybeCommitRelay(session);
+            const beforePreview = requests.length;
+            await new Promise(resolve => setTimeout(resolve, 3000));
+            await maybeCommitRelay(session);
+            const previewStillPending = session.relay === relay && !relay.committing && requests.length === 0;
+            delete desktop.requestVideoFrameCallback;
+            present();
+            await maybeCommitRelay(session);
+            await maybeCommitRelay(session);
+            applyRelay(session, relay.id);
+            const output = document.createElement("canvas").getContext("2d");
+            output.drawImage(desktop, 0, 0);
+            const [red, green] = output.getImageData(0, 0, 1, 1).data;
+            const result = {beforeVideo, beforePreview, previewStillPending, requests: [...requests],
+                presentedNewVideo: green > 200 && red < 40, overlayHidden: relayFrame.hidden};
+            stop(session);
+            for (const source of [old, next]) {
+                clearInterval(source.repaint);
+                source.stream.getTracks().forEach(track => track.stop());
+            }
+            return result;
+        });
+        assert.deepEqual(mediaGate, {beforeVideo: 0, beforePreview: 0, previewStillPending: true, requests: ["relay_commit"],
+            presentedNewVideo: true, overlayHidden: true});
         console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS, account scope and feedback without an ICE pair");
+        console.log("PASS closing the old control channel waits for the relay commit result");
+        console.log("PASS a repeated click leaves the relay switch pending");
+        console.log("PASS the relay commits only after the player presents pixels from the new source");
     } catch (error) {
         throw fixtureError || error;
     } finally {

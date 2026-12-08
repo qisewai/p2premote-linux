@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"log"
 	"strings"
 	"time"
 )
@@ -11,19 +12,28 @@ func (h *hub) clearRelaySwitch(r *room) {
 		if pending.expiration != nil {
 			pending.expiration.Stop()
 		}
-		h.managed.relay.revokeMachine(pending.machineTurn)
+		if pending.machineTurn[0] != "" {
+			h.managed.relay.revokeMachine(pending.machineTurn)
+		}
 		r.relaySwitch = nil
 	}
 }
 
-func (h *hub) cancelRelaySwitch(r *room) {
-	id := r.relaySwitch.relayID
+func (h *hub) cancelRelaySwitch(r *room, source, reason string) {
+	pending := r.relaySwitch
+	mode := "direct"
+	if pending.machineTurn[0] != "" {
+		mode = "turn"
+	}
+	log.Printf("web relay switch canceled mode=%s stage=%s source=%s reason=%s viewer=%s",
+		mode, pending.stage, source, reason, pending.viewerRevision)
+	id := pending.relayID
 	h.clearRelaySwitch(r)
 	r.host.send("relay_failed", id)
 	r.viewer.send("relay_failed", id)
 }
 
-func (h *hub) startRelaySwitch(r *room) {
+func (h *hub) startRelaySwitch(r *room, relayOnly bool, revision string) {
 	if r.relaySwitch != nil {
 		return
 	}
@@ -36,51 +46,90 @@ func (h *hub) startRelaySwitch(r *room) {
 		r.viewer.send("relay_failed", "")
 		return
 	}
-	grants, err := h.managed.relay.grantMachine()
-	if err != nil {
-		r.viewer.send("relay_failed", "")
-		return
+	var grants [2]string
+	var hostICE, viewerICE []byte
+	prepareType := "relay_direct_prepare"
+	if relayOnly {
+		grants, err = h.managed.relay.grantMachine()
+		if err != nil {
+			r.viewer.send("relay_failed", "")
+			return
+		}
+		hostICE, _ = json.Marshal(h.managed.relay.iceServersFor(grants[0]))
+		viewerICE, _ = json.Marshal(h.managed.relay.iceServersFor(grants[1]))
+		prepareType = "relay_prepare"
+	} else {
+		stunICE, _ := json.Marshal(h.managed.relay.stunIceServers())
+		hostICE, viewerICE = stunICE, stunICE
 	}
-	next := &room{host: r.host, viewer: r.viewer, webViewer: true, stage: "accepted", relayID: id, machineTurn: grants}
+	viewerRevision := "unversioned"
+	if revision == machineViewerVersion {
+		viewerRevision = "current"
+	} else if revision != "" {
+		viewerRevision = "other"
+	}
+	next := &room{host: r.host, viewer: r.viewer, webViewer: true, stage: "accepted",
+		relayID: id, machineTurn: grants, viewerRevision: viewerRevision}
 	r.relaySwitch = next
 	next.expiration = time.AfterFunc(20*time.Second, func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.contains(r) && r.relaySwitch == next && !next.relayCommitted && !next.relayCommitting {
-			h.cancelRelaySwitch(r)
+		if h.contains(r) && r.relaySwitch == next && !next.relayCommitting {
+			h.cancelRelaySwitch(r, "signaling", "prepare-timeout")
 		}
 	})
-	hostICE, _ := json.Marshal(h.managed.relay.iceServersFor(grants[0]))
-	viewerICE, _ := json.Marshal(h.managed.relay.iceServersFor(grants[1]))
-	r.host.send("relay_prepare", id+"\n"+string(hostICE))
-	r.viewer.send("relay_prepare", id+"\n"+string(viewerICE))
+	r.host.send(prepareType, id+"\n"+string(hostICE))
+	r.viewer.send(prepareType, id+"\n"+string(viewerICE))
 }
 
 func (h *hub) routeRelaySwitch(r *room, from *client, m message) {
-	if from == r.viewer && m.Type == "relay_start" {
-		h.startRelaySwitch(r)
-		return
-	}
-	next := r.relaySwitch
-	if next == nil {
+	if from == r.viewer && (m.Type == "relay_start" || m.Type == "relay_stop") {
+		h.startRelaySwitch(r, m.Type == "relay_start", m.Payload)
 		return
 	}
 	id, payload, _ := strings.Cut(m.Payload, "\n")
-	if id != next.relayID {
+	if m.Type == "relay_signal" && r.relayID != "" && id == r.relayID {
+		// Keep trickle ICE on the active switched path non-fatal to the room.
+		_ = relayMiniRTC(r, from, message{Type: "minirtc", Payload: payload})
 		return
+	}
+	next := r.relaySwitch
+	if next == nil || id != next.relayID {
+		return
+	}
+	source := "viewer"
+	if from == r.host {
+		source = "host"
 	}
 	switch m.Type {
 	case "relay_signal":
 		// A delayed signal from this path must never end the primary session.
-		if !relayMiniRTC(next, from, message{Type: "minirtc", Payload: payload}) && !next.relayCommitted {
-			h.cancelRelaySwitch(r)
+		if !relayMiniRTC(next, from, message{Type: "minirtc", Payload: payload}) {
+			kind := "invalid-message"
+			var signal miniRTCSignal
+			if json.Unmarshal([]byte(payload), &signal) == nil {
+				switch signal.Type {
+				case "join_transmission", "offer", "answer", "new_candidate", "new_candidate_mid":
+					kind = "rejected-" + signal.Type
+				}
+			}
+			h.cancelRelaySwitch(r, source, kind)
 		}
 	case "relay_cancel":
-		if !next.relayCommitted && (!next.relayCommitting || from == r.host) {
-			h.cancelRelaySwitch(r)
+		if !next.relayCommitting || from == r.host {
+			reason := "peer-cancel"
+			if from == r.viewer {
+				switch payload {
+				case "signal-decode", "remote-description", "queued-candidate", "create-answer", "local-description",
+					"remote-candidate", "ice-failed", "video-playback", "control-closed", "prepare", "candidate-path",
+					"video-incomplete-frame", "video-no-packets", "video-await-decode", "video-await-display", "timeout":
+					reason = payload
+				}
+			}
+			h.cancelRelaySwitch(r, source, reason)
 		}
 	case "relay_commit":
-		if next.stage != "answered" || next.relayCommitted {
+		if next.stage != "answered" {
 			return
 		}
 		if from == r.viewer && !next.relayCommitting {
@@ -89,17 +138,23 @@ func (h *hub) routeRelaySwitch(r *room, from *client, m message) {
 			next.expiration = time.AfterFunc(5*time.Second, func() {
 				h.mu.Lock()
 				defer h.mu.Unlock()
-				if h.contains(r) && r.relaySwitch == next && !next.relayCommitted {
-					h.cancelRelaySwitch(r)
+				if h.contains(r) && r.relaySwitch == next {
+					h.cancelRelaySwitch(r, "signaling", "commit-timeout")
 				}
 			})
 			r.host.send("relay_commit", next.relayID)
 		} else if from == r.host && next.relayCommitting {
-			next.relayCommitted = true
 			next.expiration.Stop()
-			h.managed.relay.revokeMachine(r.machineTurn)
-			r.machineTurn = [2]string{}
-			r.viewer.send("relay_commit", next.relayID)
+			if r.machineTurn[0] != "" {
+				h.managed.relay.revokeMachine(r.machineTurn)
+			}
+			r.machineTurn = next.machineTurn
+			r.relayID = next.relayID
+			r.stage = next.stage
+			r.miniJoined = next.miniJoined
+			r.relaySwitch = nil
+			r.viewer.send("relay_commit", r.relayID)
+			log.Printf("web relay switch committed turn=%t viewer=%s", next.machineTurn[0] != "", next.viewerRevision)
 		}
 	}
 }

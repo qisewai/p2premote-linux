@@ -1,9 +1,28 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
+
+func TestManagedWebReferencesVersionedViewer(t *testing.T) {
+	mux := http.NewServeMux()
+	registerAccountWeb(mux)
+	page := httptest.NewRecorder()
+	mux.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
+	asset := "/viewer-" + machineViewerVersion + ".js"
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(),
+		`src="`+asset+`" data-revision="`+machineViewerVersion+`"`) {
+		t.Fatal("public viewer page did not reference the current script")
+	}
+	script := httptest.NewRecorder()
+	mux.ServeHTTP(script, httptest.NewRequest(http.MethodGet, asset, nil))
+	if script.Code != http.StatusOK || script.Body.String() != string(machineViewerJS) {
+		t.Fatal("versioned viewer URL did not serve the embedded script")
+	}
+}
 
 func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 	relay := &managedRelay{address: "127.0.0.1:3478", secret: "fixture"}
@@ -36,18 +55,33 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 			return ""
 		}
 	}
-	start := func() string {
+	start := func(kind, prepareKind string) (string, string) {
 		t.Helper()
-		send(viewer, "relay_start", "")
-		hostID, _, _ := strings.Cut(receive(host, "relay_prepare"), "\n")
-		id, _, _ := strings.Cut(receive(viewer, "relay_prepare"), "\n")
-		if id == "" || id != hostID {
-			t.Fatal("relay paths must have a shared id")
+		send(viewer, kind, machineViewerVersion)
+		hostID, hostICE, _ := strings.Cut(receive(host, prepareKind), "\n")
+		id, viewerICE, _ := strings.Cut(receive(viewer, prepareKind), "\n")
+		if id == "" || id != hostID || viewerICE == "" || viewerICE != hostICE && prepareKind == "relay_direct_prepare" {
+			t.Fatalf("%s/%s prepared mismatched relay paths", kind, prepareKind)
 		}
-		return id
+		if primary.relaySwitch.viewerRevision != "current" {
+			t.Fatal("relay request's viewer revision was not recognized")
+		}
+		return id, viewerICE
+	}
+	negotiate := func(id string) {
+		t.Helper()
+		send(viewer, "relay_signal", id+"\n"+`{"type":"join_transmission"}`)
+		receive(host, "relay_signal")
+		send(host, "relay_signal", id+"\n"+`{"type":"offer","sdp":"offer"}`)
+		receive(viewer, "relay_signal")
+		send(viewer, "relay_signal", id+"\n"+`{"type":"new_candidate_mid","mid":"0","candidate":""}`)
+		send(viewer, "relay_signal", id+"\n"+`{"type":"answer","sdp":"answer"}`)
+		receive(host, "relay_signal")
+		send(viewer, "relay_commit", id)
+		receive(host, "relay_commit")
 	}
 
-	first := start()
+	first, _ := start("relay_start", "relay_prepare")
 	failed := primary.relaySwitch.machineTurn
 	send(viewer, "relay_cancel", first)
 	receive(viewer, "relay_failed")
@@ -56,22 +90,49 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 		t.Fatal("failed relay affected the original path")
 	}
 
-	id := start()
+	id, _ := start("relay_start", "relay_prepare")
 	next := primary.relaySwitch.machineTurn
-	send(viewer, "relay_signal", id+"\n"+`{"type":"join_transmission"}`)
-	receive(host, "relay_signal")
-	send(host, "relay_signal", id+"\n"+`{"type":"offer","sdp":"offer"}`)
-	receive(viewer, "relay_signal")
-	send(viewer, "relay_signal", id+"\n"+`{"type":"answer","sdp":"answer"}`)
-	receive(host, "relay_signal")
-	send(viewer, "relay_commit", id)
-	receive(host, "relay_commit")
+	negotiate(id)
 	if !relay.validMachineGrant(original[0]) {
 		t.Fatal("old grant revoked before host confirmed the switch")
 	}
 	send(host, "relay_commit", id)
 	receive(viewer, "relay_commit")
-	if relay.validMachineGrant(original[0]) || !relay.validMachineGrant(next[0]) || primary.stage != "answered" {
-		t.Fatal("relay commit affected the room or retained the old grant")
+	if relay.validMachineGrant(original[0]) || !relay.validMachineGrant(next[0]) || primary.stage != "answered" ||
+		primary.relaySwitch != nil || primary.relayID != id {
+		t.Fatal("relay commit did not promote the switched room cleanly")
+	}
+	send(host, "relay_signal", id+"\n"+`{"type":"new_candidate_mid","mid":"0","candidate":"candidate:1 1 udp 1 127.0.0.1 9 typ host"}`)
+	if got := receive(viewer, "relay_signal"); !strings.HasPrefix(got, id+"\n") {
+		t.Fatalf("trickle candidate after commit got %q", got)
+	}
+	send(viewer, "relay_signal", id+"\n{invalid")
+
+	stopCancel, directICE := start("relay_stop", "relay_direct_prepare")
+	if !strings.Contains(directICE, `"stun:`) || strings.Contains(directICE, `"turn:`) || primary.relaySwitch.machineTurn != ([2]string{}) {
+		t.Fatalf("relay_direct_prepare must use STUN-only ICE and no TURN grant, got %s", directICE)
+	}
+	send(viewer, "relay_cancel", stopCancel)
+	receive(viewer, "relay_failed")
+	receive(host, "relay_failed")
+	if !relay.validMachineGrant(next[0]) || primary.relayID != id || primary.relaySwitch != nil {
+		t.Fatal("cancelled relay_stop altered the active relay session")
+	}
+
+	directID, _ := start("relay_stop", "relay_direct_prepare")
+	negotiate(directID)
+	if !relay.validMachineGrant(next[0]) {
+		t.Fatal("relay grant revoked before host confirmed switching back to direct")
+	}
+	send(host, "relay_commit", directID)
+	receive(viewer, "relay_commit")
+	if relay.validMachineGrant(next[0]) || primary.machineTurn != ([2]string{}) || primary.relayID != directID ||
+		primary.relaySwitch != nil || primary.stage != "answered" {
+		t.Fatal("relay_stop commit did not revoke TURN grant or switch to direct path")
+	}
+
+	againID, againICE := start("relay_start", "relay_prepare")
+	if !strings.Contains(againICE, `"turn:`) || primary.relaySwitch == nil || primary.relaySwitch.relayID != againID {
+		t.Fatalf("could not start relay again after stopping relay: %s", againICE)
 	}
 }

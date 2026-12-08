@@ -84,8 +84,8 @@ type room struct {
 	webRelay        bool
 	relayID         string
 	relaySwitch     *room
-	relayCommitted  bool
 	relayCommitting bool
+	viewerRevision  string
 }
 
 type hub struct {

@@ -3,6 +3,8 @@
 const workspace = document.querySelector("#workspace");
 const desktop = document.querySelector("#desktop");
 const relayFrame = document.querySelector("#relay-frame");
+const relayCard = document.querySelector("#relay-card");
+const relayBadge = document.querySelector("#relay-badge");
 const relayStart = document.querySelector("#relay-start");
 const relayStatus = document.querySelector("#relay-status");
 const desktopInput = document.querySelector("#desktop-input");
@@ -17,19 +19,27 @@ const controlCenter = document.querySelector("#control-center");
 const qualityPanel = document.querySelector("#quality-panel");
 const qualityControls = document.querySelector("#quality-controls");
 const qualityMode = document.querySelector("#quality-mode");
+const modeButtons = [...document.querySelectorAll("#quality-mode .preset-btn")];
 const customQuality = document.querySelector("#custom-quality");
 const customBitrate = document.querySelector("#custom-bitrate");
 const customValue = document.querySelector("#custom-bitrate-value");
 const frameRate = document.querySelector("#frame-rate");
+const fpsButtons = [...document.querySelectorAll("#frame-rate .seg-btn")];
 const videoColor = document.querySelector("#video-color");
+const colorButtons = [...document.querySelectorAll("#video-color .seg-btn")];
 const qualityStatus = document.querySelector("#quality-status");
 const fullscreen = document.querySelector("#fullscreen");
+const fullscreenLabel = fullscreen.querySelector(".btn-label") ?? fullscreen;
 const disconnect = document.querySelector("#disconnect");
 const network = document.querySelector("#network");
+const networkPath = document.querySelector("#network-path");
+const networkVideo = document.querySelector("#network-video");
+const networkMetrics = document.querySelector("#network-metrics");
 const showConnectionInfo = document.querySelector("#show-connection-info");
 const status = document.querySelector("#status");
 const lanFileControls = document.querySelector("#lan-file-controls");
 const accountHosted = document.querySelector('meta[name="p2premote-account"]')?.content === "1";
+const viewerRevision = document.currentScript?.dataset.revision ?? "";
 const serviceHosted = accountHosted || typeof lanAccessProof === "function";
 const connectionApproval = document.querySelector('meta[name="p2premote-lan-approval"]')?.content === "trust";
 if (connectionApproval) {
@@ -121,10 +131,10 @@ function stop(session, reason) {
     session.save = undefined;
     active = undefined;
     clearTimeout(session.relay?.timeout);
+    cancelRelayFrameRequest(session.relay);
     session.relay?.peer?.close();
-    clearTimeout(session.relayFrameTimeout);
     clearRelayFrame();
-    relayStart.hidden = relayStatus.hidden = true;
+    relayCard.hidden = relayStatus.hidden = true;
     clearTimeout(session.timeout);
     clearTimeout(session.mediaPending?.timer);
     clearInterval(session.heartbeat);
@@ -133,13 +143,20 @@ function stop(session, reason) {
     session.peer.close();
     session.socket.close();
     desktop.srcObject = null;
+    desktop.controls = false;
     desktop.style.removeProperty("cursor");
     desktop.hidden = true;
     network.hidden = true;
+    network.dataset.path = "pending";
+    networkPath.textContent = "LINK";
+    networkVideo.textContent = "—";
+    networkMetrics.textContent = "";
     desktopInput.hidden = true;
     desktopInput.value = "";
     sessionTools.hidden = true;
     sessionRole.hidden = true;
+    delete qualityStatus.dataset.tone;
+    qualityStatus.textContent = "";
     setQualityPanelOpen(false);
     if (document.fullscreenElement === workspace) document.exitFullscreen().catch(() => {});
     form.hidden = false;
@@ -304,18 +321,30 @@ function sendMediaCapabilities(session) {
     session.control.send(packet.buffer);
 }
 
+function currentMediaDesired(session) {
+    return session?.mediaPending?.desired ?? session?.mediaApplied ?? defaultQuality;
+}
+
 function renderMediaSettings(session) {
-    const desired = session.mediaPending?.desired ?? session.mediaApplied ?? defaultQuality;
-    const supported = session.mediaFps ?? new Set();
-    qualityControls.disabled = !supported.size || Boolean(session.mediaPending);
-    qualityMode.value = desired.mode;
-    frameRate.value = String(desired.fps);
-    videoColor.value = String(desired.color);
+    const desired = currentMediaDesired(session);
+    const supported = session?.mediaFps ?? new Set();
+    qualityControls.disabled = !supported.size || Boolean(session?.mediaPending);
+    for (const button of modeButtons) {
+        button.setAttribute("aria-pressed", String(button.dataset.mode === desired.mode));
+    }
+    for (const button of fpsButtons) {
+        const fps = Number(button.dataset.fps);
+        button.disabled = !supported.has(fps);
+        button.setAttribute("aria-pressed", String(fps === desired.fps));
+    }
+    for (const button of colorButtons) {
+        const color = Number(button.dataset.color);
+        button.disabled = color !== 1 || !supported.size;
+        button.setAttribute("aria-pressed", String(color === desired.color));
+    }
     customBitrate.value = desired.mbps;
     customValue.value = desired.mbps + " Mbps";
     customQuality.hidden = desired.mode !== "custom";
-    for (const option of frameRate.options) option.disabled = !supported.has(Number(option.value));
-    videoColor.options[0].disabled = !supported.size;
 }
 
 function requestMediaSettings(session, desired) {
@@ -334,11 +363,13 @@ function requestMediaSettings(session, desired) {
     const timer = setTimeout(() => {
         if (active !== session || session.mediaPending?.sequence !== sequence) return;
         session.mediaPending = undefined;
-        qualityStatus.textContent = "被控端未确认画质设置。";
+        qualityStatus.dataset.tone = "warn";
+        qualityStatus.textContent = "未收到确认";
         renderMediaSettings(session);
     }, 3500);
     session.mediaPending = { desired, bitrate, sequence, timer, automatic };
-    qualityStatus.textContent = "正在应用…";
+    delete qualityStatus.dataset.tone;
+    qualityStatus.textContent = "应用中…";
     renderMediaSettings(session);
     session.control.send(packet.buffer);
 }
@@ -396,9 +427,13 @@ function receiveMediaSettings(session, buffer) {
         session.browserFeedbackEnabled = Boolean(pending.automatic);
         session.browserFeedbackSample = undefined;
         session.browserReportedRtt = undefined;
+        delete qualityStatus.dataset.tone;
+        const bitrateLabel = pending.automatic ? "自动" : `${bitrate / 1_000_000}M`;
+        qualityStatus.textContent = `${bitrateLabel} · ${pending.desired.fps} FPS`;
+    } else {
+        qualityStatus.dataset.tone = "warn";
+        qualityStatus.textContent = "应用失败";
     }
-    const bitrateLabel = pending.automatic ? "自动降档" : `${bitrate / 1_000_000} Mbps 上限`;
-    qualityStatus.textContent = bitrate ? `${bitrateLabel} · ${pending.desired.fps} 帧` : "被控端未能应用画质设置。";
     renderMediaSettings(session);
 }
 
@@ -511,11 +546,33 @@ function sendRelaySignal(session, id, type, fields) {
 }
 
 function renderRelayStatus(session, message) {
-    relayStart.hidden = !session.canRelay || !session.mediaStarted;
-    relayStart.disabled = Boolean(session.relay || session.usingRelay);
-    relayStart.textContent = session.usingRelay ? "中转已启动" : "启动中转";
+    const show = Boolean(session?.canRelay && session.mediaStarted);
+    relayCard.hidden = !show;
+    if (!show) {
+        relayStatus.hidden = true;
+        return;
+    }
+    if (session.relay) {
+        relayStart.disabled = true;
+        relayStart.dataset.state = "busy";
+        relayStart.textContent = "正在切换…";
+        relayBadge.dataset.state = "switching";
+        relayBadge.textContent = session.relay.mode === "relay" ? "切换中转" : "切回直连";
+    } else if (session.usingRelay) {
+        relayStart.disabled = false;
+        relayStart.dataset.state = "active";
+        relayStart.textContent = "停止中转";
+        relayBadge.dataset.state = "relay";
+        relayBadge.textContent = "中转中";
+    } else {
+        relayStart.disabled = false;
+        relayStart.dataset.state = "idle";
+        relayStart.textContent = "启动中转";
+        relayBadge.dataset.state = "direct";
+        relayBadge.textContent = "直连";
+    }
     relayStatus.hidden = !message;
-    relayStatus.textContent = message;
+    if (message !== undefined) relayStatus.textContent = message;
 }
 
 function clearRelayFrame() {
@@ -523,50 +580,127 @@ function clearRelayFrame() {
     relayFrame.width = relayFrame.height = 0;
 }
 
-function abortRelay(session, tellHost) {
+function cancelRelayFrameRequest(relay) {
+    const request = relay?.display?.frameRequest;
+    if (request !== undefined) desktop.cancelVideoFrameCallback(request);
+}
+
+function abortRelay(session, tellHost, reason, stage) {
     const relay = session.relay;
     if (!relay) return;
     session.relay = undefined;
-    if (tellHost && relay.id) sendRelayMessage(session, "relay_cancel", relay.id);
+    if (tellHost && relay.id) sendRelayMessage(session, "relay_cancel", stage ? relay.id + "\n" + stage : relay.id);
     clearTimeout(relay.timeout);
+    cancelRelayFrameRequest(relay);
     relay.peer?.close();
-    renderRelayStatus(session, "中转连接失败，仍使用原连接。");
+    if (relay.previousPathLost) {
+        stop(session, relay.previousPathLost);
+        return;
+    }
+    const fallback = relay.mode === "direct"
+        ? "直连建立失败，继续使用 TURN 中转。"
+        : "中转建立失败，继续使用当前连接。";
+    if (relay.display) {
+        const previous = relay.display.previous;
+        desktop.srcObject = previous;
+        clearRelayFrame();
+        desktop.play().catch(() => {
+            if (active !== session || session.relay || desktop.srcObject !== previous) return;
+            desktop.controls = true;
+            setQualityPanelOpen(true);
+            renderRelayStatus(session, "旧链路仍在连接。请点画面上的播放按钮继续。");
+        });
+    }
+    renderRelayStatus(session, reason ?? fallback);
 }
 
-function selectedRelay(stats) {
-    const transport = [...stats.values()].find(report => report.type === "transport" && report.selectedCandidatePairId);
+function primaryPathLost(session, reason) {
+    // After the commit request, the host can close the old peer before its
+    // acknowledgement crosses the signaling connection.
+    if (session.relay?.committing) {
+        session.relay.previousPathLost = reason;
+    } else {
+        stop(session, reason);
+    }
+}
+
+function candidatePathKind(stats) {
+    const reports = [...stats.values()];
+    const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
+    const transport = stats.get(video?.transportId) ?? reports.find(report => report.selectedCandidatePairId);
     const pair = stats.get(transport?.selectedCandidatePairId);
-    return stats.get(pair?.localCandidateId)?.candidateType === "relay" ||
-        stats.get(pair?.remoteCandidateId)?.candidateType === "relay";
+    const local = stats.get(pair?.localCandidateId)?.candidateType;
+    const remote = stats.get(pair?.remoteCandidateId)?.candidateType;
+    if (local === "relay" || remote === "relay") return "relay";
+    if (local && remote) return "direct";
+    return "";
 }
 
-function prepareRelay(session, id, payload) {
+function previewRelayVideo(session, relay) {
+    relayFrame.width = desktop.videoWidth;
+    relayFrame.height = desktop.videoHeight;
+    if (desktop.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && relayFrame.width && relayFrame.height) {
+        relayFrame.getContext("2d")?.drawImage(desktop, 0, 0);
+        relayFrame.hidden = false;
+    }
+
+    const display = relay.display = {previous: desktop.srcObject};
+    desktop.srcObject = new MediaStream([relay.videoTrack]);
+    display.frameRequest = desktop.requestVideoFrameCallback?.(() => {
+        display.frameRequest = undefined;
+        display.presented = true;
+    });
+    desktop.play().catch(() => {
+        if (active === session && session.relay === relay && !relay.committing) {
+            abortRelay(session, true, undefined, "video-playback");
+        }
+    });
+}
+
+async function maybeCommitRelay(session) {
     const relay = session.relay;
-    if (!relay || relay.id || !/^[A-Za-z0-9_-]{22}$/.test(id)) return;
+    if (!relay || relay.committing || !relay.videoTrack || relay.control?.readyState !== "open") return;
+
+    const stats = await relay.peer.getStats();
+    if (active !== session || session.relay !== relay ||
+        relay.videoTrack.readyState !== "live" || relay.control.readyState !== "open") return;
+    const video = [...stats.values()].find(report => report.type === "inbound-rtp" && report.kind === "video");
+    if (candidatePathKind(stats) !== relay.mode) return;
+    if (!((video?.framesReceived ?? video?.packetsReceived) > 0)) {
+        relay.waitReason = video?.packetsReceived > 0 ? "video-incomplete-frame" : "video-no-packets";
+        return;
+    }
+    if (!relay.display) {
+        previewRelayVideo(session, relay);
+        return;
+    }
+    const ready = desktop.requestVideoFrameCallback ? relay.display.presented
+        : desktop.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+    if (!ready) {
+        relay.waitReason = video.framesDecoded === 0 ? "video-await-decode" : "video-await-display";
+        return;
+    }
+
+    relay.committing = true;
+    renderRelayStatus(session, relay.mode === "relay" ? "中转链路已就绪，正在切换…" : "直连链路已就绪，正在切换…");
+    clearTimeout(relay.timeout);
+    relay.timeout = setTimeout(() => { if (session.relay === relay) abortRelay(session, false); }, 6000);
+    sendInput(input.reset);
+    sendRelayMessage(session, "relay_commit", relay.id);
+}
+
+function prepareRelay(session, id, payload, mode) {
+    const relay = session.relay;
+    if (!relay || relay.id || relay.mode !== mode || !/^[A-Za-z0-9_-]{22}$/.test(id)) return;
     relay.id = id;
     try {
-        relay.peer = new RTCPeerConnection({iceServers: JSON.parse(payload), iceTransportPolicy: "relay"});
-        relay.video = document.createElement("video");
-        relay.video.muted = true;
-        relay.video.playsInline = true;
+        relay.peer = new RTCPeerConnection({
+            iceServers: JSON.parse(payload),
+            iceTransportPolicy: mode === "relay" ? "relay" : "all",
+        });
         relay.remoteCandidates = [];
-        const maybeCommit = async () => {
-            if (session.relay !== relay || relay.committing || relay.control?.readyState !== "open" ||
-                relay.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
-            relay.committing = true;
-            try {
-                if (!selectedRelay(await relay.peer.getStats())) throw new Error("Relay candidate was not selected");
-                if (session.relay !== relay || active !== session) return;
-                clearTimeout(relay.timeout);
-                relay.timeout = setTimeout(() => { if (session.relay === relay) abortRelay(session, false); }, 6000);
-                sendInput(input.reset);
-                sendRelayMessage(session, "relay_commit", id);
-            } catch {
-                if (session.relay === relay && active === session) abortRelay(session, true);
-            }
-        };
         relay.peer.onicecandidate = ({candidate}) => {
-            if (candidate && active === session && (session.relay === relay || session.relayID === id)) {
+            if (candidate?.candidate && active === session && (session.relay === relay || session.relayID === id)) {
                 sendRelaySignal(session, id, "new_candidate_mid", {
                     candidate: candidate.candidate, mid: candidate.sdpMid, ufrag: candidate.usernameFragment,
                 });
@@ -574,24 +708,22 @@ function prepareRelay(session, id, payload) {
         };
         relay.peer.onconnectionstatechange = () => {
             if (active !== session || relay.peer.connectionState !== "failed") return;
-            if (session.relay === relay) abortRelay(session, true);
-            else if (session.peer === relay.peer) stop(session, "中转连接已断开。");
+            if (session.relay === relay) abortRelay(session, true, undefined, "ice-failed");
+            else if (session.peer === relay.peer) {
+                primaryPathLost(session, session.usingRelay ? "中转连接已断开。" : "WebRTC 连接已断开。");
+            }
         };
         relay.peer.ontrack = ({track}) => {
-            if (track.kind !== "video" || session.relay !== relay) return;
-            relay.video.srcObject = new MediaStream([track]);
-            relay.video.play().catch(() => { if (session.relay === relay) abortRelay(session, true); });
+            if (track.kind === "video" && session.relay === relay) relay.videoTrack = track;
         };
-        relay.video.addEventListener("loadeddata", maybeCommit);
         relay.peer.ondatachannel = ({channel}) => {
             if (session.relay === relay) {
                 if (channel.label === "plugin") relay.plugin = channel;
                 if (channel.label === "ping-pong" && !relay.control) {
                     relay.control = channel;
                     channel.binaryType = "arraybuffer";
-                    channel.addEventListener("open", maybeCommit, {once: true});
                     channel.addEventListener("close", () => {
-                        if (session.relay === relay) abortRelay(session, true);
+                        if (session.relay === relay) abortRelay(session, true, undefined, "control-closed");
                     });
                 }
             } else if (session.peer === relay.peer && channel.label === "plugin") {
@@ -600,7 +732,7 @@ function prepareRelay(session, id, payload) {
         };
         sendRelaySignal(session, id, "join_transmission");
     } catch {
-        abortRelay(session, true);
+        abortRelay(session, true, undefined, "prepare");
     }
 }
 
@@ -608,13 +740,14 @@ function applyRelay(session, id) {
     const relay = session.relay;
     if (!relay || relay.id !== id || !relay.committing) return;
     const oldPeer = session.peer;
+    const switchedToRelay = relay.mode === "relay";
     clearTimeout(relay.timeout);
     session.relay = undefined;
     session.relayID = id;
     session.peer = relay.peer;
     session.control = relay.control;
     session.remoteCandidates = relay.remoteCandidates;
-    session.usingRelay = true;
+    session.usingRelay = switchedToRelay;
     session.statsSample = undefined;
     session.browserFeedbackSample = undefined;
     session.browserVideoTarget = undefined;
@@ -628,40 +761,32 @@ function applyRelay(session, id) {
     sendMediaCapabilities(session);
     sendInput(input.cursorReady);
 
-    // Hold the last rendered frame until the first frame from the new source is painted.
-    relayFrame.width = desktop.videoWidth;
-    relayFrame.height = desktop.videoHeight;
-    if (relayFrame.width && relayFrame.height) {
-        relayFrame.getContext("2d")?.drawImage(desktop, 0, 0);
-        relayFrame.hidden = false;
-    }
-    const reveal = () => {
-        if (active === session) clearRelayFrame();
-    };
-    desktop.srcObject = relay.video.srcObject;
-    relay.video.srcObject = null;
-    desktop.requestVideoFrameCallback?.(reveal);
-    session.relayFrameTimeout = setTimeout(reveal, 1000);
-    desktop.play().catch(() => stop(session, "浏览器无法播放中转画面。"));
+    clearRelayFrame();
     oldPeer.close();
-    renderRelayStatus(session, "已切换到 TURN 中转。");
+    renderRelayStatus(session, switchedToRelay ? "已切换至 TURN 中转。" : "已停止中转，切换为直连。");
 }
 
 function startDesktop(session) {
     if (active !== session || !desktop.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
     session.mediaStarted = true;
-    session.startedAt = performance.now();
     form.hidden = true;
     desktop.hidden = false;
     desktopInput.hidden = session.viewOnly;
     sessionRole.hidden = !session.viewOnly;
-    network.textContent = "已连接";
+    network.dataset.path = "pending";
+    networkPath.textContent = "LINK";
+    networkVideo.textContent = desktop.videoWidth && desktop.videoHeight
+        ? `${desktop.videoWidth}×${desktop.videoHeight}` : "—";
+    networkMetrics.textContent = "";
     network.hidden = !showConnectionInfo.checked;
     refreshStats(session);
     setToolbarExpanded(true);
     renderMediaSettings(session);
-    if (session.viewOnly) qualityStatus.textContent = "画质由被控端设定。";
+    if (session.viewOnly) {
+        delete qualityStatus.dataset.tone;
+        qualityStatus.textContent = "仅观看";
+    }
     sessionTools.hidden = false;
     renderRelayStatus(session);
     status.textContent = "";
@@ -681,15 +806,25 @@ function reportDelta(current, previous, field) {
     return current[field] - previous[field];
 }
 
-function bandwidth(pair, previousPair, field) {
-    const bytes = reportDelta(pair, previousPair, field);
-    if (!(bytes >= 0)) return "—";
-    const kbps = 8 * bytes / (pair.timestamp - previousPair.timestamp);
-    return kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps.toFixed(1)} Kbps`;
+function formatRtt(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "";
+    const ms = seconds * 1000;
+    return `${ms < 10 ? ms.toFixed(1) : Math.round(ms)} ms`;
 }
 
-function milliseconds(seconds) {
-    return Number.isFinite(seconds) && seconds >= 0 ? `${(1000 * seconds).toFixed(1)} ms` : "—";
+function formatRate(bps) {
+    if (!Number.isFinite(bps) || bps < 0) return "";
+    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+    return `${Math.round(bps / 1000)} Kbps`;
+}
+
+function formatLoss(received, lost) {
+    if (!(received >= 0) || !(lost >= 0)) return "";
+    const expected = received + lost;
+    if (expected <= 0) return "";
+    const percent = 100 * lost / expected;
+    if (percent === 0) return "0%";
+    return percent < 0.1 ? "<0.1%" : `${percent.toFixed(1)}%`;
 }
 
 function updateConnectionInfo(session, stats) {
@@ -697,56 +832,51 @@ function updateConnectionInfo(session, stats) {
     const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
     const transport = stats.get(video?.transportId) ?? reports.find(report => report.selectedCandidatePairId);
     const pair = stats.get(transport?.selectedCandidatePairId);
-    const local = stats.get(pair?.localCandidateId);
-    const remote = stats.get(pair?.remoteCandidateId);
-    const relayed = local?.candidateType === "relay" || remote?.candidateType === "relay";
-    let path = "已连接";
-    if (relayed) path = "TURN 中继";
-    else if (local?.candidateType && remote?.candidateType) path = accountHosted ? "直连" : "局域网直连";
-    const protocol = relayed ? local?.relayProtocol : local?.protocol;
-    if (protocol) path = `${protocol.toUpperCase()} ${path}`;
+    const localType = stats.get(pair?.localCandidateId)?.candidateType;
+    const remoteType = stats.get(pair?.remoteCandidateId)?.candidateType;
+
+    let pathState = "pending";
+    let pathLabel = "LINK";
+    if (localType === "relay" || remoteType === "relay") {
+        pathState = "relay";
+        pathLabel = "RELAY";
+    } else if (localType && remoteType) {
+        pathState = "direct";
+        pathLabel = accountHosted ? "P2P" : "LAN";
+    }
 
     const previous = session.statsSample;
     const now = performance.now();
     const quality = desktop.getVideoPlaybackQuality?.();
     const frames = quality ? quality.totalVideoFrames - quality.droppedVideoFrames : video?.framesRendered;
     const presented = frames - previous?.frames;
-    const fps = presented >= 0 && now > previous?.now ? Math.round(1000 * presented / (now - previous.now)) : "—";
-    const elapsed = Math.floor((now - session.startedAt) / 1000);
-    const duration = [Math.floor(elapsed / 3600), Math.floor(elapsed / 60) % 60, elapsed % 60]
-        .map(value => String(value).padStart(2, "0")).join(":");
+    const fps = presented >= 0 && now > previous?.now ? Math.round(1000 * presented / (now - previous.now)) : undefined;
 
     const received = reportDelta(video, previous?.video, "packetsReceived");
     const lost = reportDelta(video, previous?.video, "packetsLost");
-    const expected = received + lost;
-    let loss = "—";
-    if (received >= 0 && expected > 0) {
-        const percent = 100 * Math.max(0, lost) / expected;
-        loss = percent > 0 && percent < 0.01 ? "<0.01%" : `${percent.toFixed(2)}%`;
-    }
-    const emitted = reportDelta(video, previous?.video, "jitterBufferEmittedCount");
-    const buffered = reportDelta(video, previous?.video, "jitterBufferDelay");
-    const delay = emitted > 0 ? buffered / emitted : undefined;
+    const videoBytes = reportDelta(video, previous?.video, "bytesReceived");
+    const pairBytes = reportDelta(pair, previous?.pair, "bytesReceived");
+    const videoBps = videoBytes >= 0 ? videoBytes * 8000 / (video.timestamp - previous.video.timestamp)
+        : pairBytes >= 0 ? pairBytes * 8000 / (pair.timestamp - previous.pair.timestamp) : undefined;
     session.statsSample = { pair, video, now, frames };
 
-    const fixedBitrate = session.mediaApplied?.bitrate;
-    const videoTarget = session.browserFeedbackEnabled ? session.browserVideoTarget
-        : fixedBitrate ?? session.browserVideoTarget;
-    const rateMode = session.browserFeedbackEnabled ? "（自动）" : fixedBitrate ? "（固定）" : "";
-    const formatBitrate = value => value ? `${Number((value / 1_000_000).toFixed(2))} Mbps` : "—";
-    const videoLimit = videoTarget ? formatBitrate(videoTarget) + rateMode : "—";
-    const videoBytes = reportDelta(video, previous?.video, "bytesReceived");
-    const videoRate = videoBytes >= 0 ? videoBytes * 8000 / (video.timestamp - previous.video.timestamp) : undefined;
-    const videoReceive = videoRate === 0 ? "0 Mbps" : formatBitrate(videoRate);
-    const text = [
-        `${duration}  ·  ${path}`,
-        `${desktop.videoWidth}×${desktop.videoHeight}  ·  ${fps} fps`,
-        `RTT ${milliseconds(pair?.currentRoundTripTime)}  ·  视频丢包 ${loss}`,
-        `↓ ${bandwidth(pair, previous?.pair, "bytesReceived")}  ↑ ${bandwidth(pair, previous?.pair, "bytesSent")}`,
-        ...(session.viewOnly ? [] : [`视频接收 ${videoReceive}  ·  视频码率上限 ${videoLimit}`]),
-        `接收缓冲 ${milliseconds(delay)}`,
-    ].join("\n");
-    if (network.textContent !== text) network.textContent = text;
+    const resolution = desktop.videoWidth && desktop.videoHeight
+        ? `${desktop.videoWidth}×${desktop.videoHeight}` : "—";
+    const videoSummary = Number.isFinite(fps) ? `${resolution} · ${fps} fps` : resolution;
+
+    const metrics = [];
+    const rtt = formatRtt(pair?.currentRoundTripTime);
+    if (rtt) metrics.push(`RTT ${rtt}`);
+    const rate = formatRate(videoBps);
+    if (rate) metrics.push(rate);
+    const loss = formatLoss(received, Math.max(0, lost));
+    if (loss) metrics.push(`Loss ${loss}`);
+    const metricsSummary = metrics.join(" · ");
+
+    if (network.dataset.path !== pathState) network.dataset.path = pathState;
+    if (networkPath.textContent !== pathLabel) networkPath.textContent = pathLabel;
+    if (networkVideo.textContent !== videoSummary) networkVideo.textContent = videoSummary;
+    if (networkMetrics.textContent !== metricsSummary) networkMetrics.textContent = metricsSummary;
 }
 
 function sendBrowserFeedback(session, stats) {
@@ -811,9 +941,14 @@ async function refreshStats(session) {
             if (!session.statsSample || performance.now() - session.statsSample.now >= 950) {
                 updateConnectionInfo(session, stats);
             }
-            if (session.canRelay && !session.relay && !session.usingRelay && selectedRelay(stats)) {
-                session.usingRelay = true;
-                renderRelayStatus(session, "当前已使用 TURN 中转。");
+            if (session.relay) {
+                await maybeCommitRelay(session);
+            } else if (session.canRelay) {
+                const pathKind = candidatePathKind(stats);
+                if (pathKind && (pathKind === "relay") !== Boolean(session.usingRelay)) {
+                    session.usingRelay = pathKind === "relay";
+                    renderRelayStatus(session, session.usingRelay ? "当前已使用 TURN 中转。" : "");
+                }
             }
         }
     } catch {
@@ -825,17 +960,25 @@ async function refreshStats(session) {
     }
 }
 
-async function receiveRtcSignal(transport, message, answer) {
+async function receiveRtcSignal(transport, message, answer, onStep) {
     if (message.type === "offer") {
+        onStep?.("remote-description");
         await transport.peer.setRemoteDescription({type: "offer", sdp: message.sdp});
+        onStep?.("queued-candidate");
         for (const candidate of transport.remoteCandidates.splice(0)) {
             await transport.peer.addIceCandidate(candidate);
         }
-        await transport.peer.setLocalDescription(await transport.peer.createAnswer());
+        onStep?.("create-answer");
+        const description = await transport.peer.createAnswer();
+        onStep?.("local-description");
+        await transport.peer.setLocalDescription(description);
         answer(transport.peer.localDescription.sdp);
     } else if (message.type === "new_candidate_mid") {
         const candidate = {candidate: message.candidate, sdpMid: message.mid, usernameFragment: message.ufrag};
-        if (transport.peer.remoteDescription) await transport.peer.addIceCandidate(candidate);
+        if (transport.peer.remoteDescription) {
+            onStep?.("remote-candidate");
+            await transport.peer.addIceCandidate(candidate);
+        }
         else transport.remoteCandidates.push(candidate);
     }
 }
@@ -849,9 +992,13 @@ async function receiveSignal(session, message) {
             renderRelayStatus(session);
         }
         break;
-    case "relay_prepare": {
+    case "relay_prepare":
+    case "relay_direct_prepare": {
         const split = message.payload.indexOf("\n");
-        if (split > 0) prepareRelay(session, message.payload.slice(0, split), message.payload.slice(split + 1));
+        if (split > 0) {
+            prepareRelay(session, message.payload.slice(0, split), message.payload.slice(split + 1),
+                message.type === "relay_prepare" ? "relay" : "direct");
+        }
         break;
     }
     case "relay_signal": {
@@ -861,12 +1008,13 @@ async function receiveSignal(session, message) {
         const pending = session.relay?.id === id ? session.relay : undefined;
         const target = pending ?? (session.relayID === id ? session : undefined);
         if (!target) break;
+        let stage = "signal-decode";
         try {
             await receiveRtcSignal(target, JSON.parse(message.payload.slice(split + 1)),
-                sdp => sendRelaySignal(session, id, "answer", {sdp}));
+                sdp => sendRelaySignal(session, id, "answer", {sdp}), step => { stage = step; });
         } catch (error) {
             if (!pending) throw error;
-            if (session.relay === pending) abortRelay(session, true);
+            if (session.relay === pending) abortRelay(session, true, undefined, stage);
         }
         break;
     }
@@ -991,7 +1139,7 @@ function bindControl(session, channel, peer) {
         if (!session.viewOnly) sendMediaCapabilities(session);
         startDesktop(session);
     };
-    channel.onclose = () => { if (current()) stop(session, "键鼠通道已关闭。"); };
+    channel.onclose = () => { if (current()) primaryPathLost(session, "键鼠通道已关闭。"); };
 }
 
 async function connectDesktop({ device, code, save }) {
@@ -1013,7 +1161,8 @@ async function connectDesktop({ device, code, save }) {
     }
     const session = { peer, socket, device, code, save, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
     active = session;
-    qualityStatus.textContent = "正在确认画质能力…";
+    delete qualityStatus.dataset.tone;
+    qualityStatus.textContent = "探测画质能力…";
     if (codeField) codeField.value = "";
     session.timeout = setTimeout(() => stop(session, accountHosted ? "公网连接超时。" : "连接超时，请确认两台机器在同一局域网。"), 25000);
     if (accountHosted) {
@@ -1033,7 +1182,7 @@ async function connectDesktop({ device, code, save }) {
     socket.onclose = () => stop(session, "信令连接已关闭。");
 
     peer.onicecandidate = ({ candidate }) => {
-        if (session.peer !== peer || !candidate) return;
+        if (session.peer !== peer || !candidate?.candidate) return;
         signal(session, "new_candidate_mid", {
             candidate: candidate.candidate, mid: candidate.sdpMid, ufrag: candidate.usernameFragment,
         });
@@ -1041,7 +1190,7 @@ async function connectDesktop({ device, code, save }) {
     peer.onconnectionstatechange = () => {
         // A public offer can receive relay candidates after the initial ICE check.
         if (session.peer === peer && peer.connectionState === "failed" && (!accountHosted || session.mediaStarted)) {
-            stop(session, "WebRTC 连接失败。");
+            primaryPathLost(session, "WebRTC 连接失败。");
         }
     };
     peer.ondatachannel = ({ channel }) => {
@@ -1076,7 +1225,13 @@ if (accountHosted) {
     });
 }
 
-desktop.addEventListener("playing", () => startDesktop(active));
+desktop.addEventListener("playing", () => {
+    if (desktop.controls) {
+        desktop.controls = false;
+        if (active?.mediaStarted) renderRelayStatus(active);
+    }
+    startDesktop(active);
+});
 disconnect.addEventListener("click", () => stop(active, "已断开。"));
 toolbarToggle.addEventListener("click", () => setToolbarExpanded(toolbarControls.hidden));
 controlCenter.addEventListener("click", () => setQualityPanelOpen(qualityPanel.hidden));
@@ -1091,21 +1246,56 @@ qualityPanel.addEventListener("keydown", event => {
 });
 relayStart.addEventListener("click", () => {
     const session = active;
-    if (!session?.canRelay || !session.mediaStarted || session.relay || session.usingRelay) return;
-    session.relay = {timeout: setTimeout(() => { if (active === session) abortRelay(session, true); }, 18_000)};
-    renderRelayStatus(session, "正在建立中转，当前连接继续使用。");
-    sendRelayMessage(session, "relay_start");
+    if (!session?.canRelay || !session.mediaStarted || session.relay) return;
+    const mode = session.usingRelay ? "direct" : "relay";
+    const timeoutMs = mode === "relay" ? 18_000 : 12_000;
+    session.relay = {
+        mode,
+        committing: false,
+        timeout: setTimeout(() => {
+            if (active === session) abortRelay(session, true, undefined, session.relay?.waitReason ?? "timeout");
+        }, timeoutMs),
+    };
+    renderRelayStatus(session, mode === "relay"
+        ? "正在建立中转，当前连接继续使用…"
+        : "正在切回直连，当前中转保持运行…");
+    sendRelayMessage(session, mode === "relay" ? "relay_start" : "relay_stop", viewerRevision);
 });
-qualityControls.addEventListener("change", () => {
+qualityMode.addEventListener("click", event => {
+    const button = event.target.closest(".preset-btn");
+    if (!button || button.disabled || !active) return;
+    const mode = button.dataset.mode;
+    const current = currentMediaDesired(active);
+    if (current.mode === mode) return;
+    requestMediaSettings(active, { ...current, mode, mbps: Number(customBitrate.value) });
+});
+frameRate.addEventListener("click", event => {
+    const button = event.target.closest(".seg-btn");
+    if (!button || button.disabled || !active) return;
+    const fps = Number(button.dataset.fps);
+    const current = currentMediaDesired(active);
+    if (current.fps === fps) return;
+    requestMediaSettings(active, { ...current, fps });
+});
+videoColor.addEventListener("click", event => {
+    const button = event.target.closest(".seg-btn");
+    if (!button || button.disabled || !active) return;
+    const color = Number(button.dataset.color);
+    const current = currentMediaDesired(active);
+    if (current.color === color) return;
+    requestMediaSettings(active, { ...current, color });
+});
+customBitrate.addEventListener("input", () => {
+    customValue.value = customBitrate.value + " Mbps";
+});
+customBitrate.addEventListener("change", () => {
     if (!active) return;
     requestMediaSettings(active, {
-        mode: qualityMode.value,
+        ...currentMediaDesired(active),
+        mode: "custom",
         mbps: Number(customBitrate.value),
-        fps: Number(frameRate.value),
-        color: Number(videoColor.value),
     });
 });
-customBitrate.addEventListener("input", () => { customValue.value = customBitrate.value + " Mbps"; });
 
 fullscreen.hidden = !document.fullscreenEnabled;
 fullscreen.addEventListener("click", async () => {
@@ -1118,7 +1308,7 @@ fullscreen.addEventListener("click", async () => {
 });
 document.addEventListener("fullscreenchange", () => {
     const label = document.fullscreenElement === workspace ? "退出全屏" : "全屏";
-    fullscreen.textContent = label;
+    fullscreenLabel.textContent = label;
     fullscreen.title = label;
 });
 

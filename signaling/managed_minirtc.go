@@ -58,8 +58,13 @@ func relayMiniRTC(r *room, from *client, m message) bool {
 		if !r.miniJoined || len(m.Payload) > 4096 {
 			return false
 		}
+		// An empty WebRTC candidate marks the end of gathering for its MID.
+		// MiniRTC only needs actual candidates.
+		if incoming.Type == "new_candidate_mid" && incoming.MID != nil && incoming.Candidate == "" {
+			return true
+		}
 		if incoming.Type == "new_candidate" && incoming.SDP == "" ||
-			incoming.Type == "new_candidate_mid" && (incoming.MID == nil || incoming.Candidate == "") {
+			incoming.Type == "new_candidate_mid" && incoming.MID == nil {
 			return false
 		}
 		outgoing.SDP, outgoing.Candidate, outgoing.MID, outgoing.Ufrag =
