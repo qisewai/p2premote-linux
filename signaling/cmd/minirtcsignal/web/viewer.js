@@ -54,7 +54,7 @@ const cursorMaxDimension = 128;
 const mediaVersion = 5;
 const mediaKind = {
     capabilities: 1, request: 2, reply: 3, browserRateSupport: 4,
-    automaticRequest: 5, automaticReply: 6, browserFeedback: 7,
+    automaticRequest: 5, automaticReply: 6, browserFeedback: 7, browserVideoTarget: 8,
 };
 const maxDimension = 4096;
 const maxPixels = 4096 * 2160;
@@ -352,6 +352,11 @@ function receiveMediaSettings(session, buffer) {
         session.browserRateSupport = true;
         return;
     }
+    if (kind === mediaKind.browserVideoTarget && buffer.byteLength === 8 && !packet.getUint16(2, true)) {
+        const bitrate = packet.getUint32(4, true);
+        if (bitrate > 0 && bitrate <= 30_000_000) session.browserVideoTarget = bitrate;
+        return;
+    }
     if (kind === mediaKind.capabilities) {
         const count = packet.getUint8(2);
         const width = packet.getUint16(4, true);
@@ -387,7 +392,7 @@ function receiveMediaSettings(session, buffer) {
     clearTimeout(pending.timer);
     session.mediaPending = undefined;
     if (bitrate) {
-        session.mediaApplied = pending.desired;
+        session.mediaApplied = { ...pending.desired, bitrate };
         session.browserFeedbackEnabled = Boolean(pending.automatic);
         session.browserFeedbackSample = undefined;
     }
@@ -611,6 +616,7 @@ function applyRelay(session, id) {
     session.usingRelay = true;
     session.statsSample = undefined;
     session.browserFeedbackSample = undefined;
+    session.browserVideoTarget = undefined;
     clearTimeout(session.mediaPending?.timer);
     session.mediaPending = undefined;
     session.clipboard?.close();
@@ -721,11 +727,17 @@ function updateConnectionInfo(session, stats) {
     const delay = emitted > 0 ? buffered / emitted : undefined;
     session.statsSample = { pair, video, now, frames };
 
+    const fixedBitrate = session.mediaApplied?.bitrate;
+    const videoTarget = session.browserFeedbackEnabled ? session.browserVideoTarget
+        : fixedBitrate ?? session.browserVideoTarget;
+    const rateMode = session.browserFeedbackEnabled ? "（自动）" : fixedBitrate ? "（固定）" : "";
+    const videoLimit = videoTarget ? `${Number((videoTarget / 1_000_000).toFixed(2))} Mbps${rateMode}` : "—";
     const text = [
         `${duration}  ·  ${path}`,
         `${desktop.videoWidth}×${desktop.videoHeight}  ·  ${fps} fps`,
         `RTT ${milliseconds(pair?.currentRoundTripTime)}  ·  视频丢包 ${loss}`,
         `↓ ${bandwidth(pair, previous?.pair, "bytesReceived")}  ↑ ${bandwidth(pair, previous?.pair, "bytesSent")}`,
+        ...(session.viewOnly ? [] : [`视频码率上限 ${videoLimit}`]),
         `接收缓冲 ${milliseconds(delay)}`,
     ].join("\n");
     if (network.textContent !== text) network.textContent = text;

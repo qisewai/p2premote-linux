@@ -70,6 +70,10 @@ struct MediaSettingsReply {
 
 struct BrowserVideoRateSupport {};
 
+struct BrowserVideoTarget {
+    std::uint32_t bitrate{};
+};
+
 struct BrowserVideoFeedback {
     static constexpr std::uint16_t unavailable = 0xffff;
     std::uint32_t sequence{};
@@ -81,7 +85,7 @@ struct BrowserVideoFeedback {
 };
 
 using MediaMessage = std::variant<MediaCapabilities, MediaSettingsRequest, MediaSettingsReply,
-    BrowserVideoRateSupport, BrowserVideoFeedback>;
+    BrowserVideoRateSupport, BrowserVideoFeedback, BrowserVideoTarget>;
 
 constexpr bool ValidMediaSettings(const MediaSettings& settings) noexcept {
     return settings.bitrate >= min_quality_bitrate && settings.bitrate <= max_quality_bitrate &&

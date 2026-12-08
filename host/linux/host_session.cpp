@@ -164,6 +164,7 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser) {
     media_.Reset();
     browser_rate_ = {};
     browser_target_ = 0;
+    reported_browser_target_.reset();
     browser_relay_ = turn == TurnForceUdp || turn == TurnForceTcp;
     next_browser_feedback_ = 0;
     media_caps_ = StandardVideoCapabilities(2560, static_cast<std::uint16_t>(config_.max_height),
@@ -385,6 +386,7 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
             if (!peer_ || !connected_.load(std::memory_order_acquire)) return;
             if (auto* caps = std::get_if<MediaCapabilities>(&*message)) {
                 media_.Receive(std::move(*caps));
+                if (browser_peer_.load()) reported_browser_target_ = 0;
             } else if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&*message)) {
                 const auto now = MonotonicMs();
                 if (browser_rate_.Active() && now >= next_browser_feedback_) {
@@ -673,6 +675,11 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
                 if (browser_rate_.Active()) {
                     browser_rate_.Tick(now);
                     SetBrowserVideoTarget(browser_rate_.Target());
+                }
+                if (reported_browser_target_ && browser_target_ > 0 &&
+                    browser_target_ != *reported_browser_target_ &&
+                    SendMedia(BrowserVideoTarget{static_cast<std::uint32_t>(browser_target_)})) {
+                    reported_browser_target_ = browser_target_;
                 }
                 media_.Publish(media_caps_, now, [&](const MediaMessage& message) {
                     if (browser_peer_.load()) SendMedia(BrowserVideoRateSupport{});

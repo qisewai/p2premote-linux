@@ -133,6 +133,7 @@ struct ActiveStream {
     bool browser_viewer{};
     BrowserVideoRate browser_rate;
     int browser_target{};
+    std::optional<int> reported_browser_target;
     std::optional<PendingRelay> pending_relay;
     std::string relay_id;
     bool machine_view_only{};
@@ -257,6 +258,7 @@ struct ActiveStream {
                     relay_id = std::move(pending_relay->id);
                     pending_relay.reset();
                     browser_target = 0;
+                    reported_browser_target.reset();
                     if (browser_rate.Active()) browser_rate.Start(browser_rate.Cap(), true, GetTickCount64());
                     cursor_sent = false;
                     rtc->SetPluginsConnected(true);
@@ -1314,6 +1316,7 @@ void StreamSession::ProcessEvents() {
                     }
                 }
                 active.media.Receive(std::move(*capabilities));
+                if (active.rtc->SupportsLiveVideoTarget()) active.reported_browser_target = 0;
             } else if (impl_->host) {
                 if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&*event.media)) {
                     active.browser_rate.Update(*feedback, GetTickCount64());
@@ -1807,9 +1810,16 @@ void StreamSession::Tick() {
         }
         if (active.diagnostics) return;
         active.PumpRelay(impl_->stats.video_bitrate_limit_bps.value_or(0));
-        if (active.browser_rate.Active()) {
-            active.browser_rate.Tick(now_ms);
-            impl_->ApplyBrowserVideoTarget(active, active.browser_rate.Target());
+        if (active.rtc->SupportsLiveVideoTarget()) {
+            if (active.browser_rate.Active()) active.browser_rate.Tick(now_ms);
+            const int target = active.browser_rate.Active() ? active.browser_rate.Target()
+                : impl_->stats.video_bitrate_limit_bps.value_or(0);
+            if (target > 0) impl_->ApplyBrowserVideoTarget(active, target);
+            if (active.reported_browser_target && active.browser_target > 0 &&
+                active.browser_target != *active.reported_browser_target &&
+                active.rtc->SendMedia(BrowserVideoTarget{static_cast<std::uint32_t>(active.browser_target)})) {
+                active.reported_browser_target = active.browser_target;
+            }
         }
         if (active.console_frames) {
             UpdateConsoleOptions();

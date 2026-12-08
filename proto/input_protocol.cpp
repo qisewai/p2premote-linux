@@ -15,7 +15,8 @@ constexpr std::size_t media_header = 8;
 constexpr std::size_t capability_bytes = 10;
 constexpr std::size_t settings_bytes = 12;
 enum class MediaKind : std::uint8_t {
-    capabilities = 1, request, reply, browser_rate_support, automatic_request, automatic_reply, browser_feedback
+    capabilities = 1, request, reply, browser_rate_support, automatic_request, automatic_reply, browser_feedback,
+    browser_video_target
 };
 
 void WriteLittleEndian(std::span<std::uint8_t> bytes, std::uint64_t value) {
@@ -107,6 +108,14 @@ std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
     if (std::holds_alternative<BrowserVideoRateSupport>(message)) {
         return {media_version, static_cast<std::uint8_t>(MediaKind::browser_rate_support), 0, 0, 0, 0, 0, 0};
     }
+    if (const auto* target = std::get_if<BrowserVideoTarget>(&message)) {
+        if (!target->bitrate || target->bitrate > max_quality_bitrate) return {};
+        std::array<std::uint8_t, media_header> bytes{};
+        bytes[0] = media_version;
+        bytes[1] = static_cast<std::uint8_t>(MediaKind::browser_video_target);
+        WriteLittleEndian(std::span(bytes).subspan<4, 4>(), target->bitrate);
+        return {bytes.begin(), bytes.end()};
+    }
     if (const auto* feedback = std::get_if<BrowserVideoFeedback>(&message)) {
         if (!ValidBrowserFeedback(*feedback)) return {};
         std::array<std::uint8_t, 20> bytes{};
@@ -164,6 +173,12 @@ std::vector<std::uint8_t> EncodeMediaMessage(const MediaMessage& message) {
 std::optional<MediaMessage> DecodeMediaMessage(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < media_header || bytes[0] != media_version) return std::nullopt;
     const auto kind = static_cast<MediaKind>(bytes[1]);
+    if (kind == MediaKind::browser_video_target) {
+        if (bytes.size() != media_header || bytes[2] || bytes[3]) return std::nullopt;
+        const auto bitrate = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<4, 4>()));
+        if (!bitrate || bitrate > max_quality_bitrate) return std::nullopt;
+        return BrowserVideoTarget{bitrate};
+    }
     if (kind == MediaKind::browser_feedback) {
         if (bytes.size() != 20 || bytes[2] || bytes[3] || bytes[19]) return std::nullopt;
         const auto sequence = static_cast<std::uint32_t>(ReadLittleEndian(bytes.subspan<4, 4>()));

@@ -107,6 +107,7 @@ private:
     MediaCapabilities media_caps_;
     BrowserVideoRate browser_rate_;
     int browser_target_{};
+    std::optional<int> reported_browser_target_;
     bool browser_relay_{};
     std::uint64_t next_browser_feedback_{};
     int console_lock_{-1};

@@ -41,6 +41,15 @@ void CheckWire() {
     feedback[17] = 5;
     Check(!DecodeMediaMessage(feedback) && !DecodeMediaMessage(std::span(feedback).first(19)),
         "reject bad loss or truncated feedback");
+
+    std::vector<std::uint8_t> target{5, 8, 0, 0, 0xc0, 0x27, 0x09, 0};
+    const auto decoded_target = DecodeMediaMessage(target);
+    Check(decoded_target && std::get<BrowserVideoTarget>(*decoded_target).bitrate == 600'000 &&
+        EncodeMediaMessage(BrowserVideoTarget{600'000}) == target, "live target round trip below the manual minimum");
+    target[2] = 1;
+    Check(!DecodeMediaMessage(target) && !DecodeMediaMessage(std::span(target).first(7)) &&
+        EncodeMediaMessage(BrowserVideoTarget{0}).empty() &&
+        EncodeMediaMessage(BrowserVideoTarget{30'000'001}).empty(), "reject invalid live targets");
 }
 
 void CheckRecovery() {
