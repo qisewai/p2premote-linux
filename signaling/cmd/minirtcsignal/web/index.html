@@ -11,6 +11,7 @@
     <main id="workspace">
         <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
         <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <audio id="desktop-audio"></audio>
         <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
                   autocapitalize="off" inputmode="none" hidden></textarea>
         <aside id="network" aria-label="Connection info" data-path="pending" hidden>
@@ -134,6 +135,18 @@
                         <button id="relay-start" class="relay-action" type="button" data-state="idle">启动中转</button>
                     </div>
                     <p id="relay-status" class="panel-note" role="status" hidden></p>
+                </div>
+                <div id="sound-card" class="panel-card toggle-card" hidden>
+                    <label class="connection-info-option" for="desktop-sound">
+                        <span class="toggle-meta">
+                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                <path d="M2 6h3l3-3v10l-3-3H2zM10.5 5.5a3.5 3.5 0 0 1 0 5M12.5 3.5a6 6 0 0 1 0 9"/>
+                            </svg>
+                            <span class="card-title">被控端声音</span>
+                        </span>
+                        <input id="desktop-sound" class="toggle-switch" type="checkbox" aria-controls="desktop-audio">
+                    </label>
+                    <p id="sound-status" class="panel-note" role="status" hidden></p>
                 </div>
                 <div class="panel-card toggle-card">
                     <label class="connection-info-option" for="show-connection-info">

@@ -207,6 +207,14 @@ struct ActiveStream {
         if (desktop) desktop->Submit({InputKind::reset});
     }
 
+    void StartDesktopAudio() {
+        if (!remote_speaker_enabled) return;
+        audio_capture = std::make_unique<AudioCapture>(AudioCapture::Mode::desktop_loopback,
+            [call = rtc.get()](const char* data, std::size_t size) {
+                call->SendAudio(data, size, "desktop_audio");
+            });
+    }
+
     void SendRtcSignal(std::string payload) {
         if (relay_id.empty()) signal->Send("minirtc", std::move(payload));
         else signal->Send("relay_signal", relay_id + '\n' + payload);
@@ -268,6 +276,7 @@ struct ActiveStream {
                     rtc = std::move(pending_relay->rtc);
                     relay_id = std::move(pending_relay->id);
                     pending_relay.reset();
+                    if (!console_capture) StartDesktopAudio();
                     browser_target = 0;
                     reported_browser_target.reset();
                     if (browser_rate.Active()) browser_rate.ResetLink(GetTickCount64());
@@ -1205,11 +1214,7 @@ void StreamSession::ProcessEvents() {
                 impl_->detail = impl_->host ? active.SharingStatus() :
                     active.rtc->InputReady() ? L"正在接收视频" : L"正在接收视频 · 仅观看";
                 if (impl_->host && !active.console_capture) {
-                    active.audio_capture = std::make_unique<AudioCapture>(AudioCapture::Mode::desktop_loopback,
-                        [rtc = active.rtc.get()](const char* data, std::size_t size) {
-                            rtc->SendAudio(data, size, "desktop_audio");
-                        });
-                    active.audio_capture->SetPaused(!active.remote_speaker_enabled);
+                    active.StartDesktopAudio();
                 } else if (impl_->host) {
                     active.rtc->SetAudioSendPaused(true);
                 } else if (!impl_->host && !active.machine_view_only) {
@@ -1370,6 +1375,7 @@ void StreamSession::ProcessEvents() {
                 break;
             }
             if (active.audio_capture) active.audio_capture->SetPaused(!active.remote_speaker_enabled);
+            else active.StartDesktopAudio();
             if (active.rtc) active.rtc->SetAudioSendPaused(!active.remote_speaker_enabled);
             if (want_mic) {
                 if (!active.audio_player || active.remote_mic_fallback != want_fallback) {
@@ -1671,7 +1677,9 @@ void StreamSession::Capture() {
         }
         if (active.observers) active.observers->Submit();
         auto updates = active.console_frames->TakeUpdates();
-        for (const auto& pcm : updates.speaker) active.rtc->SendAudio(pcm.data(), pcm.size(), "desktop_audio");
+        if (active.remote_speaker_enabled) {
+            for (const auto& pcm : updates.speaker) active.rtc->SendAudio(pcm.data(), pcm.size(), "desktop_audio");
+        }
         if (!updates.cursor.empty()) {
             active.console_cursor = std::move(updates.cursor);
             active.cursor_sent = false;

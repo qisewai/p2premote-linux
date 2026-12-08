@@ -644,7 +644,7 @@ std::shared_ptr<Stream> DataChannelConnection::AddAudio(
   auto audio = ::rtc::Description::Audio(cname);
   audio.addOpusCodec((int)payload_type);
   audio.addSSRC(ssrc, cname, msid, cname);
-  audio.setDirection(::rtc::Description::Direction::SendRecv);
+  audio.setDirection(::rtc::Description::Direction::SendOnly);
   auto track = peer_connection->addTrack(audio);
   // create RTP configuration
   auto rtpConfig = std::make_shared<::rtc::RtpPacketizationConfig>(

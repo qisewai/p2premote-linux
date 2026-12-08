@@ -209,8 +209,8 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser) {
     const bool allow_tunnel = !browser && control && SupportsControl();
     if (api_->add_video(peer, kVideoStream) != 0 ||
         api_->add_data(peer, kControlStream, true) != 0 ||
-        (!browser && (AddAudioStream(peer, kAudioStream) != 0 ||
-            api_->add_data(peer, kPointerStream, false) != 0 ||
+        ((!browser || control) && AddAudioStream(peer, kAudioStream) != 0) ||
+        (!browser && (api_->add_data(peer, kPointerStream, false) != 0 ||
             api_->add_data(peer, kCursorStream, true) != 0)) ||
         api_->add_data(peer, "plugin", true) != 0 ||
         (allow_tunnel && api_->add_data(peer, p2premote::tunnel_channel_name, true) != 0) ||
@@ -471,6 +471,7 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     if (packet->kind == InputKind::set_audio_settings) {
         if (label != kControlStream) return;
         const std::lock_guard lock(input_mutex_);
+        if (browser_peer_.load() && (!desktop_access_.ControlEnabled() || (packet->code & ~audio_flag_speaker) != 0)) return;
         const bool enabled = (packet->code & audio_flag_speaker) != 0;
         if (connected_.load(std::memory_order_acquire) && speaker_enabled_ != enabled) {
             speaker_enabled_ = enabled;

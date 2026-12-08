@@ -1,5 +1,6 @@
 #include "audio_encoder.h"
 
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -71,27 +72,30 @@ int AudioEncoder::Encode(
     return -1;
   }
 
-  // Ensure input frame size is correct
-  int input_samples_per_channel = static_cast<int>(size) / (2 * channel_num_);
-  if (input_samples_per_channel != frame_size_) {
-    LOG_ERROR(
-        "Input frame size mismatch: expected {} samples per channel, got {}",
-        frame_size_, input_samples_per_channel);
+  const auto* pcm = reinterpret_cast<const opus_int16*>(data);
+  const auto frame_bytes = static_cast<size_t>(frame_size_) * sizeof(opus_int16);
+  std::array<opus_int16, 480 * 2> stereo;
+  if (size == frame_bytes && channel_num_ == 2 && frame_size_ == 480) {
+    // Mono API callers supply one sample per instant. Duplicate it into both channels.
+    for (int i = 0; i < frame_size_; ++i) {
+      stereo[2 * i] = stereo[2 * i + 1] = pcm[i];
+    }
+    pcm = stereo.data();
+  } else if (size != frame_bytes * channel_num_) {
+    LOG_ERROR("Invalid PCM frame size: {} bytes for {} channels", size, channel_num_);
     return -1;
   }
 
   // Local output buffer (thread-safe)
   unsigned char out_data[MAX_PACKET_SIZE] = {0};
 
-  int ret =
-      opus_encode(opus_encoder_, reinterpret_cast<const opus_int16*>(data),
-                  frame_size_, out_data, MAX_PACKET_SIZE);
+  int ret = opus_encode(opus_encoder_, pcm, frame_size_, out_data, MAX_PACKET_SIZE);
   if (ret < 0) {
     LOG_ERROR("Opus encode failed: {}", opus_strerror(ret));
     return -1;
   }
 
   return on_encoded_audio_buffer(reinterpret_cast<char*>(out_data), ret,
-                                 input_samples_per_channel);
+                                 frame_size_);
 }
 }  // namespace minirtc

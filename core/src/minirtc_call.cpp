@@ -276,7 +276,7 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
             OutputDebugStringW(L"P2PRemote: could not register tunnel channel\n");
         }
     }
-    if (peer && !browser_ && !diagnostics_ && NativeAudioApi().add_audio) {
+    if (peer && !diagnostics_ && (!browser_ || (host_ && allow_input_)) && NativeAudioApi().add_audio) {
         const char* outgoing_audio = host_ ? desktop_audio_name : mic_audio_name;
         if (NativeAudioApi().add_audio(peer.get(), outgoing_audio) != 0) {
             OutputDebugStringW(L"P2PRemote: could not register audio stream\n");
@@ -483,7 +483,8 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
                 self.events_->Push({StreamEventType::video_settings, {}, {}, {}, *input});
             }
         } else if (IsAudioSettingsMessage(input->kind)) {
-            if (label == controls_name && self.host_) {
+            if (label == controls_name && self.host_ &&
+                (!self.browser_ || (self.allow_input_ && (input->code & ~audio_flag_speaker) == 0))) {
                 self.events_->Push({StreamEventType::audio_settings, {}, {}, {}, *input});
             }
         } else if (self.host_ && self.allow_input_ && (label == controls_name || input->kind == InputKind::move)) {
@@ -728,8 +729,8 @@ bool MiniRtcCall::SendAudio(const char* data, std::size_t size, const char* stre
 bool MiniRtcCall::SetAudioSendPaused(bool paused) {
     const auto& audio = NativeAudioApi();
     if (!connected_.load() || !peer_ || !audio.set_audio_paused) return false;
-    const char* remote_id = host_ ? "viewer" : "host";
-    return audio.set_audio_paused(peer_, remote_id, std::strlen(remote_id), paused) == 0;
+    const auto remote = RemotePeer();
+    return audio.set_audio_paused(peer_, remote.data(), remote.size(), paused) == 0;
 }
 
 void MiniRtcCall::SetAudioReceiver(AudioReceiver receiver) {

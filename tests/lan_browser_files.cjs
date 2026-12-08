@@ -250,6 +250,37 @@ async function main() {
         });
         assert.deepEqual(mediaGate, {beforeVideo: 0, beforePreview: 0, previewStillPending: true, requests: ["relay_commit"],
             presentedNewVideo: true, overlayHidden: true});
+        const sound = await page.evaluate(async () => {
+            const context = new AudioContext();
+            const audioTrack = context.createMediaStreamDestination().stream.getAudioTracks()[0];
+            const settings = [];
+            const session = active = {
+                mediaStarted: true, sequence: 0, audioTrack, peer: {close() {}},
+                socket: {readyState: WebSocket.CLOSED, close() {}},
+                control: {readyState: "open", send(data) {
+                    const packet = new DataView(data);
+                    if (packet.getUint8(1) === input.audioSettings) settings.push(packet.getUint16(2, true));
+                }},
+            };
+            desktopAudio.play = () => Promise.reject(new DOMException("User gesture required", "NotAllowedError"));
+            syncDesktopAudio(session);
+            await Promise.resolve();
+            const blocked = active === session && !desktopSound.checked && !soundStatus.hidden;
+            delete desktopAudio.play;
+            desktopSound.click();
+            const enabled = desktopSound.checked && desktopAudio.srcObject?.getAudioTracks()[0] === audioTrack;
+            desktopSound.click();
+            const muted = desktopAudio.paused;
+            session.viewOnly = true;
+            syncDesktopAudio(session);
+            const viewOnly = soundCard.hidden && !desktopAudio.srcObject;
+            stop(session);
+            audioTrack.stop();
+            await context.close();
+            return {blocked, enabled, muted, viewOnly, settings};
+        });
+        assert.deepEqual(sound, {blocked: true, enabled: true, muted: true, viewOnly: true, settings: [1, 0, 1, 0]});
+        console.log("PASS blocked autoplay leaves video connected and the speaker switch retries and mutes audio");
         console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS, account scope and feedback without an ICE pair");
         console.log("PASS closing the old control channel waits for the relay commit result");
         console.log("PASS a repeated click leaves the relay switch pending");

@@ -205,11 +205,11 @@ typedef struct {
   const MiniRtcNativeVideoFrame* native_frame;
 } MiniRtcVideoFrame;
 
-/// Captured 10 ms of 48 kHz mono signed 16-bit PCM (480 samples / 960 bytes).
+/// Captured 10 ms of 48 kHz signed 16-bit PCM (480 samples per channel).
 /// Keep the borrowed input buffer valid until the send call returns.
 typedef struct {
   const char* data; ///< PCM samples, not already encoded Opus packets.
-  size_t size; ///< Byte count; current encoders require 960 bytes per frame.
+  size_t size; ///< 960 bytes for mono or 1920 bytes for interleaved stereo.
   uint64_t captured_timestamp; ///< Monotonic microseconds; zero uses fallback.
 } MiniRtcAudioFrame;
 
@@ -588,7 +588,7 @@ MINIRTC_API int RequestAllVideoKeyFrames(PeerPtr* peer_ptr);
 
 /**
  * @brief Submit 10 ms of PCM audio to all current peer sessions.
- * @param audio_frame 48 kHz mono signed 16-bit PCM; exactly 960 bytes.
+ * @param audio_frame 10 ms of 48 kHz signed 16-bit PCM, mono or interleaved stereo.
  * @param stream_id Non-null, NUL-terminated name registered by AddAudioStream.
  * @return -1 for an invalid peer or null/empty audio input; otherwise the
  * internal dispatch result. Zero does not confirm encoding or delivery and

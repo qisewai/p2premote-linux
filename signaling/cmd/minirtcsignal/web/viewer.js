@@ -2,6 +2,10 @@
 
 const workspace = document.querySelector("#workspace");
 const desktop = document.querySelector("#desktop");
+const desktopAudio = document.querySelector("#desktop-audio");
+const soundCard = document.querySelector("#sound-card");
+const desktopSound = document.querySelector("#desktop-sound");
+const soundStatus = document.querySelector("#sound-status");
 const relayFrame = document.querySelector("#relay-frame");
 const relayCard = document.querySelector("#relay-card");
 const relayBadge = document.querySelector("#relay-badge");
@@ -55,7 +59,7 @@ if (connectionApproval) {
 const host = "host";
 const viewer = "viewer-web";
 const input = Object.freeze({
-    move: 1, press: 2, release: 3, wheel: 4, keyDown: 5, keyUp: 6, reset: 7, heartbeat: 8, cursorReady: 9,
+    move: 1, press: 2, release: 3, wheel: 4, keyDown: 5, keyUp: 6, reset: 7, heartbeat: 8, cursorReady: 9, audioSettings: 12,
 });
 const cursorMarker = 0x43; // 'C', shared with the native cursor channel.
 const cursorMaxDimension = 128;
@@ -143,6 +147,9 @@ function stop(session, reason) {
     session.peer.close();
     session.socket.close();
     desktop.srcObject = null;
+    desktopAudio.pause();
+    desktopAudio.srcObject = null;
+    soundCard.hidden = soundStatus.hidden = true;
     desktop.controls = false;
     desktop.style.removeProperty("cursor");
     desktop.hidden = true;
@@ -636,6 +643,44 @@ function candidatePathKind(stats) {
     return "";
 }
 
+function syncDesktopAudio(session) {
+    const track = session.audioTrack;
+    soundCard.hidden = !session.mediaStarted || session.viewOnly || !track || track.readyState === "ended";
+    soundStatus.hidden = true;
+    if (soundCard.hidden) {
+        desktopAudio.pause();
+        desktopAudio.srcObject = null;
+        return;
+    }
+    if (desktopAudio.srcObject?.getAudioTracks()[0] !== track) {
+        desktopAudio.srcObject = new MediaStream([track]);
+        track.addEventListener("ended", () => {
+            if (active === session && session.audioTrack === track) syncDesktopAudio(session);
+        }, {once: true});
+    }
+    const enabled = session.soundEnabled !== false;
+    desktopSound.checked = enabled;
+    sendInput(input.audioSettings, enabled ? 1 : 0);
+    if (!enabled) {
+        desktopAudio.pause();
+        return;
+    }
+    desktopAudio.play().catch(error => {
+        if (active !== session || session.audioTrack !== track || !desktopSound.checked || error.name === "AbortError") return;
+        session.soundEnabled = desktopSound.checked = false;
+        sendInput(input.audioSettings, 0);
+        soundStatus.textContent = error.name === "NotAllowedError"
+            ? "浏览器已暂停自动播放。打开声音开关即可收听。" : "声音播放失败。打开开关重试。";
+        soundStatus.hidden = false;
+    });
+}
+
+desktopSound.addEventListener("change", () => {
+    if (!active || soundCard.hidden) return;
+    active.soundEnabled = desktopSound.checked;
+    syncDesktopAudio(active);
+});
+
 function previewRelayVideo(session, relay) {
     relayFrame.width = desktop.videoWidth;
     relayFrame.height = desktop.videoHeight;
@@ -715,6 +760,13 @@ function prepareRelay(session, id, payload, mode) {
         };
         relay.peer.ontrack = ({track}) => {
             if (track.kind === "video" && session.relay === relay) relay.videoTrack = track;
+            if (track.kind === "audio" && active === session) {
+                if (session.relay === relay) relay.audioTrack = track;
+                else if (session.peer === relay.peer) {
+                    session.audioTrack = track;
+                    syncDesktopAudio(session);
+                }
+            }
         };
         relay.peer.ondatachannel = ({channel}) => {
             if (session.relay === relay) {
@@ -758,6 +810,8 @@ function applyRelay(session, id) {
     session.clipboard = undefined;
     if (relay.plugin) bindClipboard(session, relay.plugin);
     bindControl(session, relay.control, relay.peer);
+    session.audioTrack = relay.audioTrack;
+    syncDesktopAudio(session);
     sendMediaCapabilities(session);
     sendInput(input.cursorReady);
 
@@ -770,6 +824,7 @@ function startDesktop(session) {
     if (active !== session || !desktop.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
     session.mediaStarted = true;
+    syncDesktopAudio(session);
     form.hidden = true;
     desktop.hidden = false;
     desktopInput.hidden = session.viewOnly;
@@ -1204,7 +1259,13 @@ async function connectDesktop({ device, code, save }) {
         bindControl(session, channel, peer);
     };
     peer.ontrack = ({ track }) => {
-        if (active !== session || session.peer !== peer || track.kind !== "video") return;
+        if (active !== session || session.peer !== peer) return;
+        if (track.kind === "audio") {
+            session.audioTrack = track;
+            if (session.mediaStarted) syncDesktopAudio(session);
+            return;
+        }
+        if (track.kind !== "video") return;
         desktop.srcObject = new MediaStream([track]);
         desktop.play().catch(() => stop(session, "浏览器无法播放视频。"));
     };
