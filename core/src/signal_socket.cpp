@@ -34,10 +34,13 @@ void Await(const Operation& operation, std::stop_token stop, std::chrono::second
     operation.GetResults();
 }
 
-void Write(const DataWriter& writer, std::stop_token stop, const std::string& kind, const std::string& payload) {
+void Write(const DataWriter& writer, std::stop_token stop, const std::string& kind, const std::string& payload,
+    bool observers = false, bool relay_switch = false) {
     JsonObject object;
     object.SetNamedValue(L"type", JsonValue::CreateStringValue(winrt::to_hstring(kind)));
     object.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
+    if (observers) object.SetNamedValue(L"observers", JsonValue::CreateBooleanValue(true));
+    if (relay_switch) object.SetNamedValue(L"relay_switch", JsonValue::CreateBooleanValue(true));
     writer.WriteString(object.Stringify());
     Await(writer.StoreAsync(), stop);
 }
@@ -45,12 +48,12 @@ void Write(const DataWriter& writer, std::stop_token stop, const std::string& ki
 } // namespace
 
 SignalSocket::SignalSocket(std::shared_ptr<StreamEvents> events, std::wstring endpoint, std::string kind, std::string payload,
-                           std::wstring token)
+                           std::wstring token, bool observers, bool relay_switch)
     : events_(std::move(events)), worker_([this, endpoint = std::move(endpoint), kind = std::move(kind),
-                                          payload = std::move(payload), token = std::move(token)](std::stop_token stop) {
+                                          payload = std::move(payload), token = std::move(token), observers, relay_switch](std::stop_token stop) {
         try {
             const WinrtApartment apartment;
-            Run(stop, endpoint, kind, payload, token);
+            Run(stop, endpoint, kind, payload, token, observers, relay_switch);
         } catch (const winrt::hresult_error& error) {
             if (!stop.stop_requested()) {
                 events_->Push({StreamEventType::signal_lost, {}, "信令连接失败 · " + winrt::to_string(error.message())});
@@ -74,7 +77,7 @@ void SignalSocket::Send(std::string kind, std::string payload) {
 }
 
 void SignalSocket::Run(std::stop_token stop, const std::wstring& endpoint, const std::string& kind,
-                       const std::string& payload, const std::wstring& token) {
+                       const std::string& payload, const std::wstring& token, bool observers, bool relay_switch) {
     MessageWebSocket socket;
     const Uri address(endpoint);
     if (const auto* identity = FindBundledServiceIdentity(address)) {
@@ -124,7 +127,7 @@ void SignalSocket::Run(std::stop_token stop, const std::wstring& endpoint, const
     const DataWriter writer(socket.OutputStream());
     try {
         if (!stop.stop_requested()) {
-            Write(writer, stop, kind, payload);
+            Write(writer, stop, kind, payload, observers, relay_switch);
         }
         for (;;) {
             std::unique_lock lock(mutex_);

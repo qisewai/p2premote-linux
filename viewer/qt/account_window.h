@@ -193,7 +193,7 @@ private:
         qint64 last_connected{};
     };
     struct LanDiscovery {
-        QString address;
+        QString address, number;
         std::uint16_t port{};
         bool busy{};
         bool operator==(const LanDiscovery&) const = default;

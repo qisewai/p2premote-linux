@@ -28,9 +28,11 @@ var (
 )
 
 type message struct {
-	Type      string `json:"type"`
-	Payload   string `json:"payload"`
-	Retryable bool   `json:"retryable,omitempty"`
+	Type        string `json:"type"`
+	Payload     string `json:"payload"`
+	Retryable   bool   `json:"retryable,omitempty"`
+	Observers   bool   `json:"observers,omitempty"`
+	RelaySwitch bool   `json:"relay_switch,omitempty"`
 }
 
 var (
@@ -50,28 +52,40 @@ func (c *client) send(kind string, payload string) {
 }
 
 func (c *client) sendMessage(m message) {
-	if c == nil {
-		return
-	}
-	select {
-	case c.out <- m:
-	default:
+	if c != nil && !c.enqueue(m) {
 		c.cancel()
 	}
 }
 
+func (c *client) enqueue(m message) bool {
+	select {
+	case c.out <- m:
+		return true
+	default:
+		return false
+	}
+}
+
 type room struct {
-	deviceID      string
-	host, viewer  *client
-	stage         string
-	expiration    *time.Timer
-	miniJoined    bool
-	diagnostics   bool
-	machine       bool
-	webHost       bool
-	webViewer     bool
-	machineNonce  string
-	machineTurn   [2]string
+	deviceID        string
+	host, viewer    *client
+	stage           string
+	expiration      *time.Timer
+	miniJoined      bool
+	diagnostics     bool
+	machine         bool
+	webHost         bool
+	webViewer       bool
+	machineNonce    string
+	machineTurn     [2]string
+	primary         *room
+	observerID      string
+	observers       map[string]*room
+	webRelay        bool
+	relayID         string
+	relaySwitch     *room
+	relayCommitted  bool
+	relayCommitting bool
 }
 
 type hub struct {
@@ -81,11 +95,23 @@ type hub struct {
 }
 
 func (h *hub) contains(r *room) bool {
+	if r.primary != nil {
+		return h.deviceHosts[r.deviceID] == r.primary && r.primary.observers[r.observerID] == r
+	}
 	return h.deviceHosts[r.deviceID] == r
 }
 
 func (h *hub) remove(r *room) {
-	delete(h.deviceHosts, r.deviceID)
+	if r.primary != nil {
+		delete(r.primary.observers, r.observerID)
+	} else {
+		delete(h.deviceHosts, r.deviceID)
+		h.clearRelaySwitch(r)
+		for _, observer := range r.observers {
+			h.remove(observer)
+			observer.viewer.send("ended", "控制会话已结束")
+		}
+	}
 	if r.expiration != nil {
 		r.expiration.Stop()
 	}
@@ -101,7 +127,11 @@ func (h *hub) startExpiry(r *room) {
 		defer h.mu.Unlock()
 		if h.contains(r) && r.viewer == viewer && r.stage == "requested" {
 			h.remove(r)
-			r.host.send("error", "会话已过期，请重新连接")
+			if r.primary == nil {
+				r.host.send("error", "会话已过期，请重新连接")
+			} else {
+				r.sendHost("ended", "")
+			}
 			r.viewer.send("error", "会话已过期，请重新连接")
 		}
 	})
@@ -116,7 +146,7 @@ func request(r *room, viewer *client) {
 	} else if r.webViewer {
 		kind = "request_browser"
 	}
-	r.host.send(kind, viewer.ip.String())
+	r.sendHost(kind, viewer.ip.String())
 }
 
 func (h *hub) enter(c *client, first message) (*room, error) {
@@ -128,6 +158,18 @@ func (h *hub) enter(c *client, first message) (*room, error) {
 func (h *hub) relay(r *room, from *client, m message) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if m.Type == "observer" && from == r.host && r.observers != nil {
+		h.relayObserver(r, m.Payload)
+		return true
+	}
+	if strings.HasPrefix(m.Type, "relay_") && r.primary == nil && r.webViewer && r.webRelay && h.contains(r) {
+		h.routeRelaySwitch(r, from, m)
+		return true
+	}
+	return h.relayRoom(r, from, m)
+}
+
+func (h *hub) relayRoom(r *room, from *client, m message) bool {
 	if r.machineNonce != "" {
 		return h.relayMachineAuth(r, from, m)
 	}
@@ -149,6 +191,9 @@ func (h *hub) relay(r *room, from *client, m message) bool {
 		}
 		validMode := m.Payload == "diagnostics" && r.diagnostics ||
 			!r.diagnostics && (m.Payload == "control" || m.Payload == "view")
+		if r.primary != nil {
+			validMode = m.Payload == "view"
+		}
 		if from != r.host || m.Type != "accept" || !validMode {
 			return false
 		}
@@ -157,6 +202,10 @@ func (h *hub) relay(r *room, from *client, m message) bool {
 			r.expiration.Stop()
 		}
 		r.viewer.send("accepted", m.Payload)
+		r.webRelay = r.webRelay && r.webViewer && m.Payload == "control"
+		if r.webRelay {
+			r.viewer.send("relay_available", "")
+		}
 		return true
 	}
 	return relayMiniRTC(r, from, m)
@@ -169,6 +218,11 @@ func (h *hub) leave(r *room, c *client, interrupted bool) {
 		r.expiration.Stop()
 	}
 	if !h.contains(r) || (c != r.host && c != r.viewer) {
+		return
+	}
+	if r.primary != nil {
+		h.remove(r)
+		r.sendHost("ended", "")
 		return
 	}
 	if r.machineNonce != "" && c == r.viewer {
@@ -368,9 +422,11 @@ func main() {
 	turnIP := flag.String("turn-ip", "", "Public IPv4 address advertised by the STUN/TURN service")
 	turnBind := flag.String("turn-bind", "", "IPv4 address to listen on for STUN/TURN")
 	turnPort := flag.Int("turn-port", 3478, "UDP and TCP port for STUN/TURN")
+	turnPublicPort := flag.Int("turn-public-port", 0, "Public STUN/TURN port, defaults to -turn-port")
 	stunURLsFlag := flag.String("stun-urls", "", "Optional comma-separated STUN URLs (e.g. stun:103.236.93.69:23969) overriding default STUN")
 	relayMin := flag.Int("relay-min", 40000, "First UDP relay port")
 	relayMax := flag.Int("relay-max", 40199, "Last UDP relay port")
+	relayPortMap := flag.String("relay-port-map", "", "Comma-separated public:local UDP relay port pairs, overrides the relay range")
 	flag.Parse()
 	if *managedDB == "" {
 		log.Fatal("-managed-db is required")
@@ -392,6 +448,8 @@ func main() {
 	}
 	log.Fatal(runManaged(managedConfig{db: *managedDB, cert: *cert, key: *key, bind: ip, port: *port,
 		proxySocket: *proxySocket, proxyGID: *proxyGID, legacyLocalAccounts: *legacyLocalAccounts,
-		turnBind: relayBind, turnIP: relay, turnPort: *turnPort, relayMin: *relayMin, relayMax: *relayMax,
-		stunURLs: stunURLs}))
+		relay: managedRelayConfig{
+			bind: relayBind, advertise: relay, port: *turnPort, publicPort: *turnPublicPort,
+			minPort: *relayMin, maxPort: *relayMax, portMap: *relayPortMap, stunURLs: stunURLs,
+		}}))
 }

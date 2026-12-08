@@ -10,6 +10,7 @@
 <body>
     <main id="workspace">
         <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
         <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
                   autocapitalize="off" inputmode="none" hidden></textarea>
         <aside id="network" aria-label="连接信息" hidden></aside>
@@ -23,6 +24,7 @@
         </form>
         <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
             <div id="toolbar-controls" class="toolbar-controls">
+                <span id="session-role" hidden>仅观看</span>
                 <button id="control-center" type="button" aria-controls="quality-panel"
                         aria-expanded="false">控制中心</button>
                 <button id="fullscreen" type="button">全屏</button>
@@ -59,6 +61,8 @@
                     </select>
                 </fieldset>
                 <p id="quality-status" role="status"></p>
+                <button id="relay-start" type="button" hidden>启动中转</button>
+                <p id="relay-status" role="status" hidden></p>
                 <label class="connection-info-option">
                     <input id="show-connection-info" type="checkbox" aria-controls="network" checked>
                     显示连接信息

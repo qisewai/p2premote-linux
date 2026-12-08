@@ -8,6 +8,7 @@
 #include "host_session.h"
 
 #include <p2premote/user_bridge_protocol.h>
+#include <p2premote/lan_device.h>
 #include <p2premote/lan_trust_client.h>
 #include <linux/input-event-codes.h>
 #include <arpa/inet.h>
@@ -63,6 +64,7 @@ void Check(bool condition, std::source_location source = std::source_location::c
 
 void CheckListener() {
     using p2premote::linux_host::LanSignalServer;
+    using p2premote::linux_host::ExtractJsonString;
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -72,10 +74,48 @@ void CheckListener() {
     socklen_t size = sizeof(address);
     Check(getsockname(occupied, reinterpret_cast<sockaddr*>(&address), &size) == 0);
 
-    LanSignalServer server("Loopback test", ntohs(address.sin_port), "test-access-code", {}, 0);
+    auto discovery = address;
+    discovery.sin_port = 0;
+    const auto reserved = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    Check(reserved >= 0 && bind(reserved, reinterpret_cast<sockaddr*>(&discovery), sizeof(discovery)) == 0);
+    Check(getsockname(reserved, reinterpret_cast<sockaddr*>(&discovery), &size) == 0);
+    close(reserved);
+
+    constexpr auto id = "89abcdef0123456789abcdef01234567";
+    LanSignalServer server("Loopback test", ntohs(address.sin_port), "test-access-code", {},
+        ntohs(discovery.sin_port), false, {}, id);
     Check(!server.Start());
     close(occupied);
     Check(server.Start());
+
+    const auto probe = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    Check(probe >= 0);
+    const auto discover_number = [&] {
+        constexpr std::string_view request = R"json({"p2p_lan_discover":1})json";
+        pollfd ready{probe, POLLIN, 0};
+        // The server binds its discovery socket on the listener thread after Start returns.
+        for (int attempt = 0; attempt < 10 && !(ready.revents & POLLIN); ++attempt) {
+            Check(sendto(probe, request.data(), request.size(), 0, reinterpret_cast<sockaddr*>(&discovery),
+                sizeof(discovery)) == static_cast<ssize_t>(request.size()));
+            Check(poll(&ready, 1, 100) >= 0);
+        }
+        Check(ready.revents & POLLIN);
+        char response[512]{};
+        const auto length = recv(probe, response, sizeof(response), 0);
+        Check(length > 0);
+        const std::string_view beacon(response, static_cast<std::size_t>(length));
+        Check(ExtractJsonString(beacon, "id") == id);
+        return p2premote::LanHostNumber(id, ExtractJsonString(beacon, "machine_number"));
+    };
+    const auto local_number = p2premote::LanHostNumber(id);
+    Check(discover_number() == local_number);
+    server.SetMachineNumber("123456789");
+    Check(discover_number() == "123456789");
+    server.SetMachineNumber({});
+    Check(discover_number() == local_number);
+    server.SetMachineNumber("123456789");
+    Check(discover_number() == "123456789");
+    close(probe);
 
     const auto next_client = [&] {
         const auto fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);

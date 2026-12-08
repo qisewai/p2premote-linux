@@ -100,7 +100,7 @@ void Reply(SOCKET socket, LanTlsSocket* tls, std::string_view status, std::strin
     const auto headers = std::string("HTTP/1.1 ") + std::string(status) +
         "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
         "Referrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n"
-        "Content-Security-Policy: default-src 'self'; connect-src 'self' " + (tls ? "wss://" : "ws://") + std::string(authority) +
+        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self' " + (tls ? "wss://" : "ws://") + std::string(authority) +
         "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\r\nContent-Type: " +
         std::string(type) + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n";
     if (Write(socket, tls, headers)) Write(socket, tls, body);

@@ -302,18 +302,25 @@ int main() {
     // 1. Test UDP auto-discovery on dedicated test port.
     {
         LanDiscoveryScanner scanner(udp_port);
-        bool found = false;
-        for (int i = 0; i < 40 && !found; ++i) {
-            scanner.Probe();
-            Sleep(50);
-            for (const auto& peer : scanner.Snapshot()) {
-                if (peer.port == tcp_port && !peer.busy && winrt::to_string(peer.id) == device_id) {
-                    found = true;
-                    break;
+        const auto wait_for_number = [&](std::string_view number) {
+            for (int i = 0; i < 60; ++i) {
+                Sleep(50);
+                for (const auto& peer : scanner.Snapshot()) {
+                    if (peer.port == tcp_port && !peer.busy && winrt::to_string(peer.id) == device_id &&
+                        peer.number == number) return true;
                 }
             }
-        }
-        if (!Check(found, "UDP discovery did not find LAN host")) return 1;
+            return false;
+        };
+        const auto local_number = LanHostNumber(device_id);
+        const auto public_number = local_number == "123456789" ? "123456788" : "123456789";
+        if (!Check(wait_for_number(local_number), "UDP discovery shows the offline LAN number")) return 1;
+        server.SetMachineNumber(public_number);
+        if (!Check(wait_for_number(public_number), "UDP discovery switches to the public machine number")) return 1;
+        server.SetMachineNumber({});
+        if (!Check(wait_for_number(local_number), "UDP discovery restores the LAN number on disconnect")) return 1;
+        server.SetMachineNumber(public_number);
+        if (!Check(wait_for_number(public_number), "UDP discovery restores the public number on reconnect")) return 1;
     }
 
     // 2. Test wrong access code rejection.

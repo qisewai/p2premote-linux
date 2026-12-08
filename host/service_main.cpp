@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -477,10 +478,12 @@ struct WorkerExit {
 };
 
 template <typename OnStatus>
-void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnStatus&& on_status) {
+void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnStatus&& on_status,
+    const std::function<void()>& on_tick = {}) {
     int last_state = -1;
     bool last_desktop{};
     std::wstring last_status;
+    std::string last_machine_number;
     ULONGLONG next_tick = GetTickCount64() + 500;
     DesktopProcess desktop;
     DWORD desktop_session{no_console};
@@ -521,10 +524,14 @@ void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnSt
         if (p2p_stream_snapshot_v2_read(stream, &snap) != P2P_OK) return false;
         const bool desktop_control = snap.desktop_control != 0 && desktop.Alive();
         const std::wstring status = snap.status ? std::wstring(winrt::to_hstring(snap.status)) : L"";
-        if (snap.state != last_state || desktop_control != last_desktop || status != last_status) {
+        const auto* number = p2p_service_machine_number(stream);
+        const std::string_view machine_number = number ? number : "";
+        if (snap.state != last_state || desktop_control != last_desktop || status != last_status ||
+            machine_number != last_machine_number) {
             last_state = snap.state;
             last_desktop = desktop_control;
             last_status = status;
+            last_machine_number = machine_number;
             on_status(snap.state, status, desktop_control);
         }
         return snap.state != P2P_STOPPED;
@@ -567,6 +574,7 @@ void PumpHostStream(p2p_stream* stream, WorkerExit exit, int monitor_index, OnSt
             next_tick = now + 500;
             refresh_console();
             if (p2p_stream_tick(stream) != P2P_OK) break;
+            if (on_tick) on_tick();
         }
     }
     detach();
@@ -598,10 +606,19 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
             const std::lock_guard lock(shared.mutex);
             shared.lan_device_id = p2p_stream_lan_device_id(stream.get());
         }
+        const auto sync_machine_number = [&] {
+            std::wstring number;
+            {
+                const std::lock_guard lock(shared.mutex);
+                if (shared.machine_enabled) number = shared.device_id;
+            }
+            p2p_service_set_lan_machine_number(stream.get(), winrt::to_string(number).c_str());
+        };
+        sync_machine_number();
         PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool desktop_control) {
             SetLanWorkerStatus(shared, state, L"[系统服务] " + status, desktop_control, cfg.lan_port,
                 std::nullopt, p2p_service_lan_browser_port(stream.get()), p2p_service_lan_browser_authority(stream.get()));
-        });
+        }, sync_machine_number);
         stream.reset();
         exit.Pending(1500);
     }
@@ -625,7 +642,7 @@ void RunMachineHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, Worke
     const p2p_machine_options_v1 machine{endpoint.c_str(), nullptr, cfg.machine_code.c_str(), cfg.machine_relay_only,
         cfg.machine_code_expires_at};
     while (!exit.Pending()) {
-        SetWorkerStatus(shared, P2P_WAITING, L"正在向公网服务注册本机…");
+        SetWorkerStatus(shared, P2P_WAITING, L"正在向公网服务注册本机…", false, L"");
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
             p2p_stream_create_machine_v1(1, nullptr, &machine, nullptr), p2p_stream_destroy);
         if (!stream || p2p_service_start_console_host(stream.get()) != P2P_OK) {
@@ -636,9 +653,13 @@ void RunMachineHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, Worke
         PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool control) {
             const auto* number = p2p_service_machine_number(stream.get());
             SetWorkerStatus(shared, state, status, control,
-                number ? std::optional<std::wstring>{winrt::to_hstring(number).c_str()} : std::nullopt);
+                number ? std::wstring(winrt::to_hstring(number)) : std::wstring{});
         });
         stream.reset();
+        {
+            const std::lock_guard lock(shared.mutex);
+            shared.device_id.clear();
+        }
         exit.Pending(3000);
     }
 }

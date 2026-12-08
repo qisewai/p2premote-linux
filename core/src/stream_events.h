@@ -58,14 +58,23 @@ public:
     HANDLE Ready() const noexcept { return ready_.get(); }
     const std::shared_ptr<LatencyTrace>& Trace() const noexcept { return trace_; }
 
+    void ForwardTo(std::shared_ptr<StreamEvents> sink) {
+        const std::lock_guard lock(mutex_);
+        events_.clear();
+        motion_.reset();
+        forward_ = std::move(sink);
+    }
+
     void Notify() {
         const std::lock_guard lock(mutex_);
-        SetEvent(ready_.get());
+        if (forward_) forward_->Notify();
+        else SetEvent(ready_.get());
     }
 
     void Push(StreamEvent event) {
         const std::lock_guard lock(mutex_);
-        Enqueue(std::move(event));
+        if (forward_) forward_->Push(std::move(event));
+        else Enqueue(std::move(event));
     }
 
     void SetDesktopInput(DesktopInputSink* desktop) {
@@ -82,6 +91,10 @@ public:
 
     void PushInput(const InputPacket& input) {
         const std::lock_guard lock(mutex_);
+        if (forward_) {
+            forward_->PushInput(input);
+            return;
+        }
         if (desktop_input_closed_) return;
         if (desktop_ && input.kind != InputKind::cursor_ready) {
             if (const auto accepted = desktop_input_state_.Accept(input, GetTickCount64())) desktop_->Submit(*accepted);
@@ -95,7 +108,8 @@ public:
 
     void PushInputCommand(InputCommand command) {
         const std::lock_guard lock(mutex_);
-        if (desktop_ && desktop_input_state_.AcceptCommand(command, GetTickCount64())) desktop_->Submit(std::move(command));
+        if (forward_) forward_->PushInputCommand(std::move(command));
+        else if (desktop_ && desktop_input_state_.AcceptCommand(command, GetTickCount64())) desktop_->Submit(std::move(command));
     }
 
     std::vector<StreamEvent> Drain() {
@@ -132,6 +146,7 @@ private:
     winrt::handle ready_{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::shared_ptr<LatencyTrace> trace_;
     std::mutex mutex_;
+    std::shared_ptr<StreamEvents> forward_;
     std::vector<StreamEvent> events_;
     std::optional<InputPacket> motion_;
     DesktopInputSink* desktop_{};

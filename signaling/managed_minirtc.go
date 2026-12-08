@@ -26,12 +26,12 @@ func relayMiniRTC(r *room, from *client, m message) bool {
 	if json.Unmarshal([]byte(m.Payload), &incoming) != nil {
 		return false
 	}
-	sender, target := "viewer", r.host
+	sender := "viewer"
 	if r.webViewer {
 		sender = "viewer-web"
 	}
 	if from == r.host {
-		sender, target = "host", r.viewer
+		sender = "host"
 	}
 	outgoing := miniRTCSignal{Type: incoming.Type, TransmissionID: "host", RemoteUserID: sender}
 	switch incoming.Type {
@@ -71,6 +71,16 @@ func relayMiniRTC(r *room, from *client, m message) bool {
 	if err != nil {
 		return false
 	}
-	target.send("minirtc", string(payload))
+	if r.relayID != "" {
+		target := r.host
+		if from == r.host {
+			target = r.viewer
+		}
+		target.send("relay_signal", r.relayID+"\n"+string(payload))
+	} else if from == r.host {
+		r.viewer.send("minirtc", string(payload))
+	} else {
+		r.sendHost("minirtc", string(payload))
+	}
 	return true
 }

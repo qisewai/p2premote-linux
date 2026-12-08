@@ -24,13 +24,13 @@ public:
 class SignalSocket final : public ISignalTransport {
 public:
     SignalSocket(std::shared_ptr<StreamEvents> events, std::wstring endpoint, std::string kind, std::string payload,
-        std::wstring token = {});
+        std::wstring token = {}, bool observers = false, bool relay_switch = false);
     void Send(std::string kind, std::string payload = {}) override;
     void EndSession() noexcept override { end_session_.store(true); }
 
 private:
     void Run(std::stop_token stop, const std::wstring& endpoint, const std::string& kind, const std::string& payload,
-        const std::wstring& token);
+        const std::wstring& token, bool observers, bool relay_switch);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;

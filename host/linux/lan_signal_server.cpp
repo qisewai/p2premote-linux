@@ -1,5 +1,6 @@
 #include <p2premote/session_policy.h>
 #include <p2premote/lan_trust_client.h>
+#include <p2premote/machine_auth.h>
 
 #include "desktop_target.h"
 #include "lan_signal_server.h"
@@ -457,6 +458,14 @@ void LanSignalServer::Send(std::string kind, std::string payload) {
     }
 }
 
+void LanSignalServer::SetMachineNumber(std::string_view number) {
+    if (!ValidMachineNumber(number)) number = {};
+    const std::lock_guard lock(mutex_);
+    if (machine_number_ == number) return;
+    machine_number_ = number;
+    machine_number_changed_.store(true);
+}
+
 void LanSignalServer::EndActiveClient(std::string reason) {
     const std::lock_guard lock(mutex_);
     if (end_client_.load(std::memory_order_relaxed)) return;
@@ -491,10 +500,12 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     }
 
     auto make_beacon = [&](bool busy) {
+        const std::lock_guard lock(mutex_);
         return "{\"p2p_lan_host\":1,\"id\":\"" + JsonEscape(instance_id) +
             "\",\"name\":\"" + JsonEscape(display_name) +
             "\",\"port\":" + std::to_string(port) +
-            ",\"busy\":" + (busy ? "true" : "false") + "}";
+            ",\"busy\":" + (busy ? "true" : "false") +
+            (machine_number_.empty() ? "" : ",\"machine_number\":\"" + machine_number_ + "\"") + "}";
     };
 
     std::cout << "[lan] listening on TCP :" << port
@@ -614,7 +625,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             !end_client_.load(std::memory_order_acquire)) {
             EndActiveClient("MiniRTC connection timed out");
         }
-        if (now >= next_beacon) {
+        if (machine_number_changed_.exchange(false) || now >= next_beacon) {
             next_beacon = now + kBeaconIntervalMs;
             std::erase_if(failures, [now](const auto& item) { return item.second.expires <= now; });
             if (udp_fd) SendUdpBroadcasts(udp_fd.Get(), discovery_port, make_beacon(static_cast<bool>(client_fd)));

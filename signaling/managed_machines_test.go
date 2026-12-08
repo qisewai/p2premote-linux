@@ -25,11 +25,12 @@ import (
 )
 
 func TestMachineSignalingGatesMediaAndTURN(t *testing.T) {
-	t.Run("native", func(t *testing.T) { testMachineSignaling(t, false) })
-	t.Run("browser", func(t *testing.T) { testMachineSignaling(t, true) })
+	t.Run("native", func(t *testing.T) { testMachineSignaling(t, false, false) })
+	t.Run("browser", func(t *testing.T) { testMachineSignaling(t, true, false) })
+	t.Run("observers", func(t *testing.T) { testMachineSignaling(t, false, true) })
 }
 
-func testMachineSignaling(t *testing.T, browser bool) {
+func testMachineSignaling(t *testing.T, browser, observers bool) {
 	db := filepath.Join(t.TempDir(), "machines.db")
 	m, err := openManagedService(db, false)
 	if err != nil {
@@ -43,7 +44,9 @@ func testMachineSignaling(t *testing.T, browser bool) {
 	port := tcp.Addr().(*net.TCPAddr).Port
 	tcp.Close()
 	loopback := netip.MustParseAddr("127.0.0.1")
-	m.relay, err = startManagedRelay(m, loopback, loopback, port, 45200, 45299, nil, true)
+	m.relay, err = startManagedRelay(m, managedRelayConfig{
+		bind: loopback, advertise: loopback, port: port, minPort: 45200, maxPort: 45299,
+	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +130,8 @@ func testMachineSignaling(t *testing.T, browser bool) {
 	viewerHeaders := nativeHeaders
 	viewerPath, join := "/signal/machine", "join_machine"
 	var ownerCookie *http.Cookie
-	if browser {
+	var webHeaders http.Header
+	if browser || observers {
 		body, err := json.Marshal(map[string]string{"username": owner.Name, "password": owner.Password})
 		if err != nil {
 			t.Fatal(err)
@@ -143,13 +147,19 @@ func testMachineSignaling(t *testing.T, browser bool) {
 			t.Fatal("expected scoped web login cookie")
 		}
 		ownerCookie = cookies[0]
-		viewerHeaders = http.Header{"Cookie": {ownerCookie.Name + "=" + ownerCookie.Value}}
+		webHeaders = http.Header{"Cookie": {ownerCookie.Name + "=" + ownerCookie.Value}}
+		listen = "listen_machine_web"
+	}
+	if browser {
+		viewerHeaders = webHeaders
 		viewerPath, join = "/signal/web", "join_machine_browser"
-		listen, requestType, viewerName = "listen_machine_web", "request_browser", "viewer-web"
+		requestType, viewerName = "request_browser", "viewer-web"
 	}
 	host := dial()
 	defer host.CloseNow()
-	send(host, listen, pub)
+	if err := write(ctx, host, message{Type: listen, Payload: pub, Observers: observers}); err != nil {
+		t.Fatal(err)
+	}
 	nonce := receive(host, "machine_identity_challenge")
 	send(host, "machine_identity_proof", sign(nonce))
 	number := receive(host, "ready")
@@ -276,6 +286,109 @@ func testMachineSignaling(t *testing.T, browser bool) {
 	if err := json.Unmarshal([]byte(receive(host, "minirtc")), &joining); err != nil || joining.UserID != viewerName {
 		t.Fatalf("host did not receive the expected viewer kind: %v", err)
 	}
+	var remainingObservers []*websocket.Conn
+	if observers {
+		receiveRouted := func(id, kind string) string {
+			t.Helper()
+			payload, ok := strings.CutPrefix(receive(host, "observer"), id+"\n"+kind+"\n")
+			if !ok {
+				t.Fatalf("expected observer %s message %s", id, kind)
+			}
+			return payload
+		}
+		sendRouted := func(id, kind, payload string) {
+			t.Helper()
+			send(host, "observer", id+"\n"+kind+"\n"+payload)
+		}
+		beginWatch := func(web bool, accessCode string) (*websocket.Conn, string) {
+			t.Helper()
+			path, headers, kind := viewerPath, viewerHeaders, join
+			if web {
+				path, headers, kind = "/signal/web", webHeaders, "join_machine_browser"
+			}
+			socket := open(path, headers)
+			if err := write(ctx, socket, message{Type: kind, Payload: number, Observers: true}); err != nil {
+				t.Fatal(err)
+			}
+			id := receive(socket, "machine_challenge")
+			send(socket, "machine_proof", proof(accessCode, id))
+			return socket, id
+		}
+		allowWatch := func(socket *websocket.Conn, id, kind string) string {
+			t.Helper()
+			if receiveRouted(id, "machine_verify") != proof(code, id) {
+				t.Fatal("observer did not authenticate independently")
+			}
+			sendRouted(id, "machine_allow", id)
+			var ice []managedIceServer
+			if err := json.Unmarshal([]byte(receive(socket, "machine_ice")), &ice); err != nil ||
+				len(ice) != 2 || ice[1].Username == viewerICE[1].Username {
+				t.Fatal("observer must have its own TURN grant")
+			}
+			if !canAllocate(ice[1]) {
+				t.Fatal("TURN server rejected an authenticated observer")
+			}
+			receive(socket, "waiting")
+			receiveRouted(id, kind)
+			return ice[1].Username
+		}
+		bad, badID := beginWatch(true, "incorrect")
+		receiveRouted(badID, "machine_verify")
+		sendRouted(badID, "machine_deny", badID)
+		receive(bad, "error")
+		receiveRouted(badID, "ended")
+
+		legacy := open(viewerPath, viewerHeaders)
+		send(legacy, join, number)
+		send(legacy, "machine_proof", proof(code, receive(legacy, "machine_challenge")))
+		receive(legacy, "error")
+
+		var observerIDs, grants []string
+		for i := 0; i < maxMachineObservers; i++ {
+			web := i != 0
+			socket, id := beginWatch(web, code)
+			kind := "request"
+			if web {
+				kind = "request_browser"
+			}
+			grants = append(grants, allowWatch(socket, id, kind))
+			sendRouted(id, "accept", "view")
+			if got := receive(socket, "accepted"); got != "view" {
+				t.Fatalf("observer received mode %q", got)
+			}
+			send(socket, "minirtc", `{"type":"join_transmission"}`)
+			receiveRouted(id, "minirtc")
+			sendRouted(id, "minirtc", `{"type":"offer","sdp":"observer offer"}`)
+			if !strings.Contains(receive(socket, "minirtc"), "observer offer") {
+				t.Fatal("observer did not receive its media offer")
+			}
+			remainingObservers = append(remainingObservers, socket)
+			observerIDs = append(observerIDs, id)
+		}
+		overflow, _ := beginWatch(true, code)
+		receive(overflow, "error")
+
+		send(remainingObservers[0], "stop", "")
+		receiveRouted(observerIDs[0], "ended")
+		if m.relay.validMachineGrant(grants[0]) || !m.relay.validMachineGrant(grants[1]) ||
+			!m.relay.validMachineGrant(viewerICE[1].Username) {
+			t.Fatal("stopping one observer must revoke only its TURN grant")
+		}
+		remainingObservers = remainingObservers[1:]
+		send(remainingObservers[0], "minirtc", `{"type":"answer","sdp":"observer answer"}`)
+		receiveRouted(observerIDs[1], "minirtc")
+
+		invalid, invalidID := beginWatch(true, code)
+		allowWatch(invalid, invalidID, "request_browser")
+		sendRouted(invalidID, "accept", "control")
+		receive(invalid, "ended")
+		receiveRouted(invalidID, "ended")
+
+		send(host, "minirtc", `{"type":"offer","sdp":"controller offer"}`)
+		if !strings.Contains(receive(viewer, "minirtc"), "controller offer") {
+			t.Fatal("observer signaling changed the primary session")
+		}
+	}
 	if browser {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/v2/web/logout", nil)
 		if err != nil {
@@ -294,6 +407,9 @@ func testMachineSignaling(t *testing.T, browser bool) {
 		send(viewer, "stop", "")
 	}
 	receive(host, "ended")
+	for _, observer := range remainingObservers {
+		receive(observer, "ended")
+	}
 	assertNoTURN()
 	if canAllocate(viewerICE[1]) {
 		t.Fatal("TURN server accepted a grant after the room ended")

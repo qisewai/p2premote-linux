@@ -101,6 +101,7 @@ public:
     const char* LanDeviceId() const noexcept;
     const char* LanDeviceName() const noexcept;
     void SetLanHostIdentity(std::filesystem::path directory, std::int64_t expires_at);
+    void SetLanMachineNumber(std::string_view number);
     void SetLanCode(std::wstring_view code);
     void SetExpectedLanId(std::string_view id);
     void SetMachineCode(std::string_view code);

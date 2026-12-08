@@ -338,6 +338,7 @@ void MiniRtcCall::ProbeWorkspace() noexcept {
 
 void MiniRtcCall::SignalOut(const char* data, size_t size, void* context) noexcept {
     auto& self = *static_cast<MiniRtcCall*>(context);
+    if (self.retired_.load()) return;
     try {
         if (size <= 64 * 1024) self.events_->Push({StreamEventType::minirtc_signal, {}, std::string(data, size)});
     } catch (...) {}
@@ -377,6 +378,7 @@ void MiniRtcCall::ReceiveSignal(const std::string& payload) {
 
 void MiniRtcCall::Status(ConnectionStatus status, const char*, size_t, void* context) {
     auto& self = *static_cast<MiniRtcCall*>(context);
+    if (self.retired_.load()) return;
     if (status == Connected) {
         if (!self.connected_.exchange(true)) {
             self.events_->Push({StreamEventType::connected, {}, {}});
@@ -703,7 +705,8 @@ void MiniRtcCall::SetAudioReceiver(AudioReceiver receiver) {
 }
 
 bool MiniRtcCall::SendCursor(const std::string& packet) {
-    return host_ && InputReady() && api_->send_reliable(peer_, packet.data(), packet.size(), cursor_name) == 0;
+    return host_ && InputReady() &&
+        api_->send_reliable(peer_, packet.data(), packet.size(), browser_ ? controls_name : cursor_name) == 0;
 }
 
 bool MiniRtcCall::SendTunnelFrame(std::string_view frame) noexcept {

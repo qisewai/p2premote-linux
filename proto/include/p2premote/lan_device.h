@@ -13,7 +13,7 @@ constexpr bool ValidLanHostId(std::string_view id) noexcept {
 }
 
 std::string LoadLanHostId(const std::filesystem::path& directory);
-std::string LanHostNumber(std::string_view id);
+std::string LanHostNumber(std::string_view id, std::string_view machine_number = {});
 
 inline std::string LanHostIdentityProof(std::string_view host_nonce, std::string_view viewer_nonce,
     std::string_view id) {

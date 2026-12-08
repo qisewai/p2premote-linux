@@ -13,6 +13,7 @@
 #include "direct_signal.h"
 #include <p2premote/lan_device.h>
 #include "dxgi_capturer.h"
+#include "machine_observers.h"
 #include "minirtc_call.h"
 #include "plugin_host.h"
 #include "qpc.h"
@@ -85,6 +86,13 @@ void ConvertNv12ToBgraCpu(const DecodedFrame& frame, std::vector<std::uint8_t>& 
 }
 
 struct ActiveStream {
+    struct PendingRelay {
+        std::string id;
+        std::shared_ptr<StreamEvents> events;
+        std::unique_ptr<MiniRtcCall> rtc;
+        bool connected{};
+    };
+
     explicit ActiveStream(std::shared_ptr<LatencyTrace> trace)
         : events(std::make_shared<StreamEvents>(std::move(trace))) {}
 
@@ -105,6 +113,7 @@ struct ActiveStream {
     std::unique_ptr<ISignalTransport> signal;
     std::string lan_pairing_code;
     std::unique_ptr<MachineHostAuth> machine_auth;
+    std::unique_ptr<MachineObservers> observers;
     bool machine_challenge_seen{};
     bool machine_verified{};
     std::unique_ptr<MiniRtcCall> rtc;
@@ -117,9 +126,13 @@ struct ActiveStream {
     bool remote_mic_fallback{true};
     std::unique_ptr<DesktopInput> desktop;
     std::shared_ptr<WinDesktopChannel> console_frames;
+    std::string console_cursor;
     std::shared_ptr<Nv12Frame> browser_frame;
     ULONGLONG browser_refresh_at{};
     bool browser_viewer{};
+    std::optional<PendingRelay> pending_relay;
+    std::string relay_id;
+    bool machine_view_only{};
     winrt::com_ptr<ID3D11Device> device;
     std::unique_ptr<IVideoCapturer> capture;
     std::unique_ptr<CapturePixels> pixels;
@@ -189,6 +202,92 @@ struct ActiveStream {
         if (desktop) desktop->Submit({InputKind::reset});
     }
 
+    void SendRtcSignal(std::string payload) {
+        if (relay_id.empty()) signal->Send("minirtc", std::move(payload));
+        else signal->Send("relay_signal", relay_id + '\n' + payload);
+    }
+
+    void CancelRelay() noexcept {
+        if (!pending_relay) return;
+        try { signal->Send("relay_cancel", pending_relay->id); } catch (...) {}
+        pending_relay.reset();
+    }
+
+    void HandleRelay(std::string_view kind, std::string_view body, const ConnectionOptions& connection,
+        const StreamStatistics& stats) {
+        const auto separator = body.find('\n');
+        const auto id = body.substr(0, separator);
+        const auto payload = separator == std::string_view::npos ? std::string_view{} : body.substr(separator + 1);
+        if (id.size() != 22) return;
+        if (kind == "relay_prepare" && !pending_relay && relay_id.empty()) {
+            try {
+                auto options = connection;
+                options.relay_only = true;
+                options.ice_servers = ParseMachineIce(payload, true);
+                PendingRelay relay{std::string(id), std::make_shared<StreamEvents>()};
+                relay.rtc = std::make_unique<MiniRtcCall>(true, relay.events, options, true,
+                    stats.target_fps, device.get(), nullptr, false, true);
+                pending_relay.emplace(std::move(relay));
+            } catch (...) {
+                signal->Send("relay_cancel", std::string(id));
+            }
+        } else if (kind == "relay_signal" && id == relay_id) {
+            rtc->ReceiveSignal(std::string(payload));
+        } else if (pending_relay && pending_relay->id == id) {
+            if (kind == "relay_failed") {
+                pending_relay.reset();
+                return;
+            }
+            try {
+                if (kind == "relay_signal") {
+                    pending_relay->rtc->ReceiveSignal(std::string(payload));
+                } else if (kind == "relay_commit" && pending_relay->connected && pending_relay->rtc->InputReady()) {
+                    signal->Send("relay_commit", pending_relay->id);
+                    ResetInput();
+                    if (console_frames) console_frames->Submit({InputKind::reset});
+                    if (audio_capture) audio_capture->Stop();
+                    audio_capture.reset();
+                    rtc->Retire();
+                    rtc->SetPluginsConnected(false);
+                    pending_relay->events->ForwardTo(events);
+                    rtc = std::move(pending_relay->rtc);
+                    relay_id = std::move(pending_relay->id);
+                    pending_relay.reset();
+                    cursor_sent = false;
+                    rtc->SetPluginsConnected(true);
+                }
+            } catch (...) {
+                CancelRelay();
+            }
+        }
+    }
+
+    void PumpRelay(int bitrate) {
+        if (!pending_relay) return;
+        try {
+            for (const auto& event : pending_relay->events->Drain()) {
+                if (event.type == StreamEventType::minirtc_signal && MiniRtcCall::IsSessionSignal(event.payload)) {
+                    signal->Send("relay_signal", pending_relay->id + '\n' + event.payload);
+                } else if (event.type == StreamEventType::connected) {
+                    pending_relay->connected = true;
+                    if (bitrate > 0) pending_relay->rtc->SetVideoBitrate(bitrate);
+                } else if (event.type == StreamEventType::media_lost || event.type == StreamEventType::error) {
+                    CancelRelay();
+                    return;
+                }
+            }
+            if (pending_relay->connected && browser_frame) pending_relay->rtc->Submit(*browser_frame, QpcNow());
+        } catch (...) {
+            CancelRelay();
+        }
+    }
+
+    void SubmitFrame(const Nv12Frame& frame, std::int64_t captured_at) {
+        rtc->Submit(frame, captured_at);
+        if (!pending_relay || !pending_relay->connected) return;
+        try { pending_relay->rtc->Submit(frame, captured_at); } catch (...) { CancelRelay(); }
+    }
+
     std::shared_ptr<Nv12Frame> ConvertToGpuNv12(const CapturedFrame& frame, int width, int height) {
         if (gpu_texture_conversion_failed) return {};
         try {
@@ -256,6 +355,9 @@ struct StreamSession::Impl {
         }
         // DXGI allows only one duplication per output in this process.
         if (stream.capture && stream.rtc) stream.rtc->PauseVideo();
+        if (stream.observers) stream.observers->ClearFrame();
+        if (stream.pending_relay) stream.pending_relay->rtc->PauseVideo();
+        stream.browser_frame.reset();
         stream.capture.reset();
         try {
             stream.capture = StartDesktopDuplication(stream.monitor, stream.device.get(),
@@ -403,6 +505,11 @@ void StreamSession::SetLanHostIdentity(std::filesystem::path directory, std::int
     impl_->connection.lan_code_expires_at = expires_at;
 }
 
+void StreamSession::SetLanMachineNumber(std::string_view number) {
+    auto* server = impl_->active ? dynamic_cast<DirectSignalServer*>(impl_->active->signal.get()) : nullptr;
+    if (server) server->SetMachineNumber(number);
+}
+
 void StreamSession::SetLanCode(std::wstring_view code) {
     if (impl_->host || impl_->active || !impl_->connection.lan_direct ||
         !ValidLanAccessCode(winrt::to_string(code))) throw std::invalid_argument("Invalid LAN access code update");
@@ -469,7 +576,10 @@ void StreamSession::DetachConsoleCapture() {
             active->rtc->SetAudioReceiver({});
             active->rtc->SetAudioSendPaused(true);
         }
+        if (active->pending_relay) active->pending_relay->rtc->PauseVideo();
         active->console_frames.reset();
+        if (active->observers) active->observers->ClearFrame();
+        active->console_cursor.clear();
         active->browser_frame.reset();
         active->console_frame_submitted = false;
         impl_->detail = active->SharingStatus();
@@ -523,9 +633,13 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
         }
     } else if (!connection.machine_code.empty()) {
         if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(connection.machine_identity);
+        if (impl_->host && connection.auto_control) {
+            active->observers = std::make_unique<MachineObservers>();
+        }
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
             impl_->host ? "listen_machine_web" : "join_machine",
-            impl_->host ? active->machine_auth->PublicKey() : target, connection.access_token);
+            impl_->host ? active->machine_auth->PublicKey() : target, connection.access_token,
+            !impl_->host || active->observers != nullptr, active->observers != nullptr);
     } else {
         active->signal = std::make_unique<SignalSocket>(active->events, connection.signal_url,
             impl_->host ? "listen_internet" : active->diagnostics ? "join_diagnostics" : "join_internet",
@@ -635,7 +749,7 @@ StreamAudioOptions StreamSession::AudioOptions() const noexcept {
 void StreamSession::ApplyAudioOptions() {
     if (impl_->host || impl_->state != StreamState::streaming || !impl_->active) return;
     auto& active = *impl_->active;
-    if (active.diagnostics) return;
+    if (active.diagnostics || active.machine_view_only) return;
     if (!active.rtc || active.transport_close_deadline) return;
     const auto& opt = impl_->audio_options;
 
@@ -672,7 +786,7 @@ void StreamSession::ApplyAudioOptions() {
 void StreamSession::UpdateVideoSettings() {
     if (impl_->state != StreamState::streaming) return;
     auto& active = *impl_->active;
-    if (!active.rtc || active.diagnostics || active.transport_close_deadline) return;
+    if (!active.rtc || active.diagnostics || active.machine_view_only || active.transport_close_deadline) return;
     const auto now = GetTickCount64();
     const auto local = impl_->MediaCapabilitiesFor(active);
     const auto send = [&](const MediaMessage& message) { return active.rtc->SendMedia(message); };
@@ -700,6 +814,7 @@ void StreamSession::Stop(std::wstring status) {
 }
 
 void StreamSession::Close(std::wstring status, bool intentional) {
+    impl_->machine_number.clear();
     DetachConsoleCapture();
     if (impl_->tunnel_bridge) {
         const std::lock_guard lock(impl_->tunnel_bridge->mutex);
@@ -740,6 +855,10 @@ void StreamSession::Close(std::wstring status, bool intentional) {
 void StreamSession::Recover(std::wstring status) {
     auto& retry = impl_->reconnect;
     const auto& active = *impl_->active;
+    if (active.machine_view_only) {
+        Stop(std::move(status));
+        return;
+    }
     if (!retry && impl_->state != StreamState::streaming && !active.host_registered) {
         Close(std::move(status), false);
         return;
@@ -798,6 +917,8 @@ void StreamSession::ProcessEvents() {
         auto& active = *impl_->active;
         switch (event.type) {
         case StreamEventType::signal_lost:
+            impl_->machine_number.clear();
+            [[fallthrough]];
         case StreamEventType::media_lost:
             if (impl_->state == StreamState::streaming) {
                 if (!active.transport_close_deadline) {
@@ -824,6 +945,19 @@ void StreamSession::ProcessEvents() {
             Stop(winrt::to_hstring(event.payload).c_str());
             return;
         case StreamEventType::signal: {
+            if (impl_->host && active.browser_viewer && event.name.starts_with("relay_")) {
+                if (impl_->state == StreamState::streaming && !active.transport_close_deadline) {
+                    active.HandleRelay(event.name, event.payload, impl_->connection, impl_->stats);
+                }
+                break;
+            }
+            if (event.name == "observer" && active.observers) {
+                if (active.host_registered && !impl_->machine_number.empty() && !active.transport_close_deadline) {
+                    active.observers->Receive(event.payload, *active.signal, *active.machine_auth,
+                        impl_->machine_number, impl_->connection, active.device.get());
+                }
+                break;
+            }
             if (event.name == "lan_identity") {
                 impl_->lan_device_id = event.payload;
                 break;
@@ -950,6 +1084,7 @@ void StreamSession::ProcessEvents() {
                     Stop(L"对端未接受所选连接模式");
                     return;
                 }
+                active.machine_view_only = !connection.machine_code.empty() && mode == SessionMode::view;
                 impl_->state = StreamState::negotiating;
                 active.negotiation_start = QpcNow();
                 if (active.diagnostics) {
@@ -964,7 +1099,7 @@ void StreamSession::ProcessEvents() {
                 active.rtc = std::make_unique<MiniRtcCall>(false, active.events, impl_->connection,
                     mode == SessionMode::control, 60, active.device.get(), active.overlays);
             } else if (signal == ViewerSignal::minirtc) {
-                active.rtc->ReceiveSignal(event.payload);
+                if (active.relay_id.empty()) active.rtc->ReceiveSignal(event.payload);
             } else {
                 Stop(L"收到与当前会话状态不符的信令");
                 return;
@@ -973,7 +1108,7 @@ void StreamSession::ProcessEvents() {
         }
         case StreamEventType::minirtc_signal:
             if (MiniRtcCall::IsSessionSignal(event.payload)) {
-                active.signal->Send("minirtc", std::move(event.payload));
+                active.SendRtcSignal(std::move(event.payload));
             }
             break;
         case StreamEventType::connected:
@@ -1010,7 +1145,8 @@ void StreamSession::ProcessEvents() {
                 impl_->state = StreamState::streaming;
                 impl_->reconnect.reset();
                 if (active.input_ready) active.events->SetDesktopInput(active.desktop.get());
-                impl_->detail = impl_->host ? active.SharingStatus() : L"正在接收视频";
+                impl_->detail = impl_->host ? active.SharingStatus() :
+                    active.rtc->InputReady() ? L"正在接收视频" : L"正在接收视频 · 仅观看";
                 if (impl_->host && !active.console_capture) {
                     active.audio_capture = std::make_unique<AudioCapture>(AudioCapture::Mode::desktop_loopback,
                         [rtc = active.rtc.get()](const char* data, std::size_t size) {
@@ -1019,7 +1155,7 @@ void StreamSession::ProcessEvents() {
                     active.audio_capture->SetPaused(!active.remote_speaker_enabled);
                 } else if (impl_->host) {
                     active.rtc->SetAudioSendPaused(true);
-                } else if (!impl_->host) {
+                } else if (!impl_->host && !active.machine_view_only) {
                     active.audio_player = std::make_unique<AudioPlayer>(AudioPlayer::Target::default_speaker);
                     active.rtc->SetAudioReceiver([player = active.audio_player.get()](
                         std::string_view source, const char* data, std::size_t size) {
@@ -1401,7 +1537,8 @@ void StreamSession::PollCursor() {
             active.cursor_requested = false;
             return;
         }
-        active.cursor_frame_pending = true;
+        // Browser capture already excludes the cursor before the viewer requests its shape.
+        active.cursor_frame_pending = !active.browser_viewer;
         active.capture_pacing.Reset();
         impl_->detail = active.SharingStatus();
     }
@@ -1453,7 +1590,8 @@ void StreamSession::Capture() {
             const auto now = QpcNow();
             impl_->capture_to_submit_total += QpcMilliseconds(std::max<std::int64_t>(0, now - frame->capture_qpc));
             stats.capture_to_submit_ms = impl_->capture_to_submit_total / static_cast<double>(stats.submitted);
-            active.rtc->Submit(*frame->pixels, frame->capture_qpc);
+            active.SubmitFrame(*frame->pixels, frame->capture_qpc);
+            if (active.observers) active.observers->SetFrame(frame->pixels, frame->capture_qpc);
             if (active.browser_viewer) {
                 active.browser_frame = frame->pixels;
                 active.browser_refresh_at = tick + refresh_interval;
@@ -1462,16 +1600,25 @@ void StreamSession::Capture() {
             impl_->detail = active.SharingStatus();
         } else if (active.console_frame_submitted && active.console_frames->IsFrameCleared()) {
             active.rtc->PauseVideo();
+            if (active.pending_relay) active.pending_relay->rtc->PauseVideo();
+            if (active.observers) active.observers->ClearFrame();
             active.browser_frame.reset();
             active.console_frame_submitted = false;
             impl_->detail = active.SharingStatus();
         } else if (active.browser_frame && tick >= active.browser_refresh_at) {
-            active.rtc->Submit(*active.browser_frame, QpcNow());
+            active.SubmitFrame(*active.browser_frame, QpcNow());
             active.browser_refresh_at = tick + refresh_interval;
         }
-        const auto updates = active.console_frames->TakeUpdates();
+        if (active.observers) active.observers->Submit();
+        auto updates = active.console_frames->TakeUpdates();
         for (const auto& pcm : updates.speaker) active.rtc->SendAudio(pcm.data(), pcm.size(), "desktop_audio");
-        if (!active.browser_viewer && !updates.cursor.empty()) active.rtc->SendCursor(updates.cursor);
+        if (!updates.cursor.empty()) {
+            active.console_cursor = std::move(updates.cursor);
+            active.cursor_sent = false;
+        }
+        if (InputReady() && active.cursor_requested && !active.cursor_sent && !active.console_cursor.empty()) {
+            active.cursor_sent = active.rtc->SendCursor(active.console_cursor);
+        }
         return;
     }
     if (!active.capture) return;
@@ -1511,8 +1658,13 @@ void StreamSession::Capture() {
     impl_->stats.gpu_native = nv12->texture != nullptr;
     active.quality_refresh_due = 0;
     if (trace) trace->Record("frame_submitted", frame->metadata.frame_id);
-    active.rtc->Submit(*nv12,
-        frame->metadata.source_qpc ? frame->metadata.source_qpc : frame->metadata.capture_qpc);
+    const auto captured_at = frame->metadata.source_qpc ? frame->metadata.source_qpc : frame->metadata.capture_qpc;
+    active.SubmitFrame(*nv12, captured_at);
+    if (active.browser_viewer && active.observers) active.browser_frame = nv12;
+    if (active.observers) {
+        active.observers->SetFrame(nv12, captured_at);
+        active.observers->Submit();
+    }
     if (active.cursor_frame_pending) {
         active.cursor_frame_pending = false;
         if (trace) trace->Record("cursor_clean_frame_submitted", frame->metadata.frame_id, 1);
@@ -1599,6 +1751,12 @@ void StreamSession::Tick() {
             return;
         }
     }
+    if (impl_->active && impl_->active->observers && !impl_->active->transport_close_deadline) {
+        impl_->active->observers->ProcessEvents(*impl_->active->signal);
+        if (!impl_->active->console_capture && impl_->state == StreamState::streaming) {
+            impl_->active->observers->Submit();
+        }
+    }
     if (impl_->state == StreamState::negotiating) {
         if (QpcNow() - impl_->active->negotiation_start > QpcFrequency() * 25) {
             Recover(L"MiniRTC 建连超时");
@@ -1610,6 +1768,7 @@ void StreamSession::Tick() {
             return;
         }
         if (active.diagnostics) return;
+        active.PumpRelay(impl_->stats.video_bitrate_limit_bps.value_or(0));
         if (active.console_frames) {
             UpdateConsoleOptions();
             Capture();

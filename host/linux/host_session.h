@@ -60,6 +60,7 @@ public:
     bool DesktopRevoked() const { return desktop_ && desktop_->State() == DesktopSessionState::revoked; }
     bool SupportsControl() const { return desktop_access_.CanInject(); }
     bool PeerActive() const noexcept { return peer_active_.load(std::memory_order_acquire); }
+    void SetLanMachineNumber(std::string_view number);
     bool StartCloudPeer(TurnMode turn, bool control, bool browser = false);
     bool ReceiveCloudSignal(const std::string& payload);
     void StopCloudPeer();

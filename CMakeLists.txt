@@ -89,6 +89,7 @@ add_library(core STATIC
     core/src/d3d11_video.cpp
     core/src/dxgi_capturer.cpp
     core/src/stream_session.cpp
+    core/src/machine_observers.cpp
     core/src/minirtc_call.cpp
     core/src/signal_socket.cpp
     core/src/direct_signal.cpp

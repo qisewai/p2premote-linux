@@ -1,4 +1,5 @@
 #include <p2premote/core_api.h>
+#include <p2premote/lan_device.h>
 
 #include <QElapsedTimer>
 #include <QJsonDocument>
@@ -14,6 +15,7 @@
 struct p2p_lan_scanner {
     struct Peer {
         std::wstring id, name, address;
+        std::string number;
         quint16 port{};
         bool busy{};
         qint64 last_seen{};
@@ -54,9 +56,12 @@ struct p2p_lan_scanner {
             if (!beacon.contains("p2p_lan_host")) continue;
             const auto port = beacon.value("port").toInt(P2P_LAN_DEFAULT_PORT);
             if (port < 1 || port > 65535) continue;
-            Peer peer{beacon.value("id").toString().left(128).toStdWString(),
+            const auto id = beacon.value("id").toString().left(128);
+            Peer peer{id.toStdWString(),
                 beacon.value("name").toString("Windows PC").left(128).toStdWString(),
-                packet.senderAddress().toString().toStdWString(), static_cast<quint16>(port),
+                packet.senderAddress().toString().toStdWString(),
+                p2premote::LanHostNumber(id.toStdString(), beacon.value("machine_number").toString().toStdString()),
+                static_cast<quint16>(port),
                 beacon.value("busy").toBool(), elapsed.elapsed()};
             const auto existing = std::ranges::find_if(peers, [&peer](const Peer& item) {
                 return (!peer.id.empty() && peer.id == item.id) ||
@@ -93,6 +98,10 @@ int32_t p2p_lan_scanner_peer(const p2p_lan_scanner* scanner, size_t index, p2p_l
     const auto& item = scanner->peers[index];
     *peer = {item.id.c_str(), item.name.c_str(), item.address.c_str(), item.port, item.busy};
     return P2P_OK;
+}
+
+const char* p2p_lan_scanner_peer_number(const p2p_lan_scanner* scanner, size_t index) {
+    return scanner && index < scanner->peers.size() ? scanner->peers[index].number.c_str() : nullptr;
 }
 
 const wchar_t* p2p_lan_local_addresses() {

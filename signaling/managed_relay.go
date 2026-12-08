@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +33,72 @@ type managedRelay struct {
 	secret   string
 	mu       sync.Mutex
 	grants   map[string]time.Time
+}
+
+type managedRelayConfig struct {
+	bind, advertise  netip.Addr
+	port, publicPort int
+	minPort, maxPort int
+	portMap          string
+	stunURLs         []string
+}
+
+// mappedRelay binds the local port while returning its public NAT endpoint to Pion.
+type mappedRelay struct {
+	bind, advertise netip.Addr
+	ports           map[int]int
+}
+
+func (r *mappedRelay) Validate() error {
+	// The address and port map are validated before the listeners are opened.
+	return nil
+}
+
+func (r *mappedRelay) AllocatePacketConn(network string, publicPort int) (net.PacketConn, net.Addr, error) {
+	if publicPort != 0 {
+		localPort, ok := r.ports[publicPort]
+		if !ok {
+			return nil, nil, errors.New("requested UDP relay port has no NAT mapping")
+		}
+		return r.listen(network, publicPort, localPort)
+	}
+	for publicPort, localPort := range r.ports {
+		conn, addr, err := r.listen(network, publicPort, localPort)
+		if err == nil {
+			return conn, addr, nil
+		}
+	}
+	return nil, nil, errors.New("no mapped UDP relay port is available")
+}
+
+func (r *mappedRelay) listen(network string, publicPort, localPort int) (net.PacketConn, net.Addr, error) {
+	conn, err := net.ListenPacket(network, netip.AddrPortFrom(r.bind, uint16(localPort)).String())
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, &net.UDPAddr{IP: r.advertise.AsSlice(), Port: publicPort}, nil
+}
+
+func (r *mappedRelay) AllocateConn(string, int) (net.Conn, net.Addr, error) {
+	return nil, nil, errors.New("TCP relay allocations are unsupported")
+}
+
+func parseRelayPortMap(spec string, turnPort, publicTURNPort int) (map[int]int, error) {
+	ports := make(map[int]int)
+	localPorts := make(map[int]bool)
+	for _, pair := range strings.Split(spec, ",") {
+		publicText, localText, found := strings.Cut(strings.TrimSpace(pair), ":")
+		public, publicErr := strconv.ParseUint(publicText, 10, 16)
+		local, localErr := strconv.ParseUint(localText, 10, 16)
+		publicPort, localPort := int(public), int(local)
+		if !found || publicErr != nil || localErr != nil || publicPort == 0 || localPort < 1024 ||
+			publicPort == publicTURNPort || localPort == turnPort || ports[publicPort] != 0 || localPorts[localPort] {
+			return nil, fmt.Errorf("invalid or conflicting -relay-port-map entry %q", pair)
+		}
+		ports[publicPort] = localPort
+		localPorts[localPort] = true
+	}
+	return ports, nil
 }
 
 func (r *managedRelay) password(username string) string {
@@ -118,21 +186,46 @@ func publicRelayIP(ip netip.Addr) bool {
 	return true
 }
 
-func startManagedRelay(m *managedService, bind, advertise netip.Addr, port, minPort, maxPort int,
-	stunURLs []string, local bool) (*managedRelay, error) {
+func startManagedRelay(m *managedService, config managedRelayConfig, local bool) (*managedRelay, error) {
+	bind, advertise := config.bind, config.advertise
 	if !bind.Is4() || !advertise.Is4() || (local && (bind != advertise || (!bind.IsLoopback() && !bind.IsPrivate()))) ||
 		(!local && !publicRelayIP(advertise)) {
 		return nil, errors.New("TURN requires a public -turn-ip, or matching local IPv4 addresses in test mode")
 	}
-	if port < 1 || port > 65535 || minPort < 1024 || maxPort > 65535 || minPort > maxPort ||
-		(port >= minPort && port <= maxPort) {
-		return nil, errors.New("invalid TURN listening port or relay port range")
+	publicPort := config.publicPort
+	if publicPort == 0 {
+		publicPort = config.port
 	}
+	if config.port < 1 || config.port > 65535 || publicPort < 1 || publicPort > 65535 {
+		return nil, errors.New("invalid TURN listening or public port")
+	}
+	newGenerator := func() turn.RelayAddressGenerator {
+		return &turn.RelayAddressGeneratorPortRange{
+			RelayAddress: advertise.AsSlice(), Address: bind.String(),
+			MinPort: uint16(config.minPort), MaxPort: uint16(config.maxPort),
+		}
+	}
+	relayPorts := fmt.Sprintf("UDP relay ports %d-%d", config.minPort, config.maxPort)
+	if config.portMap != "" {
+		ports, err := parseRelayPortMap(config.portMap, config.port, publicPort)
+		if err != nil {
+			return nil, err
+		}
+		newGenerator = func() turn.RelayAddressGenerator {
+			return &mappedRelay{bind: bind, advertise: advertise, ports: ports}
+		}
+		relayPorts = fmt.Sprintf("%d mapped UDP relay ports", len(ports))
+	} else if config.minPort < 1024 || config.maxPort > 65535 || config.minPort > config.maxPort ||
+		(config.port >= config.minPort && config.port <= config.maxPort) ||
+		(publicPort >= config.minPort && publicPort <= config.maxPort) {
+		return nil, errors.New("invalid TURN relay port range")
+	}
+
 	secret, err := makeToken(32)
 	if err != nil {
 		return nil, err
 	}
-	endpoint := net.JoinHostPort(bind.String(), strconv.Itoa(port))
+	endpoint := netip.AddrPortFrom(bind, uint16(config.port)).String()
 	udp, err := net.ListenPacket("udp4", endpoint)
 	if err != nil {
 		return nil, err
@@ -142,13 +235,7 @@ func startManagedRelay(m *managedService, bind, advertise netip.Addr, port, minP
 		_ = udp.Close()
 		return nil, err
 	}
-	r := &managedRelay{address: net.JoinHostPort(advertise.String(), strconv.Itoa(port)), stunURLs: stunURLs, secret: secret}
-	addressGenerator := func() *turn.RelayAddressGeneratorPortRange {
-		return &turn.RelayAddressGeneratorPortRange{
-			RelayAddress: net.IP(advertise.AsSlice()), Address: bind.String(),
-			MinPort: uint16(minPort), MaxPort: uint16(maxPort),
-		}
-	}
+	r := &managedRelay{address: netip.AddrPortFrom(advertise, uint16(publicPort)).String(), stunURLs: config.stunURLs, secret: secret}
 	permit := func(_ net.Addr, address net.IP) bool {
 		ip, ok := netip.AddrFromSlice(address)
 		if !ok {
@@ -170,10 +257,10 @@ func startManagedRelay(m *managedService, bind, advertise netip.Addr, port, minP
 			return turn.GenerateAuthKey(username, realm, r.password(username)), true
 		},
 		PacketConnConfigs: []turn.PacketConnConfig{
-			{PacketConn: udp, RelayAddressGenerator: addressGenerator(), PermissionHandler: permit},
+			{PacketConn: udp, RelayAddressGenerator: newGenerator(), PermissionHandler: permit},
 		},
 		ListenerConfigs: []turn.ListenerConfig{
-			{Listener: tcp, RelayAddressGenerator: addressGenerator(), PermissionHandler: permit},
+			{Listener: tcp, RelayAddressGenerator: newGenerator(), PermissionHandler: permit},
 		},
 	})
 	if err != nil {
@@ -181,7 +268,6 @@ func startManagedRelay(m *managedService, bind, advertise netip.Addr, port, minP
 		_ = tcp.Close()
 		return nil, err
 	}
-	log.Printf("STUN/TURN listening on %s UDP+TCP, advertising %s with UDP relay ports %d-%d",
-		endpoint, r.address, minPort, maxPort)
+	log.Printf("STUN/TURN listening on %s UDP+TCP, advertising %s with %s", endpoint, r.address, relayPorts)
 	return r, nil
 }

@@ -2,11 +2,15 @@
 
 const workspace = document.querySelector("#workspace");
 const desktop = document.querySelector("#desktop");
+const relayFrame = document.querySelector("#relay-frame");
+const relayStart = document.querySelector("#relay-start");
+const relayStatus = document.querySelector("#relay-status");
 const desktopInput = document.querySelector("#desktop-input");
 const form = document.querySelector("#connect");
 const codeField = document.querySelector("#code");
 const start = document.querySelector("#start");
 const sessionTools = document.querySelector("#session-tools");
+const sessionRole = document.querySelector("#session-role");
 const toolbarControls = document.querySelector("#toolbar-controls");
 const toolbarToggle = document.querySelector("#toolbar-toggle");
 const controlCenter = document.querySelector("#control-center");
@@ -40,8 +44,10 @@ if (connectionApproval) {
 const host = "host";
 const viewer = "viewer-web";
 const input = Object.freeze({
-    move: 1, press: 2, release: 3, wheel: 4, keyDown: 5, keyUp: 6, reset: 7, heartbeat: 8,
+    move: 1, press: 2, release: 3, wheel: 4, keyDown: 5, keyUp: 6, reset: 7, heartbeat: 8, cursorReady: 9,
 });
+const cursorMarker = 0x43; // 'C', shared with the native cursor channel.
+const cursorMaxDimension = 128;
 
 // The desktop media protocol in proto/input_protocol.cpp uses little-endian fields.
 const mediaVersion = 5;
@@ -78,6 +84,10 @@ function signal(session, type, fields = {}) {
         session.socket.send(JSON.stringify({type: "stop"}));
         return;
     }
+    if (session.relayID) {
+        sendRelaySignal(session, session.relayID, type, fields);
+        return;
+    }
     const frame = {type, user_id: viewer, remote_user_id: host, transmission_id: host, ...fields};
     session.socket.send(JSON.stringify(accountHosted ? {type: "minirtc", payload: JSON.stringify(frame)} : frame));
 }
@@ -105,6 +115,11 @@ function stop(session, reason) {
     session.code = "";
     session.save = undefined;
     active = undefined;
+    clearTimeout(session.relay?.timeout);
+    session.relay?.peer?.close();
+    clearTimeout(session.relayFrameTimeout);
+    clearRelayFrame();
+    relayStart.hidden = relayStatus.hidden = true;
     clearTimeout(session.timeout);
     clearTimeout(session.mediaPending?.timer);
     clearInterval(session.heartbeat);
@@ -113,11 +128,13 @@ function stop(session, reason) {
     session.peer.close();
     session.socket.close();
     desktop.srcObject = null;
+    desktop.style.removeProperty("cursor");
     desktop.hidden = true;
     network.hidden = true;
     desktopInput.hidden = true;
     desktopInput.value = "";
     sessionTools.hidden = true;
+    sessionRole.hidden = true;
     setQualityPanelOpen(false);
     if (document.fullscreenElement === workspace) document.exitFullscreen().catch(() => {});
     form.hidden = false;
@@ -240,6 +257,248 @@ function receiveMediaSettings(session, buffer) {
     renderMediaSettings(session);
 }
 
+function receiveDesktopCursor(packet) {
+    if (packet.byteLength === 1) {
+        desktop.style.cursor = "none";
+        return;
+    }
+    if (packet.byteLength === 2 && packet.getUint8(1) === 0x41) {
+        desktop.style.cursor = "default";
+        return;
+    }
+    const header = 9;
+    if (packet.byteLength < header) return;
+    const width = packet.getUint16(1, true);
+    const height = packet.getUint16(3, true);
+    const hotX = packet.getUint16(5, true);
+    const hotY = packet.getUint16(7, true);
+    if (!width || !height || width > cursorMaxDimension || height > cursorMaxDimension ||
+        hotX >= width || hotY >= height) return;
+
+    // The native packet stores top-down, DWORD-aligned DIB masks and optional BGRA pixels.
+    const stride = Math.ceil(width / 32) * 4;
+    const maskSize = stride * height;
+    const pixels = width * height;
+    const color = packet.byteLength === header + maskSize + pixels * 4;
+    if (!color && packet.byteLength !== header + maskSize * 2) return;
+    const bytes = new Uint8Array(packet.buffer, packet.byteOffset, packet.byteLength);
+    const colorOffset = header + maskSize;
+    const maskBit = (offset, x, y) => bytes[offset + y * stride + (x >> 3)] & (0x80 >> (x & 7));
+    let alpha = false;
+    if (color) {
+        for (let i = colorOffset + 3; i < bytes.length; i += 4) {
+            if (bytes[i]) {
+                alpha = true;
+                break;
+            }
+        }
+    }
+    const image = new ImageData(width, height);
+    const inverted = color ? null : new Uint8Array(pixels);
+    let hasInvertedPixels = false;
+    for (let y = 0; y < height; ++y) {
+        for (let x = 0; x < width; ++x) {
+            const pixel = y * width + x;
+            const dst = pixel * 4;
+            const masked = maskBit(header, x, y);
+            if (color) {
+                const src = colorOffset + dst;
+                const blue = bytes[src];
+                const green = bytes[src + 1];
+                const red = bytes[src + 2];
+                image.data[dst] = red;
+                image.data[dst + 1] = green;
+                image.data[dst + 2] = blue;
+                image.data[dst + 3] = alpha ? bytes[src + 3] : masked && !(red || green || blue) ? 0 : 255;
+            } else {
+                const xor = maskBit(colorOffset, x, y);
+                if (masked && !xor) continue;
+                if (masked) {
+                    inverted[pixel] = 1;
+                    hasInvertedPixels = true;
+                }
+                image.data.fill(xor && !masked ? 255 : 0, dst, dst + 3);
+                image.data[dst + 3] = 255;
+            }
+        }
+    }
+    // A CSS cursor cannot invert the desktop. A white outline keeps those pixels
+    // (for example, the Windows text cursor) visible on both light and dark areas.
+    if (hasInvertedPixels) {
+        for (let y = 0; y < height; ++y) {
+            for (let x = 0; x < width; ++x) {
+                const i = y * width + x;
+                if (!image.data[i * 4 + 3] && ((x > 0 && inverted[i - 1]) || (x + 1 < width && inverted[i + 1]) ||
+                    (y > 0 && inverted[i - width]) || (y + 1 < height && inverted[i + width]))) {
+                    image.data.fill(255, i * 4, i * 4 + 4);
+                }
+            }
+        }
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.putImageData(image, 0, 0);
+    desktop.style.cursor = `url("${canvas.toDataURL()}") ${hotX} ${hotY}, default`;
+}
+
+function receiveControl(session, buffer) {
+    if (active !== session || !(buffer instanceof ArrayBuffer) || !buffer.byteLength) return;
+    const packet = new DataView(buffer);
+    if (packet.getUint8(0) === cursorMarker) {
+        if (session.mediaStarted && !session.viewOnly) receiveDesktopCursor(packet);
+        return;
+    }
+    receiveMediaSettings(session, buffer);
+}
+
+function sendRelayMessage(session, type, payload = "") {
+    if (active === session && session.socket.readyState === WebSocket.OPEN) {
+        session.socket.send(JSON.stringify({type, payload}));
+    }
+}
+
+function sendRelaySignal(session, id, type, fields) {
+    const payload = JSON.stringify({type, ...fields});
+    sendRelayMessage(session, "relay_signal", id + "\n" + payload);
+}
+
+function renderRelayStatus(session, message) {
+    relayStart.hidden = !session.canRelay || !session.mediaStarted;
+    relayStart.disabled = Boolean(session.relay || session.usingRelay);
+    relayStart.textContent = session.usingRelay ? "中转已启动" : "启动中转";
+    relayStatus.hidden = !message;
+    relayStatus.textContent = message;
+}
+
+function clearRelayFrame() {
+    relayFrame.hidden = true;
+    relayFrame.width = relayFrame.height = 0;
+}
+
+function abortRelay(session, tellHost) {
+    const relay = session.relay;
+    if (!relay) return;
+    session.relay = undefined;
+    if (tellHost && relay.id) sendRelayMessage(session, "relay_cancel", relay.id);
+    clearTimeout(relay.timeout);
+    relay.peer?.close();
+    renderRelayStatus(session, "中转连接失败，仍使用原连接。");
+}
+
+function selectedRelay(stats) {
+    const transport = [...stats.values()].find(report => report.type === "transport" && report.selectedCandidatePairId);
+    const pair = stats.get(transport?.selectedCandidatePairId);
+    return stats.get(pair?.localCandidateId)?.candidateType === "relay" ||
+        stats.get(pair?.remoteCandidateId)?.candidateType === "relay";
+}
+
+function prepareRelay(session, id, payload) {
+    const relay = session.relay;
+    if (!relay || relay.id || !/^[A-Za-z0-9_-]{22}$/.test(id)) return;
+    relay.id = id;
+    try {
+        relay.peer = new RTCPeerConnection({iceServers: JSON.parse(payload), iceTransportPolicy: "relay"});
+        relay.video = document.createElement("video");
+        relay.video.muted = true;
+        relay.video.playsInline = true;
+        relay.remoteCandidates = [];
+        const maybeCommit = async () => {
+            if (session.relay !== relay || relay.committing || relay.control?.readyState !== "open" ||
+                relay.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+            relay.committing = true;
+            try {
+                if (!selectedRelay(await relay.peer.getStats())) throw new Error("Relay candidate was not selected");
+                if (session.relay !== relay || active !== session) return;
+                clearTimeout(relay.timeout);
+                relay.timeout = setTimeout(() => { if (session.relay === relay) abortRelay(session, false); }, 6000);
+                sendInput(input.reset);
+                sendRelayMessage(session, "relay_commit", id);
+            } catch {
+                if (session.relay === relay && active === session) abortRelay(session, true);
+            }
+        };
+        relay.peer.onicecandidate = ({candidate}) => {
+            if (candidate && active === session && (session.relay === relay || session.relayID === id)) {
+                sendRelaySignal(session, id, "new_candidate_mid", {
+                    candidate: candidate.candidate, mid: candidate.sdpMid, ufrag: candidate.usernameFragment,
+                });
+            }
+        };
+        relay.peer.onconnectionstatechange = () => {
+            if (active !== session || relay.peer.connectionState !== "failed") return;
+            if (session.relay === relay) abortRelay(session, true);
+            else if (session.peer === relay.peer) stop(session, "中转连接已断开。");
+        };
+        relay.peer.ontrack = ({track}) => {
+            if (track.kind !== "video" || session.relay !== relay) return;
+            relay.video.srcObject = new MediaStream([track]);
+            relay.video.play().catch(() => { if (session.relay === relay) abortRelay(session, true); });
+        };
+        relay.video.addEventListener("loadeddata", maybeCommit);
+        relay.peer.ondatachannel = ({channel}) => {
+            if (session.relay === relay) {
+                if (channel.label === "plugin") relay.plugin = channel;
+                if (channel.label === "ping-pong" && !relay.control) {
+                    relay.control = channel;
+                    channel.binaryType = "arraybuffer";
+                    channel.addEventListener("open", maybeCommit, {once: true});
+                    channel.addEventListener("close", () => {
+                        if (session.relay === relay) abortRelay(session, true);
+                    });
+                }
+            } else if (session.peer === relay.peer && channel.label === "plugin") {
+                bindClipboard(session, channel);
+            }
+        };
+        sendRelaySignal(session, id, "join_transmission");
+    } catch {
+        abortRelay(session, true);
+    }
+}
+
+function applyRelay(session, id) {
+    const relay = session.relay;
+    if (!relay || relay.id !== id || !relay.committing) return;
+    const oldPeer = session.peer;
+    clearTimeout(relay.timeout);
+    session.relay = undefined;
+    session.relayID = id;
+    session.peer = relay.peer;
+    session.control = relay.control;
+    session.remoteCandidates = relay.remoteCandidates;
+    session.usingRelay = true;
+    session.statsSample = undefined;
+    clearTimeout(session.mediaPending?.timer);
+    session.mediaPending = undefined;
+    session.clipboard?.close();
+    session.clipboard = undefined;
+    if (relay.plugin) bindClipboard(session, relay.plugin);
+    bindControl(session, relay.control, relay.peer);
+    sendMediaCapabilities(session);
+    sendInput(input.cursorReady);
+
+    // Hold the last rendered frame until the first frame from the new source is painted.
+    relayFrame.width = desktop.videoWidth;
+    relayFrame.height = desktop.videoHeight;
+    if (relayFrame.width && relayFrame.height) {
+        relayFrame.getContext("2d")?.drawImage(desktop, 0, 0);
+        relayFrame.hidden = false;
+    }
+    const reveal = () => {
+        if (active === session) clearRelayFrame();
+    };
+    desktop.srcObject = relay.video.srcObject;
+    relay.video.srcObject = null;
+    desktop.requestVideoFrameCallback?.(reveal);
+    session.relayFrameTimeout = setTimeout(reveal, 1000);
+    desktop.play().catch(() => stop(session, "浏览器无法播放中转画面。"));
+    oldPeer.close();
+    renderRelayStatus(session, "已切换到 TURN 中转。");
+}
+
 function startDesktop(session) {
     if (active !== session || !desktop.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
@@ -247,14 +506,18 @@ function startDesktop(session) {
     session.startedAt = performance.now();
     form.hidden = true;
     desktop.hidden = false;
-    desktopInput.hidden = false;
+    desktopInput.hidden = session.viewOnly;
+    sessionRole.hidden = !session.viewOnly;
     network.textContent = "已连接";
     network.hidden = !showConnectionInfo.checked;
     refreshStats(session);
     setToolbarExpanded(true);
     renderMediaSettings(session);
+    if (session.viewOnly) qualityStatus.textContent = "画质由被控端设定。";
     sessionTools.hidden = false;
+    renderRelayStatus(session);
     status.textContent = "";
+    if (serviceHosted) sendInput(input.cursorReady);
     if (accountHosted) {
         if (session.save) window.dispatchEvent(new CustomEvent("web-device-saved", { detail: {
             number: session.device, code: session.code, name: session.save.name,
@@ -330,8 +593,15 @@ function updateConnectionInfo(session, stats) {
 
 async function refreshStats(session) {
     try {
-        const stats = await session.peer.getStats();
-        if (active === session) updateConnectionInfo(session, stats);
+        const peer = session.peer;
+        const stats = await peer.getStats();
+        if (active === session && session.peer === peer) {
+            updateConnectionInfo(session, stats);
+            if (session.canRelay && !session.relay && !session.usingRelay && selectedRelay(stats)) {
+                session.usingRelay = true;
+                renderRelayStatus(session, "当前已使用 TURN 中转。");
+            }
+        }
     } catch {
         // Statistics can be temporarily unavailable during ICE path changes.
     } finally {
@@ -339,9 +609,57 @@ async function refreshStats(session) {
     }
 }
 
+async function receiveRtcSignal(transport, message, answer) {
+    if (message.type === "offer") {
+        await transport.peer.setRemoteDescription({type: "offer", sdp: message.sdp});
+        for (const candidate of transport.remoteCandidates.splice(0)) {
+            await transport.peer.addIceCandidate(candidate);
+        }
+        await transport.peer.setLocalDescription(await transport.peer.createAnswer());
+        answer(transport.peer.localDescription.sdp);
+    } else if (message.type === "new_candidate_mid") {
+        const candidate = {candidate: message.candidate, sdpMid: message.mid, usernameFragment: message.ufrag};
+        if (transport.peer.remoteDescription) await transport.peer.addIceCandidate(candidate);
+        else transport.remoteCandidates.push(candidate);
+    }
+}
+
 async function receiveSignal(session, message) {
     if (active !== session) return;
     switch (message.type) {
+    case "relay_available":
+        if (accountHosted && session.accepted && !session.viewOnly) {
+            session.canRelay = true;
+            renderRelayStatus(session);
+        }
+        break;
+    case "relay_prepare": {
+        const split = message.payload.indexOf("\n");
+        if (split > 0) prepareRelay(session, message.payload.slice(0, split), message.payload.slice(split + 1));
+        break;
+    }
+    case "relay_signal": {
+        const split = message.payload.indexOf("\n");
+        if (split < 0) break;
+        const id = message.payload.slice(0, split);
+        const pending = session.relay?.id === id ? session.relay : undefined;
+        const target = pending ?? (session.relayID === id ? session : undefined);
+        if (!target) break;
+        try {
+            await receiveRtcSignal(target, JSON.parse(message.payload.slice(split + 1)),
+                sdp => sendRelaySignal(session, id, "answer", {sdp}));
+        } catch (error) {
+            if (!pending) throw error;
+            if (session.relay === pending) abortRelay(session, true);
+        }
+        break;
+    }
+    case "relay_failed":
+        if (session.relay && (!message.payload || session.relay.id === message.payload)) abortRelay(session, false);
+        break;
+    case "relay_commit":
+        applyRelay(session, message.payload);
+        break;
     case "machine_challenge": {
         if (!accountHosted || session.proofSent || !/^[A-Za-z0-9_-]{43}$/.test(message.payload)) {
             throw new Error("无效的公网认证挑战。");
@@ -363,7 +681,7 @@ async function receiveSignal(session, message) {
         break;
     case "minirtc":
         if (!accountHosted || !session.accepted) throw new Error("媒体会话尚未授权。");
-        await receiveSignal(session, JSON.parse(message.payload));
+        if (!session.relayID) await receiveSignal(session, JSON.parse(message.payload));
         break;
     case "challenge": {
         if (connectionApproval || !serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
@@ -422,24 +740,37 @@ async function receiveSignal(session, message) {
         if (message.status !== "success") throw new Error("被控端尚未就绪。");
         break;
     case "offer":
-        await session.peer.setRemoteDescription({ type: "offer", sdp: message.sdp });
-        for (const candidate of session.remoteCandidates.splice(0)) {
-            await session.peer.addIceCandidate(candidate);
-        }
-        await session.peer.setLocalDescription(await session.peer.createAnswer());
-        signal(session, "answer", { sdp: session.peer.localDescription.sdp });
+    case "new_candidate_mid":
+        await receiveRtcSignal(session, message, sdp => signal(session, "answer", {sdp}));
         break;
-    case "new_candidate_mid": {
-        const candidate = { candidate: message.candidate, sdpMid: message.mid, usernameFragment: message.ufrag };
-        if (session.peer.remoteDescription) await session.peer.addIceCandidate(candidate);
-        else session.remoteCandidates.push(candidate);
-        break;
-    }
     case "user_leave_transmission":
     case "ended":
         stop(session, message.payload || "被控端已结束会话。");
         break;
     }
+}
+
+function bindClipboard(session, channel) {
+    if (!serviceHosted || session.viewOnly || session.clipboard) return;
+    session.clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
+        if (active !== session || session.control?.readyState !== "open") return;
+        if (!controlHeld) sendInput(input.keyDown, keys.ControlLeft);
+        sendInput(input.keyDown, keys[key]);
+        sendInput(input.keyUp, keys[key]);
+        if (!controlHeld) sendInput(input.keyUp, keys.ControlLeft);
+    });
+}
+
+function bindControl(session, channel, peer) {
+    const current = () => active === session && session.peer === peer;
+    channel.binaryType = "arraybuffer";
+    channel.onmessage = ({data}) => { if (current()) receiveControl(session, data); };
+    channel.onopen = () => {
+        if (!current()) return;
+        if (!session.viewOnly) sendMediaCapabilities(session);
+        startDesktop(session);
+    };
+    channel.onclose = () => { if (current()) stop(session, "键鼠通道已关闭。"); };
 }
 
 async function connectDesktop({ device, code, save }) {
@@ -481,42 +812,29 @@ async function connectDesktop({ device, code, save }) {
     socket.onclose = () => stop(session, "信令连接已关闭。");
 
     peer.onicecandidate = ({ candidate }) => {
-        if (!candidate) return;
+        if (session.peer !== peer || !candidate) return;
         signal(session, "new_candidate_mid", {
             candidate: candidate.candidate, mid: candidate.sdpMid, ufrag: candidate.usernameFragment,
         });
     };
     peer.onconnectionstatechange = () => {
         // A public offer can receive relay candidates after the initial ICE check.
-        if (peer.connectionState === "failed" && (!accountHosted || session.mediaStarted)) {
+        if (session.peer === peer && peer.connectionState === "failed" && (!accountHosted || session.mediaStarted)) {
             stop(session, "WebRTC 连接失败。");
         }
     };
     peer.ondatachannel = ({ channel }) => {
-        if (active !== session) return;
-        if (serviceHosted && channel.label === "plugin" && !session.clipboard) {
-            session.clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
-                if (active !== session || session.control?.readyState !== "open") return;
-                if (!controlHeld) sendInput(input.keyDown, keys.ControlLeft);
-                sendInput(input.keyDown, keys[key]);
-                sendInput(input.keyUp, keys[key]);
-                if (!controlHeld) sendInput(input.keyUp, keys.ControlLeft);
-            });
+        if (active !== session || session.peer !== peer) return;
+        if (channel.label === "plugin") {
+            bindClipboard(session, channel);
             return;
         }
         if (channel.label !== "ping-pong" || session.control) return;
         session.control = channel;
-        channel.binaryType = "arraybuffer";
-        channel.onmessage = ({ data }) => receiveMediaSettings(session, data);
-        channel.onopen = () => {
-            if (active !== session) return;
-            sendMediaCapabilities(session);
-            startDesktop(session);
-        };
-        channel.onclose = () => stop(session, "键鼠通道已关闭。");
+        bindControl(session, channel, peer);
     };
     peer.ontrack = ({ track }) => {
-        if (active !== session || track.kind !== "video") return;
+        if (active !== session || session.peer !== peer || track.kind !== "video") return;
         desktop.srcObject = new MediaStream([track]);
         desktop.play().catch(() => stop(session, "浏览器无法播放视频。"));
     };
@@ -549,6 +867,13 @@ qualityPanel.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     setQualityPanelOpen(false);
     controlCenter.focus();
+});
+relayStart.addEventListener("click", () => {
+    const session = active;
+    if (!session?.canRelay || !session.mediaStarted || session.relay || session.usingRelay) return;
+    session.relay = {timeout: setTimeout(() => { if (active === session) abortRelay(session, true); }, 18_000)};
+    renderRelayStatus(session, "正在建立中转，当前连接继续使用。");
+    sendRelayMessage(session, "relay_start");
 });
 qualityControls.addEventListener("change", () => {
     if (!active) return;
@@ -596,6 +921,7 @@ function pointer(event, kind, value = 0) {
 
 desktop.addEventListener("pointermove", event => pointer(event, input.move));
 desktop.addEventListener("pointerdown", event => {
+    if (active?.viewOnly) return;
     const button = [1, 3, 2][event.button];
     if (!button || !position(event, false)) return;
     active?.clipboard?.releasePendingCopy();

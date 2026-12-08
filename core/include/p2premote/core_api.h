@@ -16,7 +16,7 @@
 extern "C" {
 #endif
 
-#define P2P_CORE_ABI_VERSION 11u
+#define P2P_CORE_ABI_VERSION 12u
 #define P2P_LAN_DEFAULT_PORT 27887u
 #define P2P_LAN_DISCOVERY_PORT 27888u
 
@@ -118,6 +118,8 @@ P2P_CORE_API void p2p_lan_scanner_destroy(p2p_lan_scanner* scanner);
 P2P_CORE_API int32_t p2p_lan_scanner_probe(p2p_lan_scanner* scanner);
 P2P_CORE_API size_t p2p_lan_scanner_read(p2p_lan_scanner* scanner);
 P2P_CORE_API int32_t p2p_lan_scanner_peer(const p2p_lan_scanner* scanner, size_t index, p2p_lan_peer_v1* peer);
+/* Borrowed nine-digit number for discovery and display until the next scanner read. */
+P2P_CORE_API const char* p2p_lan_scanner_peer_number(const p2p_lan_scanner* scanner, size_t index);
 /* Thread-local borrowed string listing comma-separated local IPv4 LAN addresses. */
 P2P_CORE_API const wchar_t* p2p_lan_local_addresses(void);
 P2P_CORE_API void p2p_stream_destroy(p2p_stream* stream);

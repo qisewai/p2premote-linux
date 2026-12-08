@@ -8,6 +8,7 @@
 #include "winrt_apartment.h"
 
 #include <p2premote/lan_trust_client.h>
+#include <p2premote/machine_auth.h>
 #include <p2premote/service_identity.h>
 
 #include "stream_events.h"
@@ -425,6 +426,14 @@ void DirectSignalServer::ReplacePeerEvents(std::shared_ptr<StreamEvents> events)
     next_events_ = std::move(events);
 }
 
+void DirectSignalServer::SetMachineNumber(std::string_view number) {
+    if (!ValidMachineNumber(number)) number = {};
+    const std::lock_guard lock(mutex_);
+    if (machine_number_ == number) return;
+    machine_number_ = number;
+    machine_number_changed_.store(true);
+}
+
 void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port,
     std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
     const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at) {
@@ -513,6 +522,12 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
         beacon.SetNamedValue(L"name", JsonValue::CreateStringValue(host_name));
         beacon.SetNamedValue(L"port", JsonValue::CreateNumberValue(port));
         beacon.SetNamedValue(L"busy", JsonValue::CreateBooleanValue(busy));
+        {
+            const std::lock_guard lock(mutex_);
+            if (!machine_number_.empty()) {
+                beacon.SetNamedValue(L"machine_number", JsonValue::CreateStringValue(winrt::to_hstring(machine_number_)));
+            }
+        }
         return winrt::to_string(beacon.Stringify());
     };
 
@@ -779,7 +794,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             }
         }
         std::erase_if(failures, [now](const auto& entry) { return now - entry.second.last_attempt >= kLockoutDurationMs; });
-        if (udp_sock && now >= next_beacon) {
+        if (udp_sock && (machine_number_changed_.exchange(false) || now >= next_beacon)) {
             next_beacon = now + kBeaconIntervalMs;
             const auto payload = make_beacon(static_cast<bool>(client_sock));
             SendUdpBroadcasts(udp_sock.Get(), discovery_port, payload, false);
@@ -1209,6 +1224,9 @@ void LanDiscoveryScanner::Run(std::stop_token stop, std::uint16_t discovery_port
                             peer.id = json.GetNamedString(L"id", L"").c_str();
                             peer.name = json.GetNamedString(L"name", L"Windows PC").c_str();
                             peer.address = FormatPeerIpWide(from);
+                            const auto number = json.TryLookup(L"machine_number");
+                            peer.number = LanHostNumber(winrt::to_string(peer.id),
+                                number && number.ValueType() == JsonValueType::String ? winrt::to_string(number.GetString()) : "");
                             peer.port = static_cast<std::uint16_t>(port_num);
                             peer.busy = json.GetNamedBoolean(L"busy", false);
                             peer.last_seen_ms = GetTickCount64();
@@ -1222,6 +1240,7 @@ void LanDiscoveryScanner::Run(std::stop_token stop, std::uint16_t discovery_port
                                     // Prefer non-loopback address if the same host responds on both.
                                     if (existing->address != L"127.0.0.1" && peer.address == L"127.0.0.1") {
                                         existing->name = peer.name;
+                                        existing->number = std::move(peer.number);
                                         existing->busy = peer.busy;
                                         existing->last_seen_ms = peer.last_seen_ms;
                                     } else {

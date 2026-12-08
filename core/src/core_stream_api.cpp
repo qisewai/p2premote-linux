@@ -418,6 +418,10 @@ int32_t p2p_lan_scanner_peer(const p2p_lan_scanner* scanner, size_t index, p2p_l
     });
 }
 
+const char* p2p_lan_scanner_peer_number(const p2p_lan_scanner* scanner, size_t index) {
+    return scanner && index < scanner->peers.size() ? scanner->peers[index].number.c_str() : nullptr;
+}
+
 const wchar_t* p2p_lan_local_addresses(void) {
     thread_local std::wstring addresses;
     addresses.clear();
@@ -530,6 +534,10 @@ int32_t p2p_service_configure_lan_identity(p2p_stream* stream, int64_t expires_a
         }
         Required(stream).session.SetLanHostIdentity(directory, expires_at);
     });
+}
+
+int32_t p2p_service_set_lan_machine_number(p2p_stream* stream, const char* number) {
+    return Guard([&] { Required(stream).session.SetLanMachineNumber(number ? number : ""); });
 }
 
 int32_t p2p_service_enable_lan_browser(p2p_stream* stream, int32_t enabled) {

@@ -134,8 +134,9 @@ ViewerSession::ViewerSession() : api_(P2PRemoteMiniRtcApi(p2premote::native_mini
             stop(QStringLiteral("云端信令服务身份校验失败"));
             return;
         }
-        const auto kind = !cloud_->machine_code.empty() ? "join_machine" : diagnostics_ ? "join_diagnostics" : "join_internet";
-        if (!sendFrame({{"type", kind}, {"payload", cloud_device_}})) {
+        const bool machine = !cloud_->machine_code.empty();
+        const auto kind = machine ? "join_machine" : diagnostics_ ? "join_diagnostics" : "join_internet";
+        if (!sendFrame({{"type", kind}, {"payload", cloud_device_}, {"observers", machine}})) {
             recover(QStringLiteral("无法请求远程会话"));
             return;
         }
@@ -467,7 +468,9 @@ void ViewerSession::stop(const QString& status) {
 }
 
 void ViewerSession::recover(const QString& reason) {
-    if (!reconnect_ && state_ != State::streaming) {
+    const bool watching_machine = cloud_ && !cloud_->machine_code.empty() && !control_allowed_ &&
+        (state_ == State::negotiation || state_ == State::streaming);
+    if (watching_machine || (!reconnect_ && state_ != State::streaming)) {
         stop(reason);
         return;
     }

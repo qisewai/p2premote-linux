@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -270,7 +271,10 @@ func TestManagedTURNForwardsUDPAndTCPClients(t *testing.T) {
 	port := socket.Addr().(*net.TCPAddr).Port
 	_ = socket.Close()
 	ip := netip.MustParseAddr("127.0.0.1")
-	relay, err := startManagedRelay(m, ip, ip, port, 45100, 45199, []string{"stun:103.236.93.69:23969"}, true)
+	relay, err := startManagedRelay(m, managedRelayConfig{
+		bind: ip, advertise: ip, port: port, minPort: 45100, maxPort: 45199,
+		stunURLs: []string{"stun:103.236.93.69:23969"},
+	}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,6 +341,83 @@ func TestManagedTURNForwardsUDPAndTCPClients(t *testing.T) {
 				t.Fatalf("relay did not forward reply: %v", err)
 			}
 		})
+	}
+}
+
+func TestManagedTURNAdvertisesMappedPorts(t *testing.T) {
+	const publicTURN, publicRelay = 43032, 59590
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turnPort := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+	relaySocket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayPort := relaySocket.LocalAddr().(*net.UDPAddr).Port
+	relaySocket.Close()
+	if relayPort == turnPort {
+		t.Fatal("test requires distinct local ports")
+	}
+	ip := netip.MustParseAddr("127.0.0.1")
+	relay, err := startManagedRelay(&managedService{}, managedRelayConfig{
+		bind: ip, advertise: ip, port: turnPort, publicPort: publicTURN,
+		portMap: strconv.Itoa(publicRelay) + ":" + strconv.Itoa(relayPort),
+	}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relay.server.Close()
+	users, err := relay.grantMachine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ice := relay.iceServersFor(users[0])
+	if ice[0].URLs[0] != "stun:127.0.0.1:43032" ||
+		ice[1].URLs[0] != "turn:127.0.0.1:43032?transport=udp" ||
+		ice[1].URLs[1] != "turn:127.0.0.1:43032?transport=tcp" {
+		t.Fatalf("unexpected public ICE URLs: %v, %v", ice[0].URLs, ice[1].URLs)
+	}
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client, err := turn.NewClient(&turn.ClientConfig{
+		Conn: conn, TURNServerAddr: netip.AddrPortFrom(ip, uint16(turnPort)).String(),
+		Username: ice[1].Username, Password: ice[1].Credential, Realm: turnRealm,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	allocated, err := client.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer allocated.Close()
+	if got := allocated.LocalAddr().(*net.UDPAddr).Port; got != publicRelay {
+		t.Fatalf("allocated public port = %d, want %d", got, publicRelay)
+	}
+	peer, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	const payload = "mapped relay"
+	if _, err := allocated.WriteTo([]byte(payload), peer.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buffer := make([]byte, 64)
+	n, sender, err := peer.ReadFrom(buffer)
+	if err != nil || string(buffer[:n]) != payload || sender.(*net.UDPAddr).Port != relayPort {
+		t.Fatalf("expected payload from local relay port %d, got %v: %v", relayPort, sender, err)
 	}
 }
 

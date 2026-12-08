@@ -200,6 +200,11 @@ public:
 
     bool inSession() const noexcept { return state_ == State::session; }
 
+    std::string_view OnlineMachineNumber() const {
+        return machine_auth_ && (state_ == State::waiting || state_ == State::session) &&
+            socket_.state() == QAbstractSocket::ConnectedState ? std::string_view(device_) : std::string_view{};
+    }
+
     void stopForeground() {
         if (inSession() && send("stop", {})) socket_.flush();
         setActive(false);
@@ -260,7 +265,10 @@ private:
 
     void Publish(std::string_view status) {
         if (publish_) publish_(status);
-        else NotifyCloudState(status, device_, false, !config_.machine_code.empty());
+        else {
+            const bool machine = !config_.machine_code.empty();
+            NotifyCloudState(status, machine ? OnlineMachineNumber() : std::string_view(device_), false, machine);
+        }
     }
 
     void login() {
@@ -863,6 +871,7 @@ int RunSystemService(int argc, char** argv, HostConfig lan_base) {
         if (cloud_service) {
             if (active) cloud_service->refreshDesktop(desktop.backend, changed);
             cloud_service->setActive(active);
+            if (lan_session) lan_session->SetLanMachineNumber(cloud_service->OnlineMachineNumber());
         }
     });
     poll_timer.start(250);

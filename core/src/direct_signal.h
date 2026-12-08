@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -27,6 +28,7 @@ struct LanPeer {
     std::wstring id;
     std::wstring name;
     std::wstring address;
+    std::string number;
     std::uint16_t port{};
     bool busy{};
     std::uint64_t last_seen_ms{};
@@ -45,6 +47,7 @@ public:
     std::uint16_t BrowserPort() const noexcept { return browser_port_.load(); }
     const char* BrowserAuthority() const noexcept { return BrowserPort() ? browser_authority_.c_str() : ""; }
     void ReplacePeerEvents(std::shared_ptr<StreamEvents> events);
+    void SetMachineNumber(std::string_view number);
 
 private:
     void Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port, std::wstring access_code,
@@ -55,6 +58,8 @@ private:
     std::mutex mutex_;
     std::shared_ptr<StreamEvents> next_events_;
     std::deque<std::pair<std::string, std::string>> pending_;
+    std::string machine_number_;
+    std::atomic_bool machine_number_changed_{};
     std::atomic_bool end_session_{};
     std::atomic_uint16_t browser_port_{};
     std::string browser_authority_;

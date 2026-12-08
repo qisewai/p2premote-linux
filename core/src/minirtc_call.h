@@ -42,6 +42,7 @@ public:
     bool SupportsVideoFrameRateChange() const;
     void RequestStats();
     bool InputReady() const { return allow_input_ && connected_.load(); }
+    void Retire() noexcept { retired_.store(true); connected_.store(false); }
     bool SendInput(const InputPacket& input);
     bool SendInputCommand(const InputCommand& command);
     bool WorkspaceInputReady() const noexcept { return workspace_peer_.load(); }
@@ -87,6 +88,7 @@ private:
     std::vector<std::uint8_t> nv12_;
     bool video_paused_{};
     std::atomic_bool connected_{};
+    std::atomic_bool retired_{};
     InputSendState input_send_;
     mutable std::mutex mutex_;
     std::optional<DecodedFrame> latest_;

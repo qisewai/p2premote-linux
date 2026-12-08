@@ -15,13 +15,13 @@ import (
 )
 
 type managedConfig struct {
-	db, cert, key                      string
-	proxySocket                        string
-	proxyGID                           int
-	bind, turnBind, turnIP             netip.Addr
-	port, turnPort, relayMin, relayMax int
-	stunURLs                           []string
-	legacyLocalAccounts                bool
+	db, cert, key       string
+	proxySocket         string
+	proxyGID            int
+	bind                netip.Addr
+	port                int
+	relay               managedRelayConfig
+	legacyLocalAccounts bool
 }
 
 func runManaged(config managedConfig) error {
@@ -43,8 +43,7 @@ func runManaged(config managedConfig) error {
 		return err
 	}
 	defer m.close()
-	m.relay, err = startManagedRelay(m, config.turnBind, config.turnIP, config.turnPort,
-		config.relayMin, config.relayMax, config.stunURLs, local)
+	m.relay, err = startManagedRelay(m, config.relay, local)
 	if err != nil {
 		return err
 	}

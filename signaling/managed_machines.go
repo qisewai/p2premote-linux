@@ -95,7 +95,8 @@ func (m *managedService) allowMachineAttempt(ip netip.Addr) bool {
 func (h *hub) enterMachine(ctx context.Context, ws *websocket.Conn, c *client, first message) (*room, error) {
 	switch first.Type {
 	case "listen_machine", "listen_machine_web":
-		return h.registerMachine(ctx, ws, c, first.Payload, first.Type == "listen_machine_web")
+		webHost := first.Type == "listen_machine_web"
+		return h.registerMachine(ctx, ws, c, first, webHost)
 	case "join_machine":
 		if c.identity == nil || c.identity.web || c.identity.serviceDevice != "" || c.identity.ctx.Err() != nil {
 			return nil, errors.New("请先登录账号")
@@ -103,13 +104,14 @@ func (h *hub) enterMachine(ctx context.Context, ws *websocket.Conn, c *client, f
 		if !validMachineNumber(first.Payload) {
 			return nil, errMachineUnavailable
 		}
-		return h.requestMachine(c, first.Payload, false)
+		return h.requestMachine(c, first.Payload, false, first.Observers)
 	default:
 		return nil, errMachineUnavailable
 	}
 }
 
-func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client, publicKey string, webHost bool) (*room, error) {
+func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client, first message, webHost bool) (*room, error) {
+	publicKey := first.Payload
 	if len(publicKey) > 160 {
 		return nil, errMachineIdentity
 	}
@@ -153,13 +155,17 @@ func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client
 	if h.deviceHosts[number] != nil {
 		return nil, errDirectHostInUse
 	}
-	r := &room{deviceID: number, host: c, stage: "waiting", machine: true, webHost: webHost}
+	r := &room{deviceID: number, host: c, stage: "waiting", machine: true, webHost: webHost,
+		webRelay: webHost && first.RelaySwitch}
+	if webHost && first.Observers {
+		r.observers = make(map[string]*room)
+	}
 	h.deviceHosts[number] = r
 	c.send("ready", number)
 	return r, nil
 }
 
-func (h *hub) requestMachine(viewer *client, number string, web bool) (*room, error) {
+func (h *hub) requestMachine(viewer *client, number string, web, allowObservers bool) (*room, error) {
 	nonce, err := makeToken(32)
 	if err != nil {
 		return nil, errMachineUnavailable
@@ -167,6 +173,13 @@ func (h *hub) requestMachine(viewer *client, number string, web bool) (*room, er
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	r := h.deviceHosts[number]
+	if allowObservers && r != nil && r.canAddObserver() {
+		observer := &room{
+			deviceID: number, stage: "waiting", machine: true, webHost: r.webHost, host: r.host, primary: r, observerID: nonce,
+		}
+		r.observers[nonce] = observer
+		r = observer
+	}
 	if r == nil || !r.machine || r.stage != "waiting" {
 		// Return the same challenge format without reserving a room for an offline or busy device.
 		r = &room{machine: true, stage: "machine_challenge"}
@@ -198,6 +211,11 @@ func (h *hub) resetMachineRequest(r *room) {
 
 func (h *hub) rejectMachineRequest(r *room) {
 	r.viewer.send("error", errMachineUnavailable.Error())
+	if r.primary != nil {
+		h.remove(r)
+		r.sendHost("ended", "")
+		return
+	}
 	h.resetMachineRequest(r)
 }
 
@@ -216,9 +234,19 @@ func (h *hub) authorizeMachineRoom(r *room, viewer *client) error {
 	r.machineNonce = ""
 	hostICE, _ := json.Marshal(h.managed.relay.iceServersFor(users[0]))
 	viewerICE, _ := json.Marshal(h.managed.relay.iceServersFor(users[1]))
-	r.host.send("machine_ice", string(hostICE))
 	viewer.send("machine_ice", string(viewerICE))
-	request(r, viewer)
+	if r.primary == nil {
+		r.sendHost("machine_ice", string(hostICE))
+		request(r, viewer)
+	} else {
+		r.stage = "requested"
+		viewer.send("waiting", "")
+		kind := "request"
+		if r.webViewer {
+			kind = "request_browser"
+		}
+		r.sendHost(kind, string(hostICE))
+	}
 	h.startExpiry(r)
 	return nil
 }
@@ -231,7 +259,7 @@ func (h *hub) relayMachineAuth(r *room, from *client, m message) bool {
 			return true
 		}
 		r.stage = "machine_verifying"
-		r.host.send("machine_verify", m.Payload)
+		r.sendHost("machine_verify", m.Payload)
 		return true
 	}
 	if from != r.host || (m.Type != "machine_allow" && m.Type != "machine_deny") {

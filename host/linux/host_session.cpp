@@ -149,6 +149,10 @@ void LinuxHostSession::StopCloudPeer() {
     if (cloud_) StopPeer();
 }
 
+void LinuxHostSession::SetLanMachineNumber(std::string_view number) {
+    if (server_) server_->SetMachineNumber(number);
+}
+
 std::string_view LinuxHostSession::RemotePeerId() const noexcept {
     return browser_peer_.load() ? "viewer-web" : "viewer";
 }
@@ -432,7 +436,6 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
     }
 
     if (packet->kind == InputKind::cursor_ready && label == kControlStream) {
-        if (browser_peer_.load()) return;
         const auto generation = peer_generation_.load(std::memory_order_acquire);
         const std::lock_guard lock(input_mutex_);
         if (!connected_.load(std::memory_order_acquire) || generation != peer_generation_.load() ||
@@ -623,7 +626,8 @@ void LinuxHostSession::CaptureLoop(std::stop_token stop) {
             if (const auto cursor = desktop_->PollCursor(force)) {
                 const std::lock_guard lock(peer_mutex_);
                 if (peer_ && connected_.load(std::memory_order_acquire) && generation == peer_generation_.load()) {
-                    if (api_->send_reliable(peer_, cursor->packet.data(), cursor->packet.size(), kCursorStream) != 0) {
+                    const char* channel = browser_peer_.load() ? kControlStream : kCursorStream;
+                    if (api_->send_reliable(peer_, cursor->packet.data(), cursor->packet.size(), channel) != 0) {
                         force_cursor_.store(true, std::memory_order_release);
                     }
                 }

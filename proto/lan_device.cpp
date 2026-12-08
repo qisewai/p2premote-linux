@@ -1,5 +1,6 @@
 #include <p2premote/lan_device.h>
 #include <p2premote/lan_tls.h>
+#include <p2premote/machine_auth.h>
 
 #include <openssl/sha.h>
 
@@ -24,8 +25,9 @@ std::string LoadLanHostId(const std::filesystem::path& directory) {
     throw std::runtime_error("Unable to load the local LAN device identity.");
 }
 
-std::string LanHostNumber(std::string_view id) {
+std::string LanHostNumber(std::string_view id, std::string_view machine_number) {
     if (!ValidLanHostId(id)) return {};
+    if (ValidMachineNumber(machine_number)) return std::string(machine_number);
     std::array<unsigned char, 16> bytes{};
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const auto hex = id.substr(i * 2, 2);

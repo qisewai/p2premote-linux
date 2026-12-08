@@ -50,6 +50,7 @@ public:
     // Sends a MiniRTC signaling payload or control message ("accepted" / "ended" / "error")
     // to the currently authenticated viewer.
     void Send(std::string kind, std::string payload);
+    void SetMachineNumber(std::string_view number);
     void EndActiveClient(std::string reason);
 
 private:
@@ -65,6 +66,8 @@ private:
     std::string lan_host_id_;
     std::int64_t code_expires_at_{};
     std::mutex mutex_;
+    std::string machine_number_;
+    std::atomic_bool machine_number_changed_{};
     std::deque<std::pair<std::string, std::string>> outbound_;
     std::atomic_bool end_client_{false};
     std::atomic_bool media_connected_{false};

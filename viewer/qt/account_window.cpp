@@ -128,6 +128,7 @@ constexpr int lan_port_role = Qt::UserRole + 3;
 constexpr int device_platform_role = Qt::UserRole + 4;
 constexpr int lan_id_role = Qt::UserRole + 5;
 constexpr int device_kind_role = Qt::UserRole + 6;
+constexpr int lan_number_role = Qt::UserRole + 7;
 #if defined(Q_OS_LINUX)
 constexpr int virtual_desktop_port = 27889;
 constexpr int virtual_desktop_stop_ms = 5000;
@@ -1828,8 +1829,11 @@ void AccountWindow::updateLocalPage() {
     if (host_active_area_) host_active_area_->setVisible(host_enabled);
 
     if (local_lan_number_) {
-        const auto number = formatNineDigits(lanNumber(service_info_.lan_device_id));
-        const auto text = number.isEmpty() ? QString{} : QStringLiteral("局域网号 %1").arg(number);
+        auto number = lanNumber(service_info_.lan_device_id);
+        if (!number.isEmpty() && p2premote::ValidMachineNumber(service_info_.machine_number.toStdString())) {
+            number = service_info_.machine_number;
+        }
+        const auto text = number.isEmpty() ? QString{} : QStringLiteral("局域网号 %1").arg(formatNineDigits(number));
         if (local_lan_number_->text() != text) local_lan_number_->setText(text);
         local_lan_number_->setVisible(!number.isEmpty());
     }
@@ -2743,7 +2747,8 @@ void AccountWindow::refreshLanFavorites() {
         if (p2p_lan_scanner_peer(lan_favorite_scanner_.get(), index, &peer) != P2P_OK) continue;
         const auto id = winText(peer.id);
         if (!lan_favorites_.contains(id)) continue;
-        available.insert(id, {winText(peer.address), peer.port, peer.busy != 0});
+        const auto number = QString::fromLatin1(p2p_lan_scanner_peer_number(lan_favorite_scanner_.get(), index));
+        available.insert(id, {winText(peer.address), number, peer.port, peer.busy != 0});
     }
     if (lan_locations_ == available) return;
     lan_locations_ = std::move(available);
@@ -2781,7 +2786,8 @@ void AccountWindow::renderLanFavorites(bool force) {
                 : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
             const auto address = location == lan_locations_.cend() ? it->address : location->address;
             const auto port = location == lan_locations_.cend() ? it->port : location->port;
-            sig.push_back(QStringLiteral("%1|%2|%3|%4|%5").arg(it.key(), it->name, state, address).arg(port));
+            const auto number = location == lan_locations_.cend() ? QString{} : location->number;
+            sig.push_back(QStringLiteral("%1|%2|%3|%4|%5|%6").arg(it.key(), it->name, state, address, number).arg(port));
         }
     }
     if (!force && sig == last_lan_fav_sig_) {
@@ -2805,9 +2811,10 @@ void AccountWindow::renderLanFavorites(bool force) {
         const auto state = location == lan_locations_.cend() ? QStringLiteral("offline")
             : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
         const auto address = location == lan_locations_.cend() ? it->address : location->address;
+        const auto number = location == lan_locations_.cend() ? lanNumber(it.key()) : location->number;
         auto* item = new QListWidgetItem(makeSidebarDeviceIcon(state, true), it->name, lan_favorites_list_);
         item->setData(Qt::UserRole, it.key());
-        item->setToolTip(QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(lanNumber(it.key())), address));
+        item->setToolTip(QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(number), address));
         if (selected_.isLan() && selected_.id == it.key()) lan_favorites_list_->setCurrentItem(item);
     }
     if (selected_.isLan()) {
@@ -2858,6 +2865,7 @@ void AccountWindow::selectLanFavorite(const QString& id) {
     const bool found = location != lan_locations_.cend();
     const auto address = found ? location->address : record->address;
     const auto port = found ? location->port : record->port;
+    const auto number = found ? location->number : lanNumber(id);
     const auto state = !found ? QStringLiteral("offline") : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
     const auto endpoint = port == P2P_LAN_DEFAULT_PORT
         ? address : QStringLiteral("%1:%2").arg(address).arg(port);
@@ -2866,7 +2874,7 @@ void AccountWindow::selectLanFavorite(const QString& id) {
         id,
         record->name,
         state,
-        QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(lanNumber(id)), endpoint),
+        QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(number), endpoint),
         false
     };
     viewing_local_ = false;
@@ -3136,7 +3144,7 @@ void AccountWindow::openLanConnectDialog() {
             return;
         }
         struct PeerRow {
-            QString name, addr, state, status_txt, id;
+            QString name, addr, state, status_txt, id, number;
             int port;
         };
         QVector<PeerRow> rows;
@@ -3151,8 +3159,9 @@ void AccountWindow::openLanConnectDialog() {
             const auto state = peer.busy ? QStringLiteral("busy") : QStringLiteral("online");
             const auto status_txt = peer.busy ? QStringLiteral("控制中") : QStringLiteral("在线");
             const auto id = winText(peer.id);
-            rows.push_back({name, addr, state, status_txt, id, static_cast<int>(peer.port)});
-            sig.push_back(QStringLiteral("%1|%2|%3|%4|%5").arg(addr, name, id).arg(peer.port).arg(peer.busy ? 1 : 0));
+            const auto number = QString::fromLatin1(p2p_lan_scanner_peer_number(scanner.get(), i));
+            rows.push_back({name, addr, state, status_txt, id, number, static_cast<int>(peer.port)});
+            sig.push_back(QStringLiteral("%1|%2|%3|%4|%5|%6").arg(addr, name, id, number).arg(peer.port).arg(peer.busy ? 1 : 0));
         }
         if (last_empty_state == 2 && sig == last_peer_sig) return;
         last_empty_state = 2;
@@ -3163,8 +3172,9 @@ void AccountWindow::openLanConnectDialog() {
         peer_list->clear();
         for (const auto& row : rows) {
             auto* item = new QListWidgetItem(makeSidebarDeviceIcon(row.state, true),
-                QStringLiteral("%1   ·   %2   (%3)   %4").arg(row.name, row.addr, row.status_txt, lanNumber(row.id)), peer_list);
+                QStringLiteral("%1   ·   %2   (%3)   %4").arg(row.name, row.addr, row.status_txt, row.number), peer_list);
             item->setData(lan_id_role, row.id);
+            item->setData(lan_number_role, row.number);
             item->setData(Qt::UserRole, row.addr);
             item->setData(device_name_role, row.name);
             item->setData(lan_port_role, row.port);
@@ -3233,12 +3243,12 @@ void AccountWindow::openLanConnectDialog() {
         return std::pair{host, port};
     };
     connect(go, &QPushButton::clicked, &dialog, [&] {
-        const auto input = host_edit->text().trimmed();
+        const auto input = host_edit->text().simplified().remove(u' ');
         if (p2premote::ValidMachineNumber(input.toStdString())) {
             QListWidgetItem* match{};
             for (int i = 0; i < peer_list->count(); ++i) {
                 auto* item = peer_list->item(i);
-                if (lanNumber(item->data(lan_id_role).toString()) != input) continue;
+                if (item->data(lan_number_role).toString() != input) continue;
                 if (match) {
                     QMessageBox::information(&dialog, QStringLiteral("局域网号重复"), QStringLiteral("请在列表中按设备名和 IP 选择设备。"));
                     return;
