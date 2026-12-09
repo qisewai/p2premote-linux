@@ -2,6 +2,14 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.8.0
+
+- Use encrypted TCP automatically for native file transfers over LAN connections on Windows and Linux. Internet sessions continue to use the UDP-preferred MiniRTC data channel.
+- Combine text and file clipboard tools in the web viewer. Exchange files with the remote desktop through the clipboard.
+- Transfer files directly over HTTPS in Windows LAN browser sessions with session-scoped access to the host's LAN Share folder.
+- Play remote system audio in web sessions and allow authorized viewers to connect in view-only mode.
+- Use the same automatic bitrate tiers for web and native viewers, and switch between direct and TURN connections during a session.
+
 ## 0.7.0
 
 - Unify the host connection code across LAN native, LAN browser, and public machine-number access, with 24-hour rotating or fixed codes.
