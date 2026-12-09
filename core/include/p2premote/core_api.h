@@ -37,6 +37,7 @@ enum p2p_state {
 };
 
 enum p2p_ice_path { P2P_ICE_UNKNOWN, P2P_ICE_HOST, P2P_ICE_NAT, P2P_ICE_RELAY };
+enum p2p_relay_state { P2P_RELAY_UNAVAILABLE, P2P_RELAY_DIRECT, P2P_RELAY_ACTIVE, P2P_RELAY_SWITCHING };
 enum p2p_quality { P2P_720P = 1, P2P_1080P, P2P_1440P };
 enum p2p_bitrate { P2P_ECONOMY = 1, P2P_AUTOMATIC, P2P_DETAIL };
 enum p2p_wait_kind { P2P_WAIT_SESSION, P2P_WAIT_CAPTURE, P2P_WAIT_PRESENT, P2P_WAIT_INPUT };
@@ -128,7 +129,11 @@ P2P_CORE_API int32_t p2p_stream_approve(p2p_stream* stream, int32_t desktop);
 P2P_CORE_API int32_t p2p_stream_quality(p2p_stream* stream, uint32_t quality);
 P2P_CORE_API int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate);
 P2P_CORE_API int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color);
+P2P_CORE_API int32_t p2p_stream_set_media_v2(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color,
+    int32_t automatic);
 P2P_CORE_API int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v1* state);
+P2P_CORE_API int32_t p2p_stream_relay_state(const p2p_stream* stream);
+P2P_CORE_API int32_t p2p_stream_toggle_relay(p2p_stream* stream);
 P2P_CORE_API int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* options);
 P2P_CORE_API int32_t p2p_stream_resize(p2p_stream* stream, int32_t drawable);
 P2P_CORE_API int32_t p2p_stream_display_changed(p2p_stream* stream);

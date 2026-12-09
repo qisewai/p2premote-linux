@@ -338,9 +338,14 @@ int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate) {
 }
 
 int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color) {
+    return p2p_stream_set_media_v2(stream, bitrate_bps, fps, color, 0);
+}
+
+int32_t p2p_stream_set_media_v2(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color,
+    int32_t automatic) {
     using namespace p2premote;
     if (!stream || (fps != 30 && fps != 60) || color < P2P_COLOR_STANDARD || color > P2P_COLOR_HDR) return P2P_ERROR;
-    const MediaSettings settings{bitrate_bps, static_cast<std::uint8_t>(fps), static_cast<VideoColor>(color)};
+    const MediaSettings settings{bitrate_bps, static_cast<std::uint8_t>(fps), static_cast<VideoColor>(color), automatic != 0};
     if (!ValidMediaSettings(settings)) return P2P_ERROR;
     stream->session.setMediaSettings(settings);
     return P2P_OK;
@@ -357,6 +362,10 @@ int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v
     }
     return P2P_OK;
 }
+
+int32_t p2p_stream_relay_state(const p2p_stream*) { return P2P_RELAY_UNAVAILABLE; }
+
+int32_t p2p_stream_toggle_relay(p2p_stream*) { return fail(QStringLiteral("此会话当前无法切换中转")); }
 
 int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* values) {
     if (!stream || !values) return P2P_ERROR;

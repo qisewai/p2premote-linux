@@ -427,6 +427,8 @@ void ViewerSession::teardownTransport() {
     confirmed_bitrate_ = 0;
     video_settings_.Reset();
     media_.Reset();
+    native_rate_ = {};
+    if (requested_media_) native_rate_.Configure(*requested_media_, monotonicMilliseconds());
     cursor_separate_ = false;
     cursor_retry_.invalidate();
     active_bitrate_ = requested_bitrate_;
@@ -973,6 +975,7 @@ void ViewerSession::recordFrameSwapped(double wait_ms, double draw_to_swap_ms) {
     frame_wait_sum_ms_ += wait_ms;
     ++frame_wait_samples_;
     draw_to_present_ms_ += (draw_to_swap_ms - draw_to_present_ms_) / static_cast<double>(++metrics_.presented);
+    native_rate_.FramePresented(wait_ms, monotonicMilliseconds());
 }
 
 bool ViewerSession::sendInput(InputKind kind, std::uint16_t code, std::uint16_t x, std::uint16_t y) {
@@ -1099,12 +1102,18 @@ void ViewerSession::reportTraffic(const char*, size_t, TraversalMode route, cons
         metrics.loss = received && loss >= 0 ? std::optional<double>{loss} : std::nullopt;
         metrics.download_bps = download;
         metrics.upload_bps = upload;
+        if (session.requested_media_ && session.requested_media_->automatic) {
+            const auto route = ice == P2P_ICE_RELAY ? p2premote::BrowserVideoPath::relay
+                : p2premote::BrowserVideoPath::direct;
+            session.native_rate_.Update(monotonicMilliseconds(), route, metrics.rtt_ms, metrics.loss);
+        }
     }, Qt::QueuedConnection);
 }
 
 void ViewerSession::setQuality(int resolution, int bitrate) {
     if (!requested_media_ && resolution == requested_quality_ && bitrate == requested_bitrate_) return;
     requested_media_.reset();
+    native_rate_ = {};
     requested_quality_ = resolution;
     requested_bitrate_ = bitrate;
     active_bitrate_ = bitrate;
@@ -1115,6 +1124,7 @@ void ViewerSession::setQuality(int resolution, int bitrate) {
 void ViewerSession::setMediaSettings(p2premote::MediaSettings settings) {
     if (requested_media_ == settings) return;
     requested_media_ = settings;
+    native_rate_.Configure(settings, monotonicMilliseconds());
     media_.RequestAgain();
     if (isViewable()) sendVideoSettings();
 }
@@ -1151,7 +1161,9 @@ void ViewerSession::sendVideoSettings() {
     };
     media_.Publish(viewer_media_caps, now, send);
     if (requested_media_) {
-        if (const auto selected = SelectMediaSettings(*requested_media_, mediaState())) media_.Request(*selected, now, send);
+        if (const auto selected = SelectMediaSettings(*requested_media_, mediaState())) {
+            media_.Request(native_rate_.Request(*selected), now, send);
+        }
         return;
     }
     video_settings_.Update({static_cast<StreamQuality>(requested_quality_),

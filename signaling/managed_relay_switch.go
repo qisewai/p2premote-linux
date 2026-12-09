@@ -25,7 +25,7 @@ func (h *hub) cancelRelaySwitch(r *room, source, reason string) {
 	if pending.machineTurn[0] != "" {
 		mode = "turn"
 	}
-	log.Printf("web relay switch canceled mode=%s stage=%s source=%s reason=%s viewer=%s",
+	log.Printf("relay switch canceled mode=%s stage=%s source=%s reason=%s viewer=%s",
 		mode, pending.stage, source, reason, pending.viewerRevision)
 	id := pending.relayID
 	h.clearRelaySwitch(r)
@@ -63,12 +63,14 @@ func (h *hub) startRelaySwitch(r *room, relayOnly bool, revision string) {
 		hostICE, viewerICE = stunICE, stunICE
 	}
 	viewerRevision := "unversioned"
-	if revision == machineViewerVersion {
+	if !r.webViewer {
+		viewerRevision = "native"
+	} else if revision == machineViewerVersion {
 		viewerRevision = "current"
 	} else if revision != "" {
 		viewerRevision = "other"
 	}
-	next := &room{host: r.host, viewer: r.viewer, webViewer: true, stage: "accepted",
+	next := &room{host: r.host, viewer: r.viewer, webViewer: r.webViewer, stage: "accepted",
 		relayID: id, machineTurn: grants, viewerRevision: viewerRevision}
 	r.relaySwitch = next
 	next.expiration = time.AfterFunc(20*time.Second, func() {
@@ -154,7 +156,7 @@ func (h *hub) routeRelaySwitch(r *room, from *client, m message) {
 			r.miniJoined = next.miniJoined
 			r.relaySwitch = nil
 			r.viewer.send("relay_commit", r.relayID)
-			log.Printf("web relay switch committed turn=%t viewer=%s", next.machineTurn[0] != "", next.viewerRevision)
+			log.Printf("relay switch committed turn=%t viewer=%s", next.machineTurn[0] != "", next.viewerRevision)
 		}
 	}
 }

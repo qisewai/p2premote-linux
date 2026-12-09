@@ -14,6 +14,7 @@
 #include <p2premote/core_api.h>
 #include <p2premote/input_protocol.h>
 #include <p2premote/media_settings.h>
+#include "browser_video_rate.h"
 #include <p2premote/plugin_workspace.h>
 
 #include <QByteArray>
@@ -202,6 +203,7 @@ private:
     int active_bitrate_{P2P_AUTOMATIC};
     p2premote::VideoSettingsNegotiation video_settings_{{1'000, 13'000, 12}};
     p2premote::MediaSettingsExchange media_;
+    p2premote::NativeVideoRate native_rate_;
     std::optional<p2premote::MediaSettings> requested_media_;
     std::uint32_t confirmed_bitrate_{};
     p2p_audio_options_v1 audio_{};

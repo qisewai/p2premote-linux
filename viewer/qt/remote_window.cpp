@@ -542,6 +542,8 @@ public:
     bool canExport() const { return !active() && seconds_ > 0; }
     int customBitrateMbps() const { return custom_bitrate_mbps_; }
     VideoBitrateMode appliedBitrateMode() const { return applied_bitrate_mode_; }
+    int relayState() const { return p2p_stream_relay_state(handle()); }
+    void toggleRelay() { if (auto* stream = handle()) driver_->update(p2p_stream_toggle_relay(stream)); }
     p2p_stream_media_state_v1 mediaState() {
         p2p_stream_media_state_v1 state{};
         if (auto* stream = handle()) p2p_stream_read_media(stream, &state);
@@ -794,7 +796,8 @@ private:
     }
 
     void pushMediaSettings() {
-        if (auto* stream = handle()) driver_->update(p2p_stream_set_media(stream, bitrateLimit(), frame_rate_, color_));
+        if (auto* stream = handle()) driver_->update(p2p_stream_set_media_v2(stream, bitrateLimit(), frame_rate_, color_,
+            bitrate_mode_ == VideoBitrateMode::automatic));
     }
 
     void onSnapshot(const p2p_stream_snapshot_v2& snapshot) {
@@ -1394,13 +1397,20 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
         });
     }
 
-    const auto refresh = [guarded, bitrates, frame_rates, colors] {
+    auto* relay = menu.addAction(QStringLiteral("启动中转"));
+    connect(relay, &QAction::triggered, &menu, [guarded] { if (guarded) guarded->toggleRelay(); });
+    const auto refresh = [guarded, bitrates, frame_rates, colors, relay] {
         const auto state = guarded ? guarded->mediaState() : p2p_stream_media_state_v1{};
         const auto supported = state.colors_at_30_fps | state.colors_at_60_fps;
         const auto current_color = state.applied_color ? 1u << (state.applied_color - 1) : 1u;
         for (const auto& [mode, action] : bitrates) {
             action->setEnabled(supported != 0);
-            action->setChecked(state.applied_bitrate_bps && guarded && guarded->appliedBitrateMode() == mode);
+            const bool selected = state.applied_bitrate_bps && guarded && guarded->appliedBitrateMode() == mode;
+            action->setChecked(selected);
+            if (mode == VideoBitrateMode::automatic) {
+                action->setText(selected ? QStringLiteral("自动 · %1 Mbps").arg(state.applied_bitrate_bps / 1'000'000)
+                    : videoBitrateLabel(mode));
+            }
         }
         frame_rates[0]->setEnabled((state.colors_at_30_fps & current_color) != 0);
         frame_rates[1]->setEnabled((state.colors_at_60_fps & current_color) != 0);
@@ -1411,6 +1421,11 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
             colors[i]->setEnabled(((state.applied_fps ? current_colors : supported) & (1u << i)) != 0);
             colors[i]->setChecked(state.applied_color == P2P_COLOR_STANDARD + i);
         }
+        const auto route = guarded ? guarded->relayState() : P2P_RELAY_UNAVAILABLE;
+        relay->setVisible(route != P2P_RELAY_UNAVAILABLE);
+        relay->setEnabled(route != P2P_RELAY_SWITCHING);
+        relay->setText(route == P2P_RELAY_SWITCHING ? QStringLiteral("正在切换…")
+            : route == P2P_RELAY_ACTIVE ? QStringLiteral("停止中转") : QStringLiteral("启动中转"));
     };
     refresh();
     auto* refresh_timer = new QTimer(&menu);

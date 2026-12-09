@@ -142,6 +142,33 @@ void CheckTimeout() {
     link.rate.CheckFeedbackTimeout(link.time, 400'000);
     Check(link.rate.Target() == 8'000'000, "continued feedback loss steps down the next tier");
 }
+
+void CheckNativeNegotiation() {
+    NativeVideoRate rate;
+    MediaSettings automatic{30'000'000, 60, VideoColor::standard, true};
+    rate.Configure(automatic, 1);
+    Check(rate.Request(automatic).bitrate == 30'000'000 && !rate.Request(automatic).automatic,
+        "native peers negotiate the initial 30 Mbps ceiling using a fixed media request");
+    for (std::uint64_t now : {1'000, 2'000, 3'000}) {
+        rate.FramePresented(12, now);
+        rate.Update(now, BrowserVideoPath::direct, 25, 0.035);
+    }
+    Check(rate.Request(automatic).bitrate == 14'000'000, "native one-second reports trigger the shared loss ladder");
+    automatic.fps = 30;
+    rate.Configure(automatic, 3'100);
+    rate.ResetLink(3'200);
+    rate.FramePresented(20, 4'200);
+    rate.Update(4'200, BrowserVideoPath::relay, 90, 0);
+    Check(rate.Request(automatic).bitrate == 14'000'000 && rate.Request(automatic).fps == 30,
+        "path and frame rate changes preserve the settled native tier");
+    const MediaSettings fixed{8'000'000, 30, VideoColor::standard};
+    rate.Configure(fixed, 4'500);
+    rate.FramePresented(250, 5'500);
+    rate.Update(5'500, BrowserVideoPath::relay, 120, 0.12);
+    Check(rate.Request(fixed) == fixed, "manual media keeps its chosen ceiling");
+    rate.Configure(automatic, 6'000);
+    Check(rate.Request(automatic).bitrate == 30'000'000, "returning to auto restarts its ladder");
+}
 }
 
 int main() {
@@ -149,4 +176,5 @@ int main() {
     CheckTiers();
     CheckDelayAndPath();
     CheckTimeout();
+    CheckNativeNegotiation();
 }

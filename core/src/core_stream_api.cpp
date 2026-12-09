@@ -470,11 +470,16 @@ int32_t p2p_stream_bitrate(p2p_stream* stream, uint32_t bitrate) {
 }
 
 int32_t p2p_stream_set_media(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color) {
+    return p2p_stream_set_media_v2(stream, bitrate_bps, fps, color, 0);
+}
+
+int32_t p2p_stream_set_media_v2(p2p_stream* stream, uint32_t bitrate_bps, uint32_t fps, uint32_t color,
+    int32_t automatic) {
     return Guard([&] {
         if ((fps != 30 && fps != 60) || color < P2P_COLOR_STANDARD || color > P2P_COLOR_HDR)
             throw std::invalid_argument("Invalid media settings");
         Required(stream).session.SetMediaSettings({bitrate_bps, static_cast<std::uint8_t>(fps),
-            static_cast<VideoColor>(color)});
+            static_cast<VideoColor>(color), automatic != 0});
     });
 }
 
@@ -489,6 +494,14 @@ int32_t p2p_stream_read_media(const p2p_stream* stream, p2p_stream_media_state_v
             out.applied_color = static_cast<std::uint32_t>(media.applied->color);
         }
     });
+}
+
+int32_t p2p_stream_relay_state(const p2p_stream* stream) {
+    return stream ? static_cast<int32_t>(stream->session.CurrentRelayState()) : P2P_RELAY_UNAVAILABLE;
+}
+
+int32_t p2p_stream_toggle_relay(p2p_stream* stream) {
+    return Guard([&] { Required(stream).session.ToggleRelay(); });
 }
 
 int32_t p2p_stream_set_audio(p2p_stream* stream, const p2p_audio_options_v1* options) {

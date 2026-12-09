@@ -44,7 +44,8 @@ public:
     bool SetVideoFrameRate(unsigned fps);
     bool SupportsVideoFrameRateChange() const;
     void RequestStats();
-    bool InputReady() const { return allow_input_ && connected_.load(); }
+    bool IsConnected() const noexcept { return connected_.load(); }
+    bool InputReady() const noexcept { return allow_input_ && IsConnected(); }
     void Retire() noexcept { retired_.store(true); connected_.store(false); }
     bool SendInput(const InputPacket& input);
     bool SendInputCommand(const InputCommand& command);
@@ -68,6 +69,8 @@ public:
     bool SendTunnelFrame(std::string_view frame) noexcept;
     void SetTunnelReceiver(TunnelReceiver receiver);
     bool HasFrame() const;
+    IcePath SelectedIcePath() const;
+    AudioReceiver TakeAudioReceiver();
     std::optional<DecodedFrame> TakeFrame();
     std::uint64_t ReplacedFrames() const;
 

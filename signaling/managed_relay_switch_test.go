@@ -25,6 +25,48 @@ func TestManagedWebReferencesVersionedViewer(t *testing.T) {
 }
 
 func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
+	t.Run("web", func(t *testing.T) { testRelaySwitch(t, true, "viewer-web", "current") })
+	t.Run("native", func(t *testing.T) { testRelaySwitch(t, false, "viewer", "native") })
+}
+
+func TestNativeRelayRequiresBothCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		host, viewer, want bool
+		mode               string
+	}{
+		{"both clients", true, true, true, "control"},
+		{"browser-only host", false, true, false, "control"},
+		{"older viewer", true, false, false, "control"},
+		{"view only", true, true, false, "view"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &client{out: make(chan message, 2), cancel: func() {}}
+			viewer := &client{out: make(chan message, 2), cancel: func() {}}
+			r := &room{deviceID: "123456789", host: host, viewer: viewer, stage: "requested",
+				hostWebRelay: true, hostNativeRelay: tc.host, viewerNativeRelay: tc.viewer}
+			h := &hub{deviceHosts: map[string]*room{r.deviceID: r}}
+			if !h.relay(r, host, message{Type: "accept", Payload: tc.mode}) || r.relayEnabled != tc.want {
+				t.Fatalf("native relay capability = %t, want %t", r.relayEnabled, tc.want)
+			}
+			if got := <-viewer.out; got.Type != "accepted" {
+				t.Fatalf("received %s instead of accepted", got.Type)
+			}
+			select {
+			case got := <-viewer.out:
+				if !tc.want || got.Type != "relay_available" {
+					t.Fatalf("unexpected %s after accepted", got.Type)
+				}
+			default:
+				if tc.want {
+					t.Fatal("missing relay availability")
+				}
+			}
+		})
+	}
+}
+
+func testRelaySwitch(t *testing.T, web bool, viewerID, revision string) {
 	relay := &managedRelay{address: "127.0.0.1:3478", secret: "fixture"}
 	original, err := relay.grantMachine()
 	if err != nil {
@@ -33,7 +75,8 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 	host := &client{out: make(chan message, 16), cancel: func() {}}
 	viewer := &client{out: make(chan message, 16), cancel: func() {}}
 	primary := &room{deviceID: "123456789", host: host, viewer: viewer, machine: true,
-		webRelay: true, webViewer: true, stage: "answered", miniJoined: true, machineTurn: original}
+		hostWebRelay: web, hostNativeRelay: !web, viewerNativeRelay: !web,
+		webViewer: web, stage: "requested", machineTurn: original}
 	h := &hub{managed: &managedService{relay: relay}, deviceHosts: map[string]*room{primary.deviceID: primary}}
 	defer h.remove(primary)
 	send := func(from *client, kind, payload string) {
@@ -55,6 +98,15 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 			return ""
 		}
 	}
+	send(host, "accept", "control")
+	receive(viewer, "accepted")
+	receive(viewer, "relay_available")
+	send(viewer, "minirtc", `{"type":"join_transmission"}`)
+	receive(host, "minirtc")
+	send(host, "minirtc", `{"type":"offer","sdp":"offer"}`)
+	receive(viewer, "minirtc")
+	send(viewer, "minirtc", `{"type":"answer","sdp":"answer"}`)
+	receive(host, "minirtc")
 	start := func(kind, prepareKind string) (string, string) {
 		t.Helper()
 		send(viewer, kind, machineViewerVersion)
@@ -63,7 +115,7 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 		if id == "" || id != hostID || viewerICE == "" || viewerICE != hostICE && prepareKind == "relay_direct_prepare" {
 			t.Fatalf("%s/%s prepared mismatched relay paths", kind, prepareKind)
 		}
-		if primary.relaySwitch.viewerRevision != "current" {
+		if primary.relaySwitch.viewerRevision != revision {
 			t.Fatal("relay request's viewer revision was not recognized")
 		}
 		return id, viewerICE
@@ -71,7 +123,9 @@ func TestRelaySwitchKeepsPrimaryUntilCommit(t *testing.T) {
 	negotiate := func(id string) {
 		t.Helper()
 		send(viewer, "relay_signal", id+"\n"+`{"type":"join_transmission"}`)
-		receive(host, "relay_signal")
+		if got := receive(host, "relay_signal"); !strings.Contains(got, `"user_id":"`+viewerID+`"`) {
+			t.Fatalf("replacement path used the wrong viewer ID: %s", got)
+		}
 		send(host, "relay_signal", id+"\n"+`{"type":"offer","sdp":"offer"}`)
 		receive(viewer, "relay_signal")
 		send(viewer, "relay_signal", id+"\n"+`{"type":"new_candidate_mid","mid":"0","candidate":""}`)

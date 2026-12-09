@@ -28,11 +28,12 @@ var (
 )
 
 type message struct {
-	Type        string `json:"type"`
-	Payload     string `json:"payload"`
-	Retryable   bool   `json:"retryable,omitempty"`
-	Observers   bool   `json:"observers,omitempty"`
-	RelaySwitch bool   `json:"relay_switch,omitempty"`
+	Type              string `json:"type"`
+	Payload           string `json:"payload"`
+	Retryable         bool   `json:"retryable,omitempty"`
+	Observers         bool   `json:"observers,omitempty"`
+	RelaySwitch       bool   `json:"relay_switch,omitempty"`
+	NativeRelaySwitch bool   `json:"native_relay_switch,omitempty"`
 }
 
 var (
@@ -67,25 +68,28 @@ func (c *client) enqueue(m message) bool {
 }
 
 type room struct {
-	deviceID        string
-	host, viewer    *client
-	stage           string
-	expiration      *time.Timer
-	miniJoined      bool
-	diagnostics     bool
-	machine         bool
-	webHost         bool
-	webViewer       bool
-	machineNonce    string
-	machineTurn     [2]string
-	primary         *room
-	observerID      string
-	observers       map[string]*room
-	webRelay        bool
-	relayID         string
-	relaySwitch     *room
-	relayCommitting bool
-	viewerRevision  string
+	deviceID          string
+	host, viewer      *client
+	stage             string
+	expiration        *time.Timer
+	miniJoined        bool
+	diagnostics       bool
+	machine           bool
+	webHost           bool
+	webViewer         bool
+	machineNonce      string
+	machineTurn       [2]string
+	primary           *room
+	observerID        string
+	observers         map[string]*room
+	hostWebRelay      bool
+	hostNativeRelay   bool
+	viewerNativeRelay bool
+	relayEnabled      bool
+	relayID           string
+	relaySwitch       *room
+	relayCommitting   bool
+	viewerRevision    string
 }
 
 type hub struct {
@@ -162,7 +166,8 @@ func (h *hub) relay(r *room, from *client, m message) bool {
 		h.relayObserver(r, m.Payload)
 		return true
 	}
-	if strings.HasPrefix(m.Type, "relay_") && r.primary == nil && r.webViewer && r.webRelay && h.contains(r) {
+	if strings.HasPrefix(m.Type, "relay_") && r.primary == nil && r.relayEnabled && h.contains(r) &&
+		(from == r.host || from == r.viewer) {
 		h.routeRelaySwitch(r, from, m)
 		return true
 	}
@@ -202,8 +207,9 @@ func (h *hub) relayRoom(r *room, from *client, m message) bool {
 			r.expiration.Stop()
 		}
 		r.viewer.send("accepted", m.Payload)
-		r.webRelay = r.webRelay && r.webViewer && m.Payload == "control"
-		if r.webRelay {
+		relaySupported := r.webViewer && r.hostWebRelay || !r.webViewer && r.hostNativeRelay && r.viewerNativeRelay
+		r.relayEnabled = r.primary == nil && relaySupported && m.Payload == "control"
+		if r.relayEnabled {
 			r.viewer.send("relay_available", "")
 		}
 		return true

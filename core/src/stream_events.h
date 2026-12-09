@@ -23,6 +23,7 @@ struct RtcCounters {
     std::uint64_t decoded{};
     std::uint64_t sent_packets{};
     std::uint64_t video_packets_received{};
+    std::uint64_t network_sample{};
     std::string video_codec;
     double packet_send_queue_seconds{};
     IcePath ice_path{};

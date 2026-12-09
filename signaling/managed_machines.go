@@ -104,7 +104,7 @@ func (h *hub) enterMachine(ctx context.Context, ws *websocket.Conn, c *client, f
 		if !validMachineNumber(first.Payload) {
 			return nil, errMachineUnavailable
 		}
-		return h.requestMachine(c, first.Payload, false, first.Observers)
+		return h.requestMachine(c, first.Payload, false, first.Observers, first.NativeRelaySwitch)
 	default:
 		return nil, errMachineUnavailable
 	}
@@ -156,7 +156,7 @@ func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client
 		return nil, errDirectHostInUse
 	}
 	r := &room{deviceID: number, host: c, stage: "waiting", machine: true, webHost: webHost,
-		webRelay: webHost && first.RelaySwitch}
+		hostWebRelay: webHost && first.RelaySwitch, hostNativeRelay: first.NativeRelaySwitch}
 	if webHost && first.Observers {
 		r.observers = make(map[string]*room)
 	}
@@ -165,7 +165,7 @@ func (h *hub) registerMachine(ctx context.Context, ws *websocket.Conn, c *client
 	return r, nil
 }
 
-func (h *hub) requestMachine(viewer *client, number string, web, allowObservers bool) (*room, error) {
+func (h *hub) requestMachine(viewer *client, number string, web, allowObservers, nativeRelay bool) (*room, error) {
 	nonce, err := makeToken(32)
 	if err != nil {
 		return nil, errMachineUnavailable
@@ -186,6 +186,7 @@ func (h *hub) requestMachine(viewer *client, number string, web, allowObservers 
 	}
 	r.viewer, r.stage, r.machineNonce = viewer, "machine_challenge", nonce
 	r.webViewer = web
+	r.viewerNativeRelay = nativeRelay
 	if r.host == nil {
 		r.expiration = time.AfterFunc(machineAuthLifetime, viewer.cancel)
 	} else {

@@ -406,6 +406,7 @@ void MiniRtcCall::Network(const char*, size_t, TraversalMode route, const MiniRt
     const std::lock_guard lock(self.mutex_);
     using Path = MiniRtcNetTrafficStats::Path;
     const auto path = stats->selected_path;
+    ++self.counters_.network_sample;
     if (path == Path::Relay) {
         self.counters_.ice_path = IcePath::relay;
         self.counters_.ice_protocol.clear();
@@ -682,6 +683,16 @@ void MiniRtcCall::RequestStats() {
     if (!connected_) return;
     const std::lock_guard lock(mutex_);
     events_->Push({StreamEventType::stats, {}, {}, counters_});
+}
+
+IcePath MiniRtcCall::SelectedIcePath() const {
+    const std::lock_guard lock(mutex_);
+    return counters_.ice_path;
+}
+
+MiniRtcCall::AudioReceiver MiniRtcCall::TakeAudioReceiver() {
+    const std::lock_guard lock(audio_mutex_);
+    return std::exchange(audio_receiver_, {});
 }
 
 bool MiniRtcCall::SendInput(const InputPacket& packet) {

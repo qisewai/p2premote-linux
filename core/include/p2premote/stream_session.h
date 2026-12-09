@@ -23,6 +23,7 @@ struct TunnelRuleSnapshot;
 enum class StreamState { idle, waiting, approval, negotiating, streaming, reconnecting, stopped };
 enum class StreamFrameRate { fps30 = 30, fps60 = 60 };
 enum class StreamInputMode { view_only, desktop };
+enum class RelayState { unavailable, direct, relay, switching };
 
 struct StreamAudioOptions {
     bool speaker_enabled{true};
@@ -72,6 +73,8 @@ public:
     void SetVideoBitratePreset(VideoBitratePreset preset);
     void SetMediaSettings(MediaSettings settings);
     MediaState CurrentMediaState() const;
+    RelayState CurrentRelayState() const noexcept;
+    void ToggleRelay();
     void SetAudioOptions(StreamAudioOptions options);
     StreamAudioOptions AudioOptions() const noexcept;
     void Stop(std::wstring status);
@@ -146,6 +149,9 @@ private:
     void UpdateVideoSettings();
     void UpdateConsoleOptions();
     void ApplyAudioOptions();
+    void BindTunnel();
+    void CommitRelay();
+    void ReportRelayFailure();
     void ProcessPluginActions();
 
     struct Impl;

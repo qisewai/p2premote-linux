@@ -104,5 +104,5 @@ func (h *hub) enterWeb(c *client, first message) (*room, error) {
 		first.Type != "join_machine_browser" || !validMachineNumber(first.Payload) {
 		return nil, errMachineUnavailable
 	}
-	return h.requestMachine(c, first.Payload, true, true)
+	return h.requestMachine(c, first.Payload, true, true, false)
 }

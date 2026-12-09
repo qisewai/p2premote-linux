@@ -421,8 +421,12 @@ int CheckLanVideo(bool check_native_raster = false) {
         ? "LAN media connected but no video frame was decoded" : "LAN signaling did not establish the media connection");
 }
 
-int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = false, bool browser_host = false) {
+enum class RelayTest { none, switch_paths, fallback };
+
+int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = false, bool browser_host = false,
+    RelayTest relay_test = RelayTest::none) {
     constexpr auto machine_code = "MachineLoopback2026";
+    const bool live_relay = relay_test != RelayTest::none;
     ConnectionOptions options;
     struct TestIdentity {
         std::filesystem::path path;
@@ -445,7 +449,7 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
         options.machine_identity = identity.path;
         options.machine_code = machine_code;
         options.relay_only = relay_only;
-        options.auto_control = browser_host;
+        options.auto_control = browser_host || live_relay;
     }
     const auto monitor = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO monitor_info{sizeof(monitor_info)};
@@ -460,7 +464,7 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
 
     StreamSession host(true, options);
     const std::array settings{
-        MediaSettings{30'000'000, 60, VideoColor::standard},
+        MediaSettings{30'000'000, 60, VideoColor::standard, live_relay},
         MediaSettings{19'000'000, 30, VideoColor::standard},
         MediaSettings{8'000'000, 60, VideoColor::standard}
     };
@@ -513,10 +517,13 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
     viewer.SetMediaSettings(settings.front());
     viewer.Start(nullptr, surface);
     viewer.SetAudioOptions({.speaker_enabled = false});
-    const auto deadline = Clock::now() + 15s;
+    auto deadline = Clock::now() + 15s;
     auto next_status = Clock::now();
     std::size_t current{};
     std::uint64_t presented_before{};
+    constexpr std::array relay_targets{RelayState::relay, RelayState::direct, RelayState::relay};
+    std::size_t switched{};
+    bool switch_pending{};
     while (Clock::now() < deadline) {
         if (host.Event() && WaitForSingleObject(host.Event(), 0) == WAIT_OBJECT_0) host.ProcessEvents();
         if (viewer.Event() && WaitForSingleObject(viewer.Event(), 0) == WAIT_OBJECT_0) viewer.ProcessEvents();
@@ -530,7 +537,36 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
         }
         const auto media = viewer.CurrentMediaState();
         const auto stats = viewer.Statistics();
-        if (media.applied == settings[current] && stats.presented > presented_before) {
+        if (current == settings.size()) {
+            const auto path = viewer.CurrentRelayState();
+            if (!switch_pending && (path == RelayState::direct || path == RelayState::relay) && path != relay_targets[switched]) {
+                presented_before = stats.presented;
+                viewer.ToggleRelay();
+                switch_pending = true;
+            } else if (switch_pending && relay_test == RelayTest::fallback && path == RelayState::direct) {
+                if (!viewer.InputReady() || media.applied != settings.back()) {
+                    throw std::runtime_error("A rejected TURN path disturbed the primary connection");
+                }
+                std::puts("Unable to establish TURN, kept the original direct connection and media settings");
+                return 0;
+            } else if (switch_pending && path == relay_targets[switched] && stats.presented > presented_before) {
+                if (relay_test == RelayTest::fallback) throw std::runtime_error("Expected TURN allocations to fail");
+                if (!viewer.InputReady() || media.applied != settings.back()) {
+                    throw std::runtime_error("Native path switch did not preserve controls or video settings");
+                }
+                std::printf("Native switch %zu confirmed %s with a presented frame\n", switched + 1,
+                    path == RelayState::relay ? "TURN" : "direct");
+                if (++switched == relay_targets.size()) return 0;
+                switch_pending = false;
+                deadline = Clock::now() + 23s;
+            }
+        } else if (media.applied && stats.presented > presented_before) {
+            auto expected = settings[current];
+            expected.automatic = false;
+            if (media.applied != expected) {
+                std::this_thread::sleep_for(2ms);
+                continue;
+            }
             if (relay_only && stats.ice_path != IcePath::relay) {
                 std::this_thread::sleep_for(2ms);
                 continue;
@@ -543,9 +579,13 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
             std::printf("Negotiated %ux%u at %u fps with %.1f Mbps cap\n",
                 stats.width, stats.height, static_cast<unsigned>(settings[current].fps),
                 settings[current].bitrate / 1'000'000.0);
-            if (++current == settings.size()) return 0;
-            presented_before = stats.presented;
-            viewer.SetMediaSettings(settings[current]);
+            if (++current == settings.size()) {
+                if (!live_relay) return 0;
+                deadline = Clock::now() + 23s;
+            } else {
+                presented_before = stats.presented;
+                viewer.SetMediaSettings(settings[current]);
+            }
         }
         std::this_thread::sleep_for(2ms);
     }
@@ -557,6 +597,12 @@ int CheckMediaSettings(std::wstring_view machine_server = {}, bool relay_only = 
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && (std::string_view(argv[1]) == "--machine-live-relay" ||
+            std::string_view(argv[1]) == "--machine-live-relay-fallback")) {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            const auto test = std::string_view(argv[1]) == "--machine-live-relay" ? RelayTest::switch_paths : RelayTest::fallback;
+            return CheckMediaSettings(winrt::to_hstring(argv[2]), false, false, test);
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--machine-browser-host") {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
             return CheckMediaSettings(winrt::to_hstring(argv[2]), false, true);

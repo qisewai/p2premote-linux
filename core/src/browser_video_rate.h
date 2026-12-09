@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 
 namespace p2premote {
 
@@ -35,7 +36,8 @@ public:
         ClearPressure();
     }
 
-    void Update(const BrowserVideoFeedback& sample, std::uint64_t now, std::optional<std::uint64_t> sent_bytes) {
+    void Update(const BrowserVideoFeedback& sample, std::uint64_t now, std::optional<std::uint64_t> sent_bytes,
+        std::uint64_t feedback_gap_ms = 750) {
         if (!Active() || sample.sequence <= sequence_) return;
         const bool known_path = sample.path != BrowserVideoPath::unknown;
         if ((sequence_ && sample.path_generation != path_generation_) ||
@@ -43,7 +45,7 @@ public:
             ResetLink(now);
         }
         if (known_path) path_ = sample.path;
-        if (now - last_feedback_ > 750) ClearPressure();
+        if (now - last_feedback_ > feedback_gap_ms) ClearPressure();
         sequence_ = sample.sequence;
         path_generation_ = sample.path_generation;
         last_feedback_ = now;
@@ -119,6 +121,55 @@ private:
     std::uint64_t last_feedback_{}, next_cut_{}, pressure_since_{};
     std::uint16_t rtt_base_{BrowserVideoFeedback::unavailable}, jitter_base_{BrowserVideoFeedback::unavailable};
     unsigned bad_samples_{}, severe_samples_{};
+};
+
+// Native peers report transport statistics about once per second. The viewer
+// selects a tier and negotiates that ceiling through the native media request.
+class NativeVideoRate {
+public:
+    void Configure(const MediaSettings& settings, std::uint64_t now) {
+        if (!settings.automatic) *this = {};
+        else if (rate_.Cap() != static_cast<int>(settings.bitrate)) {
+            *this = {};
+            rate_.Start(static_cast<int>(settings.bitrate), now);
+        }
+    }
+
+    void FramePresented(double wait_ms, std::uint64_t now) {
+        frame_wait_ms_ = wait_ms;
+        frame_wait_at_ = now;
+    }
+
+    void Update(std::uint64_t now, BrowserVideoPath path, std::optional<double> rtt_ms,
+        std::optional<double> loss) {
+        if (!rate_.Active()) return;
+        const auto wait_ms = now - frame_wait_at_ <= 500 ? frame_wait_ms_ : -1.0;
+        rate_.Update({++sequence_, 0, Sample(rtt_ms.value_or(-1)), Sample(wait_ms),
+            Sample(loss.value_or(-1), 1000), 0, path}, now, std::nullopt, 1'850);
+    }
+
+    void ResetLink(std::uint64_t now) {
+        rate_.ResetLink(now);
+        frame_wait_ms_ = -1;
+    }
+
+    MediaSettings Request(MediaSettings settings) const {
+        if (settings.automatic && rate_.Active()) settings.bitrate = static_cast<std::uint32_t>(rate_.Target());
+        settings.automatic = false;
+        return settings;
+    }
+
+private:
+    static std::uint16_t Sample(double value, int scale = 1) {
+        constexpr auto missing = BrowserVideoFeedback::unavailable;
+        if (!std::isfinite(value) || value < 0) return missing;
+        return static_cast<std::uint16_t>(std::lround(std::min(value * scale, static_cast<double>(missing - 1))));
+    }
+
+    BrowserVideoRate rate_;
+    std::uint32_t sequence_{};
+    double frame_wait_ms_{-1};
+    std::uint64_t frame_wait_at_{};
 };
 
 } // namespace p2premote

@@ -40,7 +40,10 @@ void Write(const DataWriter& writer, std::stop_token stop, const std::string& ki
     object.SetNamedValue(L"type", JsonValue::CreateStringValue(winrt::to_hstring(kind)));
     object.SetNamedValue(L"payload", JsonValue::CreateStringValue(winrt::to_hstring(payload)));
     if (observers) object.SetNamedValue(L"observers", JsonValue::CreateBooleanValue(true));
-    if (relay_switch) object.SetNamedValue(L"relay_switch", JsonValue::CreateBooleanValue(true));
+    if (relay_switch) {
+        object.SetNamedValue(L"native_relay_switch", JsonValue::CreateBooleanValue(true));
+        if (kind == "listen_machine_web") object.SetNamedValue(L"relay_switch", JsonValue::CreateBooleanValue(true));
+    }
     writer.WriteString(object.Stringify());
     Await(writer.StoreAsync(), stop);
 }
