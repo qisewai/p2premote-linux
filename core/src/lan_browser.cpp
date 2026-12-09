@@ -114,6 +114,7 @@ std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::st
         else if (request.path == "/lan-auth.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_auth_js), authority);
         else if (request.path == "/nacl-1.0.3.min.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_tweetnacl_js), authority);
         else if (request.path == "/clipboard-sync.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_clipboard_js), authority);
+        else if (request.path == "/file-clipboard.js") Reply(socket, tls, "200 OK", "text/javascript; charset=utf-8", Asset(lan_file_clipboard_js), authority);
         else Reply(socket, tls, "404 Not Found", "text/plain", {}, authority);
         if (tls) tls->Shutdown();
         return {};

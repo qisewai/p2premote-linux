@@ -5,7 +5,8 @@ const clipboardHandshakeTimeoutMs = 6000;
 const pasteInputTimeoutMs = 500;
 const copyArmTimeoutMs = 400;
 const copyResultTimeoutMs = 2500;
-const clipboardCopyHint = "文字已收到，可在剪贴板面板点「复制到本机」。";
+const clipboardDockHideDelayMs = 350;
+const clipboardCopyHint = "文字已收到，可在左侧剪贴板点「复制到本机」。";
 const clipboardEncoder = new TextEncoder();
 const clipboardDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const clipboardPluginId = clipboardEncoder.encode("clipboard-sync");
@@ -15,30 +16,63 @@ function fitsClipboardText(text) {
         clipboardEncoder.encode(text).length <= clipboardTextLimit;
 }
 
-// The native plugin protocol uses an eight-byte header followed by ID, type and payload.
-function clipboardPacket(type, payload) {
+function encodePluginPacket(id, type, payload = "") {
+    const idBytes = id instanceof Uint8Array ? id : clipboardEncoder.encode(id);
     const tag = clipboardEncoder.encode(type);
-    const body = clipboardEncoder.encode(payload);
-    const bytes = new Uint8Array(8 + clipboardPluginId.length + tag.length + body.length);
-    bytes.set([1, clipboardPluginId.length, tag.length]);
-    new DataView(bytes.buffer).setUint32(4, body.length, true);
-    bytes.set(clipboardPluginId, 8);
-    bytes.set(tag, 8 + clipboardPluginId.length);
-    bytes.set(body, 8 + clipboardPluginId.length + tag.length);
+    const body = payload instanceof Uint8Array ? payload
+        : payload instanceof ArrayBuffer ? new Uint8Array(payload)
+        : clipboardEncoder.encode(String(payload));
+    const total = 8 + idBytes.length + tag.length + body.byteLength;
+    if (total > pluginFrameLimit) return null;
+    const bytes = new Uint8Array(total);
+    bytes.set([1, idBytes.length, tag.length]);
+    new DataView(bytes.buffer).setUint32(4, body.byteLength, true);
+    bytes.set(idBytes, 8);
+    bytes.set(tag, 8 + idBytes.length);
+    bytes.set(body, 8 + idBytes.length + tag.length);
     return bytes.buffer;
 }
 
-function readClipboardPacket(data) {
+function decodePluginPacket(data) {
     if (!(data instanceof ArrayBuffer) || data.byteLength < 8 || data.byteLength > pluginFrameLimit) return;
     const bytes = new Uint8Array(data);
     const typeStart = 8 + bytes[1];
     const bodyStart = typeStart + bytes[2];
-    if (bytes[0] !== 1 || bytes[1] !== clipboardPluginId.length || bytes[2] < 1 || bytes[2] > 32 || bytes[3] !== 0 ||
-        bodyStart + new DataView(data).getUint32(4, true) !== bytes.length ||
-        !clipboardPluginId.every((byte, index) => bytes[8 + index] === byte)) return;
+    if (bytes[0] !== 1 || !bytes[1] || bytes[1] > 32 || bytes[2] < 1 || bytes[2] > 32 || bytes[3] !== 0 ||
+        bodyStart + new DataView(data).getUint32(4, true) !== bytes.length) return;
     try {
-        return { type: clipboardDecoder.decode(bytes.subarray(typeStart, bodyStart)),
-            payload: clipboardDecoder.decode(bytes.subarray(bodyStart)) };
+        return {
+            id: clipboardDecoder.decode(bytes.subarray(8, typeStart)),
+            type: clipboardDecoder.decode(bytes.subarray(typeStart, bodyStart)),
+            payloadBytes: bytes.subarray(bodyStart),
+        };
+    } catch { return; }
+}
+
+function extractClipboardFiles(dataTransfer) {
+    const files = [];
+    if (dataTransfer?.items) {
+        for (const item of dataTransfer.items) {
+            if (item.kind !== "file") continue;
+            const file = item.getAsFile?.();
+            if (file) files.push(file);
+        }
+    } else if (dataTransfer?.files?.length) {
+        files.push(...dataTransfer.files);
+    }
+    return files;
+}
+
+// The native plugin protocol uses an eight-byte header followed by ID, type and payload.
+function clipboardPacket(type, payload) {
+    return encodePluginPacket(clipboardPluginId, type, payload);
+}
+
+function readClipboardPacket(data) {
+    const packet = decodePluginPacket(data);
+    if (!packet || packet.id !== "clipboard-sync") return;
+    try {
+        return { type: packet.type, payload: clipboardDecoder.decode(packet.payloadBytes) };
     } catch { return; }
 }
 
@@ -50,8 +84,23 @@ class LanClipboard {
         this.sendShortcut = sendShortcut;
         this.controls = new Set();
         this.sequence = 0;
+        this.fileClipboard = null;
+        this.emptyCopyTimer = null;
         this.listeners = new AbortController();
         const options = { signal: this.listeners.signal };
+        this.dock = document.querySelector("#file-clipboard-dock");
+        this.dockPanel = document.querySelector("#file-clipboard-controls");
+        this.toggleButton = document.querySelector("#file-clip-toggle");
+        this.dockCount = document.querySelector("#file-clip-count");
+        this.dockDot = document.querySelector("#clip-dock-dot");
+        this.dockBadge = document.querySelector("#clip-dock-badge");
+        this.tabsWrap = document.querySelector("#clip-tabs");
+        this.filesTab = document.querySelector("#clip-tab-files");
+        this.textTab = document.querySelector("#clip-tab-text");
+        this.filesTabCount = document.querySelector("#file-clip-tab-count");
+        this.textTabDot = document.querySelector("#text-clip-tab-dot");
+        this.filesPane = document.querySelector("#file-clipboard-pane");
+        this.charCount = document.querySelector("#clipboard-char-count");
         this.panel = document.querySelector("#clipboard-controls");
         this.text = document.querySelector("#clipboard-text");
         this.sendButton = document.querySelector("#clipboard-send");
@@ -59,7 +108,16 @@ class LanClipboard {
         this.copyButton = document.querySelector("#clipboard-copy");
         this.status = document.querySelector("#clipboard-status");
         this.notice = document.querySelector("#clipboard-notice");
-        this.panel.hidden = false;
+        this.hideTimer = null;
+        this.activeTab = "text";
+        this.pendingTextHint = false;
+        this.unavailable = false;
+        if (this.filesTab) this.filesTab.hidden = true;
+        if (this.filesPane) this.filesPane.hidden = true;
+        if (this.tabsWrap) this.tabsWrap.hidden = true;
+        if (this.dock) this.dock.hidden = false;
+        this.bindDockEvents(options);
+        this.setActiveTab("text");
         this.status.textContent = "正在连接剪贴板插件…";
         this.updateButtons();
 
@@ -71,11 +129,32 @@ class LanClipboard {
         this.copyButton.addEventListener("click", () => this.copyLocal(this.text.value), options);
         this.text.addEventListener("input", () => this.updateButtons(), options);
         input.addEventListener("paste", event => {
-            if (!event.isTrusted || !this.ready) return;
+            if (!event.isTrusted || !(this.ready || this.fileClipboard?.ready)) return;
             event.preventDefault();
             const attempt = this.localPaste;
             if (attempt?.handled) return;
-            const text = event.clipboardData?.getData("text/plain");
+            const pastedFiles = extractClipboardFiles(event.clipboardData);
+            const text = event.clipboardData?.getData("text/plain") ?? "";
+            const html = event.clipboardData?.getData("text/html") ?? "";
+            if (pastedFiles.length && this.fileClipboard?.ready && (!text || !html)) {
+                this.finishLocalPaste(attempt);
+                this.focusRead = undefined;
+                this.fileClipboard.offerFromPaste(pastedFiles, () => {
+                    this.pasteConfirmed = true;
+                    this.flushPaste();
+                });
+                return;
+            }
+            const normalized = text.replace(/\r\n/g, "\n");
+            const unchangedAgainstBaseline = this.lastSyncedText !== undefined && normalized === this.lastSyncedText;
+            if ((!text || unchangedAgainstBaseline) &&
+                (this.fileClipboard?.hasExplicitLocalOffer() || this.fileClipboard?.hasRemoteOffer())) {
+                this.finishLocalPaste(attempt);
+                this.focusRead = undefined;
+                this.pasteConfirmed = true;
+                this.flushPaste();
+                return;
+            }
             if (attempt) attempt.sawPasteEvent = true;
             if (text || !attempt?.reading) this.acceptLocalPaste(attempt, text);
         }, options);
@@ -102,12 +181,205 @@ class LanClipboard {
             if (channel === this.channel) this.receive(event.data);
         }, options);
         channel.addEventListener("open", () => {
-            if (channel === this.channel) this.probe();
+            if (channel === this.channel) {
+                this.probe();
+                this.fileClipboard?.onChannelChange();
+            }
         }, options);
         channel.addEventListener("close", () => {
             if (channel === this.channel && (this.receivedHandshake || !this.useControlChannel())) this.close();
         }, options);
         this.send("manual_hello", "1");
+        this.fileClipboard?.onChannelChange();
+    }
+
+    bindDockEvents(options) {
+        if (!this.dock || !this.dockPanel || !this.toggleButton) return;
+        const scheduleHide = () => {
+            clearTimeout(this.hideTimer);
+            if (this.dockPanel.hidden) return;
+            this.hideTimer = setTimeout(() => {
+                const editingText = this.dock.contains(document.activeElement) &&
+                    document.activeElement.matches("textarea, input");
+                if (!this.dock.matches(":hover") && !this.dock.querySelector(":focus-visible") && !editingText) {
+                    this.setDockOpen(false);
+                }
+            }, clipboardDockHideDelayMs);
+        };
+        this.dock.addEventListener("pointerenter", () => {
+            clearTimeout(this.hideTimer);
+            this.hideTimer = null;
+        }, options);
+        this.toggleButton.addEventListener("click", () => this.setDockOpen(this.dockPanel.hidden), options);
+        this.dock.addEventListener("pointerleave", event => {
+            if (event.pointerType !== "touch") scheduleHide();
+        }, options);
+        this.dock.addEventListener("focusout", event => {
+            if (!this.dock.contains(event.relatedTarget)) scheduleHide();
+        }, options);
+        this.dock.addEventListener("keydown", event => {
+            if (event.key !== "Escape" || this.dockPanel.hidden) return;
+            event.preventDefault();
+            this.toggleButton.focus();
+            this.setDockOpen(false);
+        }, options);
+        document.addEventListener("pointerdown", event => {
+            if (!this.dockPanel.hidden && !this.dock.contains(event.target)) this.setDockOpen(false);
+        }, options);
+        this.filesTab?.addEventListener("click", () => this.setActiveTab("files"), options);
+        this.textTab?.addEventListener("click", () => this.setActiveTab("text"), options);
+        this.tabsWrap?.addEventListener("keydown", event => {
+            if (!this.fileClipboard) return;
+            let next;
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+                next = this.activeTab === "files" ? "text" : "files";
+            } else if (event.key === "Home") {
+                next = "files";
+            } else if (event.key === "End") {
+                next = "text";
+            }
+            if (!next) return;
+            event.preventDefault();
+            this.setActiveTab(next);
+            (next === "files" ? this.filesTab : this.textTab)?.focus();
+        }, options);
+    }
+
+    setDockOpen(open) {
+        clearTimeout(this.hideTimer);
+        this.hideTimer = null;
+        if (this.dockPanel) this.dockPanel.hidden = !open;
+        if (this.toggleButton) this.toggleButton.setAttribute("aria-expanded", String(open));
+        if (open && this.activeTab === "text") {
+            this.pendingTextHint = false;
+            this.updateDockSummary();
+        }
+    }
+
+    setActiveTab(tab) {
+        const target = tab === "files" && this.fileClipboard ? "files" : "text";
+        this.activeTab = target;
+        const filesActive = target === "files";
+        if (this.filesTab) {
+            this.filesTab.setAttribute("aria-selected", String(filesActive));
+            this.filesTab.tabIndex = filesActive ? 0 : -1;
+        }
+        if (this.textTab) {
+            this.textTab.setAttribute("aria-selected", String(!filesActive));
+            this.textTab.tabIndex = filesActive ? -1 : 0;
+        }
+        if (this.filesPane) this.filesPane.hidden = !filesActive;
+        if (this.panel) this.panel.hidden = filesActive;
+        if (!filesActive && this.dockPanel && !this.dockPanel.hidden) {
+            this.pendingTextHint = false;
+        }
+        this.updateDockSummary();
+    }
+
+    hintTab(tab) {
+        if (this.dockPanel?.hidden) this.setActiveTab(tab);
+    }
+
+    attachFileClipboard(fileClipboard) {
+        this.fileClipboard = fileClipboard;
+        if (fileClipboard) {
+            fileClipboard.onStateChange = info => this.onFileClipboardStateChange(info);
+            if (this.filesTab) this.filesTab.hidden = false;
+            if (this.tabsWrap) this.tabsWrap.hidden = false;
+            this.setActiveTab("files");
+            if (this.channel?.readyState === "open") {
+                fileClipboard.onChannelChange();
+            }
+        }
+        this.updateDockSummary();
+    }
+
+    onFileClipboardStateChange(info) {
+        if (info?.remoteOfferArrived) this.hintTab("files");
+        this.updateDockSummary();
+    }
+
+    updateDockSummary() {
+        const count = this.fileClipboard?.getRemoteFileCount?.() || 0;
+        const hasLocal = Boolean(this.fileClipboard?.hasLocalOffer?.());
+        if (this.dockCount) {
+            this.dockCount.textContent = count ? String(count) : "";
+            this.dockCount.hidden = !count;
+        }
+        if (this.filesTabCount) {
+            this.filesTabCount.textContent = count ? String(count) : "";
+            this.filesTabCount.hidden = !count;
+        }
+        if (this.textTabDot) {
+            this.textTabDot.hidden = !this.text.value;
+        }
+        if (this.dockDot) {
+            this.dockDot.hidden = count > 0 || !(this.pendingTextHint || hasLocal);
+        }
+        if (this.toggleButton) {
+            this.toggleButton.setAttribute("aria-label", count ? `剪贴板，${count} 个文件` : "剪贴板");
+        }
+        if (this.dockBadge) {
+            let label = "连接中";
+            let tone = "";
+            if (this.fileClipboard) {
+                if (this.ready && this.fileClipboard.ready) {
+                    label = "已就绪";
+                    tone = "ready";
+                } else if (this.ready && !this.fileClipboard.ready) {
+                    label = "文本就绪";
+                    tone = "ready";
+                } else if (!this.ready && this.fileClipboard.ready) {
+                    label = "文件就绪";
+                    tone = "ready";
+                } else if (this.unavailable) {
+                    label = "不可用";
+                    tone = "warn";
+                }
+            } else if (this.ready) {
+                label = "已就绪";
+                tone = "ready";
+            } else if (this.unavailable) {
+                label = "不可用";
+                tone = "warn";
+            }
+            this.dockBadge.textContent = label;
+            if (tone) this.dockBadge.dataset.tone = tone;
+            else delete this.dockBadge.dataset.tone;
+        }
+    }
+
+    finishLocalPaste(attempt) {
+        clearTimeout(this.pasteEventTimer);
+        if (attempt) {
+            attempt.handled = true;
+            attempt.reading = false;
+        }
+        this.localPaste = undefined;
+    }
+
+    sendRaw(pluginId, type, payload, maxBuffered = 512 * 1024) {
+        if (!this.channel || this.channel.readyState !== "open" || this.channel.bufferedAmount > maxBuffered) return false;
+        const frame = encodePluginPacket(pluginId, type, payload);
+        if (!frame) return false;
+        try {
+            this.channel.send(frame);
+            return true;
+        } catch { return false; }
+    }
+
+    showNotice(message) {
+        clearTimeout(this.noticeTimer);
+        this.notice.textContent = message;
+        this.noticeTimer = setTimeout(() => { this.notice.textContent = ""; }, 3500);
+    }
+
+    async refreshBaseline() {
+        if (this.readPermission?.state !== "granted" || !navigator.clipboard?.readText) return;
+        try {
+            const text = await navigator.clipboard.readText();
+            if (fitsClipboardText(text)) this.lastSyncedText = text.replace(/\r\n/g, "\n");
+        } catch {}
     }
 
     useControlChannel() {
@@ -183,7 +455,19 @@ class LanClipboard {
         catch { }
         if (this.focusRead !== read) return;
         this.focusRead = undefined;
+        if (this.fileClipboard?.hasExplicitLocalOffer()) {
+            if (fitsClipboardText(text)) {
+                const normalized = text.replace(/\r\n/g, "\n");
+                if (this.lastSyncedText === undefined || normalized === this.lastSyncedText) {
+                    this.lastSyncedText = normalized;
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
         if (!this.pending && fitsClipboardText(text) && text.replace(/\r\n/g, "\n") !== this.lastSyncedText) {
+            this.fileClipboard?.clearExplicitFlag();
             this.request("write_text", text, { focusSync: true });
         }
     }
@@ -196,7 +480,7 @@ class LanClipboard {
         this.localPaste = attempt;
         this.pasteEventTimer = setTimeout(() => {
             this.localPaste = undefined;
-            if (!attempt.handled) this.report("浏览器未收到粘贴内容。可在控制中心的剪贴板面板重试。", true);
+            if (!attempt.handled) this.report("浏览器未收到粘贴内容。可在左侧剪贴板重试。", true);
         }, pasteInputTimeoutMs);
         if (attempt.reading) this.readLocalPaste(attempt);
     }
@@ -223,11 +507,19 @@ class LanClipboard {
     }
 
     receive(data) {
-        const packet = readClipboardPacket(data);
-        if (!packet) return;
-        const { type, payload } = packet;
+        const raw = decodePluginPacket(data);
+        if (!raw) return;
+        if (raw.id === "file-clipboard") {
+            this.fileClipboard?.receive(raw);
+            return;
+        }
+        if (raw.id !== "clipboard-sync") return;
+        let payload;
+        try { payload = clipboardDecoder.decode(raw.payloadBytes); } catch { return; }
+        const type = raw.type;
         if (type === "manual_ready" && payload === "1") {
             this.receivedHandshake = true;
+            this.unavailable = false;
             const wasReady = this.ready;
             this.ready = true;
             this.status.textContent = this.copySupported ? "在远控画面按 Ctrl+C 或 Ctrl+V 同步纯文本。"
@@ -243,6 +535,7 @@ class LanClipboard {
         }
         if (type === "unavailable") {
             this.receivedHandshake = true;
+            this.unavailable = true;
             const paste = this.pending?.paste;
             this.releasePendingCopy();
             this.ready = false;
@@ -270,6 +563,22 @@ class LanClipboard {
                    clipboardEncoder.encode(value).length <= clipboardTextLimit && !value.includes("\0")) {
             this.finish();
             if (!value) {
+                if (this.fileClipboard?.hadRecentRemoteOffer(1500)) return;
+                if (this.fileClipboard?.ready) {
+                    clearTimeout(this.emptyCopyTimer);
+                    this.fileClipboard.armRemoteOfferWait(() => {
+                        clearTimeout(this.emptyCopyTimer);
+                        this.emptyCopyTimer = null;
+                    });
+                    this.emptyCopyTimer = setTimeout(() => {
+                        this.emptyCopyTimer = null;
+                        this.fileClipboard?.disarmRemoteOfferWait();
+                        if (!this.fileClipboard?.hadRecentRemoteOffer(1500)) {
+                            this.report("被控端没有复制可同步的纯文本。", true);
+                        }
+                    }, 180);
+                    return;
+                }
                 this.report("被控端没有复制可同步的纯文本。", true);
                 return;
             }
@@ -280,10 +589,17 @@ class LanClipboard {
             }
             this.text.value = value;
             this.updateButtons();
-            if (request.focusLost) this.report(clipboardCopyHint, true);
-            else this.copyLocal(value, true);
+            if (request.focusLost) {
+                this.pendingTextHint = true;
+                this.hintTab("text");
+                this.updateDockSummary();
+                this.report(clipboardCopyHint, true);
+            } else {
+                this.copyLocal(value, true);
+            }
         } else if (type === "text_written" && request.type === "write_text" && !value) {
             this.finish();
+            this.fileClipboard?.clearExplicitFlag();
             this.lastSyncedText = request.text.replace(/\r\n/g, "\n");
             if (request.focusSync) return;
             this.status.textContent = "已写入被控端剪贴板。";
@@ -291,6 +607,7 @@ class LanClipboard {
             this.flushPaste();
         } else if (type === "text_result" && request.type === "read_text" && clipboardEncoder.encode(value).length <= clipboardTextLimit) {
             this.finish();
+            this.setActiveTab("text");
             this.text.value = value;
             this.updateButtons();
             this.text.focus();
@@ -331,7 +648,8 @@ class LanClipboard {
         }
         const shortcut = down && event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey;
         const paste = shortcut && event.code === "KeyV";
-        if (paste && event.isTrusted && this.ready) {
+        const anyReady = this.ready || this.fileClipboard?.ready;
+        if (paste && event.isTrusted && anyReady) {
             const copy = this.pending?.type === "watch_copy" ? this.pending : undefined;
             if (copy?.focusLost) this.finish();
             else if (copy || this.localWrite?.fromRemote) {
@@ -353,7 +671,7 @@ class LanClipboard {
             }
         }
         if (paste) {
-            if (!this.ready) {
+            if (!anyReady) {
                 if (!event.repeat) this.report(this.status.textContent, true);
                 return false;
             }
@@ -388,7 +706,14 @@ class LanClipboard {
         const copied = (!fromRemote || document.activeElement === this.input) && await this.writeLocalText(value);
         if (this.localWrite !== write) return;
         this.localWrite = undefined;
-        if (copied && fromRemote) this.lastSyncedText = value.replace(/\r\n/g, "\n");
+        if (copied) {
+            if (fromRemote) this.lastSyncedText = value.replace(/\r\n/g, "\n");
+            this.pendingTextHint = false;
+        } else if (fromRemote) {
+            this.pendingTextHint = true;
+            this.hintTab("text");
+        }
+        this.updateDockSummary();
         const failure = fromRemote ? clipboardCopyHint : "浏览器未能写入剪贴板，可以选中文字后按 Ctrl+C。";
         this.report(copied ? "已复制到本机剪贴板。" : failure, true);
     }
@@ -444,19 +769,40 @@ class LanClipboard {
     updateButtons() {
         this.readButton.disabled = this.sendButton.disabled = !this.ready || (!!this.pending && !this.pending.focusSync);
         this.copyButton.disabled = !this.text.value;
+        if (this.charCount) {
+            const value = this.text.value;
+            const len = value.length;
+            const bytes = len ? clipboardEncoder.encode(value).length : 0;
+            if (!len) {
+                this.charCount.textContent = "0 字符";
+                delete this.charCount.dataset.tone;
+            } else if (len > clipboardTextLimit || bytes > clipboardTextLimit || value.includes("\0")) {
+                this.charCount.textContent = `${len} 字符 · 超出 60 KiB`;
+                this.charCount.dataset.tone = "warn";
+            } else if (bytes >= 1024) {
+                this.charCount.textContent = `${len} 字符 · ${(bytes / 1024).toFixed(1)} KiB`;
+                delete this.charCount.dataset.tone;
+            } else {
+                this.charCount.textContent = `${len} 字符`;
+                delete this.charCount.dataset.tone;
+            }
+        }
+        this.updateDockSummary();
     }
 
     report(message, paste) {
         this.status.textContent = message;
-        if (!paste) return;
-        clearTimeout(this.noticeTimer);
-        this.notice.textContent = message;
-        this.noticeTimer = setTimeout(() => { this.notice.textContent = ""; }, 3500);
+        if (paste) this.showNotice(message);
     }
 
     close() {
         this.listeners.abort();
         this.ready = false;
+        this.unavailable = false;
+        this.pendingTextHint = false;
+        this.fileClipboard = null;
+        clearTimeout(this.emptyCopyTimer);
+        this.emptyCopyTimer = null;
         this.localWrite = undefined;
         this.lastSyncedText = undefined;
         this.resetKeys();
@@ -464,8 +810,17 @@ class LanClipboard {
         this.finish();
         clearInterval(this.hello);
         clearTimeout(this.noticeTimer);
+        clearTimeout(this.hideTimer);
+        this.hideTimer = null;
         this.notice.textContent = this.status.textContent = "";
-        this.panel.open = false;
-        this.panel.hidden = true;
+        if (this.dockBadge) {
+            this.dockBadge.textContent = "";
+            delete this.dockBadge.dataset.tone;
+        }
+        if (this.dock) {
+            this.setDockOpen(false);
+            this.dock.hidden = true;
+        }
+        if (this.panel) this.panel.hidden = true;
     }
 }

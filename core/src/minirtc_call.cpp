@@ -528,7 +528,8 @@ void MiniRtcCall::ReceiveBrowserClipboard(std::string_view frame, bool on_contro
     const auto packet = DecodePluginPacket(frame);
     if (!packet || !BrowserClipboardPacket(*packet, true)) return;
     // The browser changes lanes only during negotiation, before any text requests.
-    if (on_control && packet->type == "manual_hello" && packet->payload == "1") {
+    if (on_control && ((packet->id == "clipboard-sync" && packet->type == "manual_hello" && packet->payload == "1") ||
+            (packet->id == "file-clipboard" && packet->type == "hello" && packet->payload == "2"))) {
         browser_clipboard_on_control_.store(true);
     }
     if (browser_clipboard_on_control_.load() != on_control) return;

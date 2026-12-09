@@ -620,6 +620,9 @@ int TestFileClipboard(const std::filesystem::path& root) {
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
     }
     Check(IsClipboardFormatAvailable(format), "The OLE file clipboard was not published");
+    const auto published = receiver_log.WaitForType(plugin, "published");
+    Check(published && *published == std::string_view("\x01\x00\x00\x00", 4),
+        "File clipboard did not emit the offer published confirmation");
     const auto notices = receiver.TakeActions();
     Check(notices.size() == 2 && notices[0].kind == PluginAction::Kind::notice && notices[1].kind == PluginAction::Kind::notice &&
         notices[0].notice.text.starts_with(L"被控端文件剪贴板：剪贴板只有虚拟文件") &&

@@ -29,6 +29,7 @@ func registerAccountWeb(mux *http.ServeMux) {
 		"局域网主控", "公网主控",
 		`<script src="/viewer.js" defer></script>`, `<meta name="p2premote-account" content="1">
     <script src="/clipboard-sync.js" defer></script>
+    <script src="/file-clipboard.js" defer></script>
     <script src="`+viewerURL+`" data-revision="`+machineViewerVersion+`" defer></script>
     <script src="/web-account.js" defer></script>`,
 	).Replace(head) + string(form) + tail
@@ -46,7 +47,7 @@ func registerAccountWeb(mux *http.ServeMux) {
 	viewer := serve("text/javascript; charset=utf-8", string(machineViewerJS))
 	mux.HandleFunc("GET "+viewerURL, viewer)
 	mux.HandleFunc("GET /viewer.js", viewer)
-	for _, asset := range []string{"clipboard-sync.js", "web-account.js", "viewer.css"} {
+	for _, asset := range []string{"clipboard-sync.js", "file-clipboard.js", "web-account.js", "viewer.css"} {
 		content, _ := machineWeb.ReadFile(machineWebDir + asset)
 		contentType := "text/javascript; charset=utf-8"
 		if strings.HasSuffix(asset, ".css") {

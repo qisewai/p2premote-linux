@@ -129,7 +129,10 @@ function sendInput(kind, value = 0, x = 0, y = 0) {
 function stop(session, reason) {
     if (!session || active !== session) return;
     sendInput(input.reset);
+    session.fileClipboard?.close();
+    session.fileClipboard = undefined;
     session.clipboard?.close();
+    session.clipboard = undefined;
     resetLanFiles(session);
     session.code = "";
     session.save = undefined;
@@ -806,6 +809,8 @@ function applyRelay(session, id) {
     session.browserReportedRtt = undefined;
     clearTimeout(session.mediaPending?.timer);
     session.mediaPending = undefined;
+    session.fileClipboard?.close();
+    session.fileClipboard = undefined;
     session.clipboard?.close();
     session.clipboard = undefined;
     if (relay.plugin) bindClipboard(session, relay.plugin);
@@ -1175,14 +1180,26 @@ async function receiveSignal(session, message) {
 }
 
 function bindClipboard(session, channel) {
-    if (!serviceHosted || session.viewOnly || session.clipboard) return;
-    session.clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
+    if (!serviceHosted || session.viewOnly || session.clipboard || typeof LanClipboard !== "function") return;
+    const clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
         if (active !== session || session.control?.readyState !== "open") return;
         if (!controlHeld) sendInput(input.keyDown, keys.ControlLeft);
         sendInput(input.keyDown, keys[key]);
         sendInput(input.keyUp, keys[key]);
         if (!controlHeld) sendInput(input.keyUp, keys.ControlLeft);
     });
+    session.clipboard = clipboard;
+    if (typeof LanFileClipboard === "function") {
+        session.fileClipboard = new LanFileClipboard({
+            workspace,
+            sendPacket: (type, payload) => clipboard.sendRaw("file-clipboard", type, payload),
+            getChannel: () => clipboard.channel,
+            showNotice: msg => clipboard.showNotice(msg),
+            getLocalBaselineText: () => clipboard.lastSyncedText,
+            refreshLocalBaseline: () => clipboard.refreshBaseline(),
+        });
+        clipboard.attachFileClipboard(session.fileClipboard);
+    }
 }
 
 function bindControl(session, channel, peer) {

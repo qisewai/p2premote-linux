@@ -145,6 +145,14 @@ clipboard.on_error(function(code)
     if code == "transfer_timeout" or code == "clipboard_changed" or code == "cache_unavailable" or code == "mount_unavailable" then stop_incoming(true) end
 end)
 
+if clipboard.on_published then
+    clipboard.on_published(function(id)
+        if ready and id == remote_offer then
+            channel.send("published", string.pack(ID, id))
+        end
+    end)
+end
+
 local function send_read()
     local job = incoming
     job.retry = nil
@@ -335,6 +343,9 @@ channel.on_message(function(kind, payload)
         if published then
             stop_incoming(true)
             remote_offer = manifest.id
+            if not clipboard.on_published then
+                channel.send("published", string.pack(ID, manifest.id))
+            end
         else
             report(issue or "manifest_invalid")
         end

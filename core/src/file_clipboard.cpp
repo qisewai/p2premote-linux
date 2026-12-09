@@ -168,6 +168,7 @@ struct FileClipboard::State {
     bool started{};
     bool available{};
     std::uint32_t active{};
+    std::uint32_t published{};
     std::uint32_t next_read{};
     std::shared_ptr<const Offer> pending;
     std::optional<Range> range;
@@ -436,6 +437,7 @@ bool FileClipboard::Publish(std::uint32_t offer, std::span<const ClipboardFile> 
     const std::lock_guard lock(state_->mutex);
     if (!state_->available) return false;
     state_->active = offer;
+    state_->published = 0;
     state_->error = {};
     state_->pending = command;
     SetEvent(state_->response.get());
@@ -447,6 +449,7 @@ void FileClipboard::Clear(std::uint32_t offer) {
     const std::lock_guard lock(state_->mutex);
     if (!state_->active || (offer && state_->active != offer)) return;
     state_->active = 0;
+    state_->published = 0;
     state_->pending.reset();
     SetEvent(state_->response.get());
     SetEvent(state_->changed.get());
@@ -455,6 +458,11 @@ void FileClipboard::Clear(std::uint32_t offer) {
 std::string_view FileClipboard::TakeError() {
     const std::lock_guard lock(state_->mutex);
     return std::exchange(state_->error, std::string_view{});
+}
+
+std::uint32_t FileClipboard::TakePublished() {
+    const std::lock_guard lock(state_->mutex);
+    return std::exchange(state_->published, 0);
 }
 
 std::optional<ClipboardReadRequest> FileClipboard::TakeRequest() {
@@ -529,6 +537,9 @@ void FileClipboard::Run(std::stop_token stop) noexcept {
                     if (FAILED(result)) {
                         state_->active = 0;
                         state_->ReportError(error);
+                    } else if (state_->active == pending->id) {
+                        state_->published = pending->id;
+                        SetEvent(state_->plugin_wake);
                     }
                 }
                 continue;

@@ -15,6 +15,9 @@ inline constexpr unsigned char lan_auth_js[] = {
 inline constexpr unsigned char lan_clipboard_js[] = {
 @lan_clipboard_js@
 };
+inline constexpr unsigned char lan_file_clipboard_js[] = {
+@lan_file_clipboard_js@
+};
 inline constexpr unsigned char lan_tweetnacl_js[] = {
 @lan_tweetnacl_js@
 };

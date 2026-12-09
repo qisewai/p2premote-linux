@@ -1230,6 +1230,17 @@ public:
         Call(callbacks_.clipboard_error, 1, error);
     }
 
+    void ClipboardPublished(std::uint32_t offer) {
+        if (healthy_ && callbacks_.clipboard_published != LUA_NOREF) {
+            Run([](lua_State* state) {
+                lua_rawgeti(state, LUA_REGISTRYINDEX, Self(state).callbacks_.clipboard_published);
+                lua_pushinteger(state, static_cast<lua_Integer>(*static_cast<const std::uint32_t*>(lua_touserdata(state, 1))));
+                lua_call(state, 1, 0);
+                return 0;
+            }, &offer);
+        }
+    }
+
     void ClipboardRead(ClipboardReadRequest request) {
         if (healthy_ && callbacks_.clipboard_read != LUA_NOREF && Run([](lua_State* state) {
             const auto& req = *static_cast<const ClipboardReadRequest*>(lua_touserdata(state, 1));
@@ -3002,6 +3013,9 @@ private:
             {"on_change", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.clipboard_files); return 0; }},
             {"on_read", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.clipboard_read); return 0; }},
             {"on_error", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.clipboard_error); return 0; }},
+#if defined(_WIN32)
+            {"on_published", [](lua_State* l) { Subscribe(l, 1, Self(l).callbacks_.clipboard_published); return 0; }},
+#endif
             {"publish", PublishFiles}, {"clear", ClearPublishedFiles}, {"reply", ReplyToClipboardRead},
             {nullptr, nullptr}
         };
@@ -3127,6 +3141,7 @@ private:
         int clipboard_files{LUA_NOREF};
         int clipboard_read{LUA_NOREF};
         int clipboard_error{LUA_NOREF};
+        int clipboard_published{LUA_NOREF};
         int lock_state{LUA_NOREF};
     } callbacks_;
     std::array<Timer, 32> timers_{};
@@ -3457,6 +3472,11 @@ struct PluginHost::Impl {
                     if (const auto error = runtime.file_clipboard->TakeError(); !error.empty() && runtime.file_clipboard_owner) {
                         runtime.file_clipboard_owner->ClipboardError(error);
                     }
+#if defined(_WIN32)
+                    if (const auto published = runtime.file_clipboard->TakePublished(); published && runtime.file_clipboard_owner) {
+                        runtime.file_clipboard_owner->ClipboardPublished(published);
+                    }
+#endif
                     if (auto request = runtime.file_clipboard->TakeRequest()) {
                         if (runtime.file_clipboard_owner) runtime.file_clipboard_owner->ClipboardRead(*request);
                         else runtime.file_clipboard->Reply(request->id, std::nullopt);

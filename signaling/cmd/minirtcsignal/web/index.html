@@ -184,30 +184,144 @@
                         <a id="lan-download-save" hidden>保存到本机</a>
                     </div>
                 </details>
-                <details id="clipboard-controls" class="panel-card panel-accordion" hidden>
-                    <summary>
-                        <span class="summary-meta">
-                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <rect x="4" y="3.2" width="8" height="10.3" rx="1.4"/>
-                                <path d="M6 3.2V2.3h4v0.9"/>
-                            </svg>
-                            <span>剪贴板</span>
-                        </span>
-                    </summary>
-                    <div class="accordion-body">
-                        <textarea id="clipboard-text" rows="3" aria-label="剪贴板文本"
-                                  placeholder="在此粘贴文本，或读取被控端剪贴板" autocomplete="off" spellcheck="false"></textarea>
-                        <div class="clipboard-actions">
-                            <button id="clipboard-send" type="button" disabled>发送到被控端</button>
-                            <button id="clipboard-read" type="button" disabled>读取被控端</button>
-                            <button id="clipboard-copy" type="button" disabled>复制到本机</button>
-                        </div>
-                        <p id="clipboard-status" class="panel-note" role="status"></p>
-                    </div>
-                </details>
             </section>
         </section>
+        <aside id="file-clipboard-dock" class="file-clip-dock" aria-labelledby="file-clip-title" hidden>
+            <button id="file-clip-toggle" class="file-clip-toggle" type="button" title="剪贴板（文件与文本）"
+                    aria-label="剪贴板" aria-controls="file-clipboard-controls" aria-expanded="false">
+                <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3.2" y="2.8" width="9.6" height="11.2" rx="1.6"/>
+                    <path d="M5.8 2.8v-0.6a1.1 1.1 0 0 1 1.1-1.1h2.2a1.1 1.1 0 0 1 1.1 1.1v0.6"/>
+                    <path d="M5.6 6.8h4.8M5.6 9.6h3.4"/>
+                </svg>
+                <span id="file-clip-count" class="file-clip-count" aria-hidden="true" hidden></span>
+                <span id="clip-dock-dot" class="clip-dock-dot" aria-hidden="true" hidden></span>
+            </button>
+            <section id="file-clipboard-controls" class="file-clip-panel" aria-labelledby="file-clip-title" hidden>
+                <header class="panel-header clip-panel-header">
+                    <div class="clip-title-group">
+                        <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <rect x="3.5" y="3" width="9" height="10.8" rx="1.5"/>
+                            <path d="M6 3v-.7a.9.9 0 0 1 .9-.9h2.2a.9.9 0 0 1 .9.9V3"/>
+                        </svg>
+                        <h2 id="file-clip-title" class="panel-title">剪贴板</h2>
+                    </div>
+                    <span id="clip-dock-badge" class="status-pill" role="status">连接中</span>
+                </header>
+                <div id="clip-tabs" class="segmented clip-tabs" role="tablist" aria-label="剪贴板类型">
+                    <button id="clip-tab-files" class="seg-btn clip-tab" type="button" role="tab"
+                            aria-selected="true" aria-controls="file-clipboard-pane" tabindex="0">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M5.2 2.4h4.3l2.7 2.7v7.1a1 1 0 0 1-1 1H5.2a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1z"/>
+                            <path d="M9.3 2.4v2.9h2.9M2.6 5.2v7.8a1.3 1.3 0 0 0 1.3 1.3h5.4"/>
+                        </svg>
+                        <span>文件</span>
+                        <span id="file-clip-tab-count" class="clip-tab-badge" hidden></span>
+                    </button>
+                    <button id="clip-tab-text" class="seg-btn clip-tab" type="button" role="tab"
+                            aria-selected="false" aria-controls="clipboard-controls" tabindex="-1">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M3 4.2h10M3 8h10M3 11.8h6.4"/>
+                        </svg>
+                        <span>文本</span>
+                        <span id="text-clip-tab-dot" class="clip-tab-dot" aria-hidden="true" hidden></span>
+                    </button>
+                </div>
+                <div id="file-clipboard-pane" class="clip-pane" role="tabpanel" aria-labelledby="clip-tab-files">
+                    <input id="file-clip-input" type="file" multiple hidden>
+                    <input id="file-clip-dir-input" type="file" webkitdirectory multiple hidden>
+                    <div class="file-clip-dropzone">
+                        <div class="file-clip-drop-head">
+                            <span class="file-clip-drop-icon" aria-hidden="true">
+                                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M8 10.5V2.8m0 0L5.2 5.6M8 2.8l2.8 2.8M2.8 11.2v1.3a1 1 0 0 0 1 1h8.4a1 1 0 0 0 1-1v-1.3"/>
+                                </svg>
+                            </span>
+                            <div class="file-clip-drop-copy">
+                                <strong class="file-clip-drop-title">发送到被控端</strong>
+                                <span class="file-clip-drop-hint">拖入画面、Ctrl+V 或点击选择</span>
+                            </div>
+                        </div>
+                        <div class="file-clip-pick-grid">
+                            <button id="file-clip-pick" class="clip-btn primary" type="button" disabled>
+                                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M4.5 2.5h4.4l2.9 2.9v8.1a1 1 0 0 1-1 1h-6.3a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1z"/>
+                                    <path d="M8.8 2.5v3h3"/>
+                                </svg>
+                                <span>选择文件</span>
+                            </button>
+                            <button id="file-clip-pick-dir" class="clip-btn" type="button" disabled>
+                                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M2.2 4.2a1 1 0 0 1 1-1h3.1l1.2 1.4h5.3a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1z"/>
+                                </svg>
+                                <span>选择文件夹</span>
+                            </button>
+                        </div>
+                    </div>
+                    <div id="file-clip-local" class="file-clip-local-bar" hidden>
+                        <div class="file-clip-local-copy">
+                            <p id="file-clip-local-summary" class="file-clip-local-title"></p>
+                            <span class="file-clip-local-hint">在被控端按 Ctrl+V 即可粘贴</span>
+                        </div>
+                        <button id="file-clip-clear" class="mini-action subtle" type="button" hidden>清除</button>
+                    </div>
+                    <div id="file-clip-progress-wrap" class="file-clip-progress-wrap" hidden>
+                        <div class="file-clip-progress-row">
+                            <span id="file-clip-progress-label"></span>
+                            <button id="file-clip-cancel" type="button" class="mini-action" hidden>取消</button>
+                        </div>
+                        <progress id="file-clip-progress" max="100" value="0"></progress>
+                    </div>
+                    <div id="file-clip-remote" class="file-clip-box" hidden>
+                        <div class="file-clip-remote-head">
+                            <span class="file-clip-remote-title">
+                                <span class="live-dot" aria-hidden="true"></span>
+                                <span id="file-clip-remote-summary" class="file-clip-summary"></span>
+                            </span>
+                            <div class="file-clip-remote-actions">
+                                <button id="file-clip-copy-image" type="button" class="mini-action accent" hidden>复制图片</button>
+                                <button id="file-clip-download-all" type="button" class="mini-action" hidden>全部下载</button>
+                            </div>
+                        </div>
+                        <ul id="file-clip-list" class="file-clip-list"></ul>
+                    </div>
+                    <div id="file-clip-empty" class="file-clip-empty">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="M2.5 9.5h3.1l1.2 1.7h2.4l1.2-1.7h3.1"/>
+                            <path d="M3.2 4.2a1.2 1.2 0 0 1 1.2-1.2h7.2a1.2 1.2 0 0 1 1.2 1.2l.8 5.3v2.3a1.2 1.2 0 0 1-1.2 1.2H3.6a1.2 1.2 0 0 1-1.2-1.2V9.5z"/>
+                        </svg>
+                        <span>被控端复制文件或图片后会显示在这里</span>
+                    </div>
+                    <p id="file-clip-status" class="panel-note clip-status-note" role="status"></p>
+                </div>
+                <div id="clipboard-controls" class="clip-pane" role="tabpanel" aria-labelledby="clip-tab-text" hidden>
+                    <div class="text-clip-card">
+                        <div class="text-clip-head">
+                            <label class="section-title" for="clipboard-text">纯文本内容</label>
+                            <span id="clipboard-char-count" class="clip-char-count">0 字符</span>
+                        </div>
+                        <textarea id="clipboard-text" rows="5" aria-label="剪贴板文本"
+                                  placeholder="在此粘贴文本，或点「读取被控端」获取文字" autocomplete="off" spellcheck="false"></textarea>
+                        <div class="text-clip-actions">
+                            <button id="clipboard-send" class="clip-btn primary full" type="button" disabled>发送到被控端</button>
+                            <button id="clipboard-read" class="clip-btn" type="button" disabled>读取被控端</button>
+                            <button id="clipboard-copy" class="clip-btn" type="button" disabled>复制到本机</button>
+                        </div>
+                    </div>
+                    <p id="clipboard-status" class="panel-note clip-status-note" role="status"></p>
+                </div>
+            </section>
+        </aside>
         <p id="clipboard-notice" role="status"></p>
+        <div id="file-drop-overlay" class="file-drop-overlay" hidden aria-hidden="true">
+            <div class="file-drop-card">
+                <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 16V4m0 0-4 4m4-4 4 4M4 16.5v1.8A1.7 1.7 0 0 0 5.7 20h12.6a1.7 1.7 0 0 0 1.7-1.7v-1.8"/>
+                </svg>
+                <strong>松开即可写入被控端文件剪贴板</strong>
+                <span>支持多文件与文件夹 · 写入后在被控端按 Ctrl+V 粘贴</span>
+            </div>
+        </div>
     </main>
 </body>
 </html>

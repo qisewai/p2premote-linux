@@ -41,6 +41,7 @@ public:
     bool Publish(std::uint32_t offer, std::span<const ClipboardFile> files);
     void Clear(std::uint32_t offer = 0);
     std::string_view TakeError();
+    std::uint32_t TakePublished();
     std::optional<ClipboardReadRequest> TakeRequest();
     bool Reply(std::uint32_t id, std::optional<std::string_view> data);
 
