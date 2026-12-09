@@ -186,7 +186,8 @@ LanViewerAuthorization AuthorizeLanViewer(LanTrustHost& trust, LanTlsSocket& soc
     LanTlsFrameReader reader;
     std::string greeting;
     constexpr std::string_view takeover_suffix = "\ntakeover";
-    if (!reader.Wait(socket, greeting, stop, 3000) || greeting.size() > 135 + takeover_suffix.size()) return {};
+    if (!reader.Wait(socket, greeting, stop, 3000) ||
+        greeting.size() > 135 + takeover_suffix.size() + lan_file_trust_flag.size()) return {};
     const auto separator = greeting.find('\n');
     if (separator == std::string::npos) return {};
     const auto mode = std::string_view(greeting).substr(0, separator);
@@ -195,6 +196,8 @@ LanViewerAuthorization AuthorizeLanViewer(LanTrustHost& trust, LanTlsSocket& soc
     auto name = std::string_view(greeting).substr(separator + 1);
     const bool takeover = name.ends_with(takeover_suffix);
     if (takeover) name.remove_suffix(takeover_suffix.size());
+    const bool file_tcp = name.ends_with(lan_file_trust_flag);
+    if (file_tcp) name.remove_suffix(lan_file_trust_flag.size());
     if (occupied && !takeover) return {{}, {}, LanTrustDecision::deny, true};
     const auto owner = trust.Owner();
     const auto code = socket.PairingCode();
@@ -217,7 +220,7 @@ LanViewerAuthorization AuthorizeLanViewer(LanTrustHost& trust, LanTlsSocket& soc
         std::string frame;
         if (!reader.Wait(socket, frame, stop, lan_pair_timeout_ms) || frame != "confirmed") return {};
     }
-    return {peer.id, owner.id, decision};
+    return {.peer_id = peer.id, .owner_id = owner.id, .decision = decision, .file_tcp = file_tcp};
 }
 
 std::string LanTrustHost::Command(std::string_view text, const LanDesktopOwner& caller) {

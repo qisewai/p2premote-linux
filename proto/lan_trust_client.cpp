@@ -112,6 +112,15 @@ bool SendLanFrame(LanTlsSocket& socket, std::string_view text, std::stop_token s
     return socket.Write(frame, stop);
 }
 
+bool SendLanFileBatch(LanTlsSocket& socket, LanFileChannel& channel, std::stop_token stop) {
+    for (std::size_t i = 0; i < lan_file_batch; ++i) {
+        const auto frame = channel.Take();
+        if (frame.empty()) break;
+        if (!SendLanFrame(socket, frame, stop)) return false;
+    }
+    return true;
+}
+
 bool LanTlsFrameReader::Next(LanTlsSocket& socket, std::string& frame) {
     frame.clear();
     for (;;) {
@@ -144,12 +153,13 @@ bool LanTlsFrameReader::Wait(LanTlsSocket& socket, std::string& frame, std::stop
 }
 
 LanTrustClient::LanTrustClient(std::string host, std::uint16_t port, std::string name,
-    std::filesystem::path directory, Notify notify, bool takeover)
-    : notify_(std::move(notify)), worker_([this, host = std::move(host), port, name = std::move(name),
+    std::filesystem::path directory, Notify notify, bool takeover, std::shared_ptr<LanFileChannel> lan_files)
+    : notify_(std::move(notify)), lan_files_(std::move(lan_files)), worker_([this, host = std::move(host), port, name = std::move(name),
           directory = std::move(directory), takeover](std::stop_token stop) {
         try { Run(stop, host, port, name, directory, takeover); }
         catch (const std::exception& error) { if (!stop.stop_requested()) notify_(Event::denied, error.what()); }
         catch (...) { if (!stop.stop_requested()) notify_(Event::denied, "局域网信任连接失败"); }
+        if (lan_files_) lan_files_->Close();
     }) {}
 
 LanTrustClient::~LanTrustClient() = default;
@@ -187,7 +197,7 @@ void LanTrustClient::Run(std::stop_token stop, std::string_view host, std::uint1
     if (peer.empty() || code.empty()) throw std::runtime_error("被控端的局域网身份无效");
     if (!pin.empty() && pin != peer) throw std::runtime_error("被控端身份已更换。请核对设备后清除已保存的身份");
     auto greeting = (pin.empty() ? "verify\n" : "known\n") + LanDeviceName(name);
-    // Keep the first line compatible with hosts that only support the original greeting.
+    if (lan_files_) greeting += lan_file_trust_flag;
     if (takeover) greeting += "\ntakeover";
     if (!SendLanFrame(connection, greeting, stop)) throw std::runtime_error("发送主控设备身份失败");
     if (pin.empty()) notify_(Event::confirm_host, code);
@@ -207,7 +217,7 @@ void LanTrustClient::Run(std::stop_token stop, std::string_view host, std::uint1
         if (frame == "waiting") notify_(Event::waiting, code);
         else if (frame == "busy") throw std::runtime_error("被控端正在处理另一个连接");
         else if (frame == "denied") throw std::runtime_error("被控端未授权本次连接，请在已解锁桌面确认请求");
-        else if (frame == "control" || frame == "view") mode = std::move(frame);
+        else if (frame == "control" || frame == "view" || (lan_files_ && frame == lan_file_trust_control)) mode = std::move(frame);
         else if (!frame.empty()) throw std::runtime_error("无效的局域网信任回复");
         if (!mode.empty() && confirmed) break;
         std::this_thread::sleep_for(15ms);
@@ -217,7 +227,9 @@ void LanTrustClient::Run(std::stop_token stop, std::string_view host, std::uint1
     if (pin.empty() && !WriteLanState(pin_file, peer, false) && ReadLanState(pin_file, 64) != peer) {
         throw std::runtime_error("无法保存被控端设备身份");
     }
-    notify_(Event::accepted, std::move(mode));
+    const bool file_tcp = mode == lan_file_trust_control;
+    if (file_tcp) notify_(Event::accepted_file_tcp, "control");
+    else notify_(Event::accepted, std::move(mode));
 
     while (!stop.stop_requested()) {
         std::deque<std::string> outgoing;
@@ -229,13 +241,18 @@ void LanTrustClient::Run(std::stop_token stop, std::string_view host, std::uint1
             if (!stop.stop_requested()) notify_(Event::lost, "局域网信令发送失败");
             return;
         }
+        if (file_tcp && !SendLanFileBatch(connection, *lan_files_, stop)) {
+            if (!stop.stop_requested()) notify_(Event::lost, "局域网文件连接已断开");
+            return;
+        }
         std::string frame;
         if (!reader.Next(connection, frame)) {
             if (!stop.stop_requested()) notify_(Event::lost, "局域网信令连接已断开");
             return;
         }
-        if (!frame.empty()) notify_(Event::message, std::move(frame));
-        else std::this_thread::sleep_for(15ms);
+        if (frame.empty()) std::this_thread::sleep_for(15ms);
+        else if (!IsLanFileFrame(frame)) notify_(Event::message, std::move(frame));
+        else if (file_tcp && frame.size() <= plugin_frame_limit) notify_(Event::file_frame, std::move(frame));
     }
     std::string goodbye;
     {

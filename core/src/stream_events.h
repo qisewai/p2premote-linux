@@ -18,6 +18,8 @@
 
 namespace p2premote {
 
+class LanFileChannel;
+
 struct RtcCounters {
     std::uint64_t received{};
     std::uint64_t decoded{};
@@ -37,7 +39,7 @@ struct RtcCounters {
 
 enum class StreamEventType {
     signal, signal_lost, media_lost, error, connected, stats, input_ready, input, cursor, minirtc_signal,
-    video_settings, audio_settings, media_settings
+    video_settings, audio_settings, media_settings, lan_file_transfer
 };
 
 struct StreamEvent {
@@ -48,6 +50,7 @@ struct StreamEvent {
     InputPacket input{};
     bool retryable{};
     std::optional<MediaMessage> media;
+    std::shared_ptr<LanFileChannel> lan_files;
 };
 
 class StreamEvents {

@@ -286,6 +286,20 @@ LanTlsContext LanTlsContext::Device(const std::filesystem::path& directory) {
     return result;
 }
 
+LanTlsContext LanTlsContext::AccessCode(bool server) {
+    LanTlsContext result;
+    result.context_ = Context();
+    if (server) {
+        const auto identity = IssueIdentity();
+        if (SSL_CTX_use_certificate(result.context_.get(), identity.certificate.get()) != 1 ||
+            SSL_CTX_use_PrivateKey(result.context_.get(), identity.key.get()) != 1) {
+            throw std::runtime_error("Could not configure LAN access-code TLS");
+        }
+    }
+    // The access-code exchange authenticates the server certificate.
+    return result;
+}
+
 LanTlsContext LanTlsContext::Browser(const std::filesystem::path& directory, std::span<const std::string> addresses) {
     const auto issuer = OpenIdentity(directory, true);
     const auto leaf = IssueIdentity(false, "P2P Remote LAN HTTPS");
@@ -345,6 +359,14 @@ bool LanTlsSocket::Handshake(bool server, std::stop_token stop) {
     return false;
 }
 
+LanTlsSocket::AcceptStatus LanTlsSocket::AcceptStep() {
+    ERR_clear_error();
+    const auto result = SSL_accept(ssl_);
+    if (result == 1) return AcceptStatus::established;
+    const auto error = SSL_get_error(ssl_, result);
+    return error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE ? AcceptStatus::pending : AcceptStatus::failed;
+}
+
 std::string LanTlsSocket::PeerId() const {
     const Certificate peer(SSL_get1_peer_certificate(ssl_), X509_free);
     if (!peer) return {};
@@ -352,6 +374,14 @@ std::string LanTlsSocket::PeerId() const {
     if (!key || X509_verify(peer.get(), key) != 1 || X509_cmp_current_time(X509_get0_notBefore(peer.get())) >= 0 ||
         X509_cmp_current_time(X509_get0_notAfter(peer.get())) <= 0) return {};
     return KeyId(key);
+}
+
+std::string LanTlsSocket::ServerCertificateDigest(bool server) const {
+    const auto* certificate = server ? SSL_get_certificate(ssl_) : SSL_get0_peer_certificate(ssl_);
+    unsigned char digest[32]{};
+    unsigned length{};
+    if (!certificate || X509_digest(certificate, EVP_sha256(), digest, &length) != 1 || length != sizeof(digest)) return {};
+    return Hex(digest, sizeof(digest));
 }
 
 std::string LanTlsSocket::PairingCode() const {

@@ -30,10 +30,11 @@ public:
     static bool Available(const ConnectionOptions& options);
     MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const ConnectionOptions& options,
         bool allow_input, unsigned frame_rate, ID3D11Device* device, std::shared_ptr<PluginOverlays> overlays = {},
-        bool diagnostics = false, bool browser = false);
+        bool diagnostics = false, bool browser = false, std::shared_ptr<LanFileChannel> lan_files = {});
     ~MiniRtcCall();
 
     void ReceiveSignal(const std::string& payload);
+    void ReceiveLanFile(std::string_view frame);
     static bool IsSessionSignal(const std::string& payload);
     void Submit(const Nv12Frame& frame, std::int64_t capture_qpc = 0);
     bool PauseVideo();
@@ -87,6 +88,7 @@ private:
 
     const bool host_, allow_input_, diagnostics_, browser_;
     const std::shared_ptr<StreamEvents> events_;
+    const std::shared_ptr<LanFileChannel> lan_files_;
     winrt::com_ptr<ID3D11Device> device_;
     const native_minirtc::Api* api_{};
     PeerPtr* peer_{};

@@ -8,6 +8,7 @@
 namespace p2premote {
 
 inline constexpr std::size_t plugin_frame_limit = 64 * 1024;
+inline constexpr char plugin_frame_version = 1;
 
 struct PluginPacket {
     std::string_view id;

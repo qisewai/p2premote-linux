@@ -153,14 +153,22 @@ void CheckTrustedTakeover() {
     const auto port = ntohs(address.sin_port);
     std::atomic_int started{};
     std::atomic_int ended{};
+    const auto file = EncodePluginPacket({"file-transfer", "up_data", std::string(57344, '\xff')}).value();
+    std::shared_ptr<LanFileChannel> host_files;
+    std::atomic_bool file_received{};
     LanSignalServer server("Takeover test", port, "", {
-        [] { return true; },
-        [&](const std::string&, bool control) {
+        .allow_control = [] { return true; },
+        .on_client_authed = [&](const std::string&, bool control, std::shared_ptr<LanFileChannel> lan_files) {
             Check(control && ended.load() == started.load());
+            if (started == 1) host_files = std::move(lan_files);
             ++started;
         },
-        {},
-        [&](const std::string&) { ++ended; },
+        .on_minirtc = {},
+        .on_ended = [&](const std::string&) { ++ended; },
+        .on_lan_file = [&](std::string_view frame) {
+            Check(frame == file);
+            file_received = true;
+        },
     }, 0, true, std::move(trust));
     Check(server.Start());
 
@@ -197,12 +205,19 @@ void CheckTrustedTakeover() {
     Check(wait_for([&] { return first_accepted && started == 1; }));
 
     std::atomic_bool second_accepted{};
+    std::atomic_bool file_echoed{};
+    auto second_files = std::make_shared<LanFileChannel>();
     LanTrustClient second("127.0.0.1", port, "Second viewer", directory.path / "second",
         [&](LanTrustClient::Event event, std::string payload) {
-            if (event == LanTrustClient::Event::accepted && payload == "control") second_accepted = true;
-        }, true);
+            if (event == LanTrustClient::Event::accepted_file_tcp && payload == "control") second_accepted = true;
+            if (event == LanTrustClient::Event::file_frame) file_echoed = payload == file;
+        }, true, second_files);
     approve(second, true, "once");
     Check(wait_for([&] { return first_ended && second_accepted && ended == 1 && started == 2; }));
+    Check(host_files != nullptr);
+    server.SetMediaConnected(true);
+    Check(second_files->Send(file) && host_files->Send(file));
+    Check(wait_for([&] { return file_received && file_echoed; }));
 
     // Reuse the first viewer's saved trust and require no new approval.
     std::atomic_bool trusted_accepted{};
@@ -211,6 +226,7 @@ void CheckTrustedTakeover() {
             if (event == LanTrustClient::Event::accepted && payload == "control") trusted_accepted = true;
         }, true);
     Check(wait_for([&] { return trusted_accepted && ended == 2 && started == 3; }));
+    Check(!host_files->Send(file));
     Check(!host->Command("list", owner).starts_with("ok\npair\t"));
     server.Stop();
 }

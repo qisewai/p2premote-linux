@@ -68,11 +68,11 @@ public:
     std::uint64_t PeerGeneration() const noexcept { return peer_generation_.load(); }
 
 private:
-    void OnClientAuthed(const std::string& peer_ip, bool control);
+    void OnClientAuthed(const std::string& peer_ip, bool control, std::shared_ptr<LanFileChannel> lan_files);
     void OnMiniRtcSignal(const std::string& payload);
     void OnClientEnded(const std::string& reason);
 
-    bool StartPeer(TurnMode turn, bool control, bool browser = false);
+    bool StartPeer(TurnMode turn, bool control, bool browser = false, std::shared_ptr<LanFileChannel> lan_files = {});
     std::string_view RemotePeerId() const noexcept;
     void StopPeer();
     void PublishState(std::string_view state);
@@ -97,6 +97,7 @@ private:
     DesktopAccess desktop_access_;
 
     std::mutex clipboard_mutex_;
+    std::shared_ptr<LanFileChannel> lan_files_;
     std::unique_ptr<ClipboardBridge> clipboard_;
     std::mutex tunnel_mutex_;
     std::unique_ptr<p2premote::TcpTunnelEndpoint> tunnel_;

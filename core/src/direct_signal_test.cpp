@@ -347,26 +347,45 @@ int main() {
             "expired code must fail LAN authentication")) return 1;
     }
 
-    // 3. Test valid mutual HMAC handshake + MiniRTC signal relay + clean end.
+    // 3. Test mutual HMAC authentication, file frames and media signaling on the same connection.
+    std::shared_ptr<LanFileChannel> closed_file_queue;
     {
         auto viewer_events = std::make_shared<StreamEvents>();
         DirectSignalClient client(viewer_events, L"127.0.0.1", tcp_port, code, false, device_id);
         const auto req = WaitForEvent(*host_events, "request", StreamEventType::signal, 5000);
-        if (!Check(req.has_value(), "server did not emit request for valid viewer")) return 1;
+        if (!Check(req && req->lan_files, "server did not offer TLS file transfer for the authenticated native viewer")) return 1;
 
         server.Send("accept", "control");
         // The two events can arrive in a single batch.
         bool authenticated{}, identified{};
+        std::shared_ptr<LanFileChannel> viewer_files;
         const auto deadline = GetTickCount64() + 5000;
         while ((!authenticated || !identified) && GetTickCount64() < deadline) {
             WaitForSingleObject(viewer_events->Ready(), 50);
             for (const auto& event : viewer_events->Drain()) {
                 if (event.type != StreamEventType::signal) continue;
-                if (event.name == "accepted") authenticated = event.payload == "control";
+                if (event.name == "accepted") {
+                    authenticated = event.payload == "control";
+                    viewer_files = event.lan_files;
+                }
                 if (event.name == "lan_identity") identified = event.payload == device_id;
             }
         }
         if (!Check(authenticated && identified, "viewer verified the device ID and accepted the 64-character code")) return 1;
+        if (!Check(viewer_files != nullptr, "control session did not negotiate TLS file transfer")) return 1;
+
+        std::string chunk(57344, '\0');
+        for (std::size_t i = 0; i < chunk.size(); ++i) chunk[i] = static_cast<char>(i % 256);
+        const auto upload = EncodePluginPacket({"file-transfer", "up_data", chunk}).value();
+        const auto download = EncodePluginPacket({"file-transfer", "dn_data", chunk}).value();
+        const auto other_plugin = EncodePluginPacket({"clipboard-sync", "hello", "test"}).value();
+        if (!Check(viewer_files->Send(other_plugin) && viewer_files->Send(upload) && req->lan_files->Send(download),
+            "failed to queue TLS frames")) return 1;
+        const auto received_upload = WaitForEvent(*host_events, "", StreamEventType::lan_file_transfer);
+        const auto received_download = WaitForEvent(*viewer_events, "", StreamEventType::lan_file_transfer);
+        if (!Check(received_upload && received_upload->payload == upload, "host only received the binary file frame") ||
+            !Check(received_download && received_download->payload == download, "viewer received the binary file frame")) return 1;
+        closed_file_queue = viewer_files;
 
         client.Send("minirtc", R"({"type":"join_transmission","user_id":"viewer","transmission_id":"host"})");
         const auto joined = WaitForEvent(*host_events, "minirtc");
@@ -402,6 +421,8 @@ int main() {
     // Server should detect viewer disconnect and emit ended.
     if (!Check(WaitForEvent(*host_events, "ended", StreamEventType::signal, 5000).has_value(),
             "server did not emit ended after viewer disconnect")) return 1;
+    if (!Check(!closed_file_queue->Send(EncodePluginPacket({"file-transfer", "hello", "1"}).value()),
+            "disconnected viewer accepted a queued file frame")) return 1;
 
     if (!TestTakeover() || !TestBrowserTrust()) return 1;
     std::puts("PASS direct_signal_test");

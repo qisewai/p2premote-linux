@@ -13,6 +13,8 @@
 #include <thread>
 #include <utility>
 
+namespace p2premote { class LanFileChannel; }
+
 namespace p2premote::linux_host {
 
 inline constexpr std::uint16_t kDefaultLanPort = 27887;
@@ -30,9 +32,10 @@ class LanSignalServer final {
 public:
     struct Callbacks {
         std::function<bool()> allow_control;
-        std::function<void(const std::string& peer_ip, bool control)> on_client_authed;
+        std::function<void(const std::string& peer_ip, bool control, std::shared_ptr<LanFileChannel>)> on_client_authed;
         std::function<void(const std::string& minirtc_payload)> on_minirtc;
         std::function<void(const std::string& reason)> on_ended;
+        std::function<void(std::string_view)> on_lan_file;
     };
 
     LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,

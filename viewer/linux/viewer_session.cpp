@@ -2,6 +2,7 @@
 #include "viewer_session.h"
 #include <p2premote/lan_device.h>
 #include <p2premote/machine_auth.h>
+#include <p2premote/lan_file_channel.h>
 #include "audio.h"
 
 #include "minirtc_desktop_video.h"
@@ -115,6 +116,9 @@ std::uint64_t monotonicMilliseconds() {
 ViewerSession::ViewerSession() : api_(P2PRemoteMiniRtcApi(p2premote::native_minirtc::abi_version)),
     overlay_(std::make_shared<p2premote::PluginOverlays>()) {
     socket_.setReadBufferSize(max_frame_bytes + frame_prefix_bytes);
+    socket_.setProtocol(QSsl::TlsV1_2OrLater);
+    // The connection-code proof binds the server's certificate to the session.
+    socket_.setPeerVerifyMode(QSslSocket::VerifyNone);
     connect(&socket_, &QTcpSocket::readyRead, this, [this] { receiveFrames(); });
     connect(&socket_, &QTcpSocket::errorOccurred, this, [this](QAbstractSocket::SocketError error) {
         if (state_ != State::idle && state_ != State::reconnecting && error != QAbstractSocket::RemoteHostClosedError) {
@@ -186,6 +190,8 @@ ViewerSession::ViewerSession() : api_(P2PRemoteMiniRtcApi(p2premote::native_mini
     });
     plugin_timer_.setInterval(50);
     connect(&plugin_timer_, &QTimer::timeout, this, [this] { processPluginActions(); });
+    lan_file_timer_.setInterval(15);
+    connect(&lan_file_timer_, &QTimer::timeout, this, [this] { flushLanFiles(); });
 }
 
 ViewerSession::~ViewerSession() {
@@ -275,10 +281,15 @@ void ViewerSession::openWithKey(const QString& host, quint16 port, const QByteAr
     }
     using Client = p2premote::LanTrustClient;
     try {
+        auto files = std::make_shared<p2premote::LanFileChannel>();
         trusted_lan_ = std::make_unique<Client>(host.toStdString(), port, QSysInfo::machineHostName().toStdString(),
-            lanViewerIdentityDirectory(), [this, generation = generation_](Client::Event event, std::string text) {
-                QMetaObject::invokeMethod(this, [this, generation, event, text = std::move(text)] {
+            lanViewerIdentityDirectory(), [this, generation = generation_, files](Client::Event event, std::string text) {
+                QMetaObject::invokeMethod(this, [this, generation, event, text = std::move(text), files] {
                     if (generation != generation_) return;
+                    if (event == Client::Event::file_frame) {
+                        if (lan_files_ && plugins_ && p2premote::IsFileTransferFrame(text)) plugins_->Receive(text);
+                        return;
+                    }
                     const auto status = QString::fromStdString(text);
                     switch (event) {
                     case Client::Event::confirm_host:
@@ -291,6 +302,9 @@ void ViewerSession::openWithKey(const QString& host, quint16 port, const QByteAr
                             ? QStringLiteral("请让被控端确认连接。核对数字 %1。").arg(status)
                             : QStringLiteral("请核对两端的配对数字，并在被控端确认。"));
                         break;
+                    case Client::Event::accepted_file_tcp:
+                        lan_files_ = files;
+                        [[fallthrough]];
                     case Client::Event::accepted:
                         lan_pairing_code_.clear();
                         accept(status);
@@ -303,9 +317,10 @@ void ViewerSession::openWithKey(const QString& host, quint16 port, const QByteAr
                     }
                     case Client::Event::denied: stop(status); break;
                     case Client::Event::lost: recover(status); break;
+                    case Client::Event::file_frame: break;
                     }
                 }, Qt::QueuedConnection);
-            }, !reconnecting);
+            }, !reconnecting, files);
     } catch (const std::exception& error) {
         stop(QString::fromUtf8(error.what()));
     }
@@ -387,6 +402,10 @@ void ViewerSession::clearReconnect() {
 
 void ViewerSession::teardownTransport() {
     ++generation_;
+    lan_file_timer_.stop();
+    if (lan_files_) lan_files_->Close();
+    lan_files_.reset();
+    lan_tls_requested_ = false;
     trusted_lan_.reset();
     lan_pairing_code_.clear();
     tunnel_recv_generation_.store(0, std::memory_order_release);
@@ -534,12 +553,29 @@ bool ViewerSession::sendFrame(const QJsonObject& message) {
             web_socket_.bytesToWrite() > max_frame_bytes) return false;
         return web_socket_.sendTextMessage(QString::fromUtf8(json)) == json.size();
     }
+    return sendLanFrame(json);
+}
+
+bool ViewerSession::sendLanFrame(const QByteArray& body) {
     if (socket_.state() != QAbstractSocket::ConnectedState ||
-        json.size() > max_frame_bytes || socket_.bytesToWrite() > max_frame_bytes) return false;
+        body.size() > max_frame_bytes || socket_.bytesToWrite() + socket_.encryptedBytesToWrite() > max_frame_bytes)
+        return false;
     QByteArray packet(frame_prefix_bytes, Qt::Uninitialized);
-    qToBigEndian(static_cast<quint32>(json.size()), packet.data());
-    packet.append(json);
+    qToBigEndian(static_cast<quint32>(body.size()), packet.data());
+    packet.append(body);
     return socket_.write(packet) == packet.size();
+}
+
+void ViewerSession::flushLanFiles() {
+    for (std::size_t i = 0; i < p2premote::lan_file_batch; ++i) {
+        if (socket_.bytesToWrite() + socket_.encryptedBytesToWrite() > max_frame_bytes) return;
+        const auto frame = lan_files_->Take();
+        if (frame.empty()) return;
+        if (!sendLanFrame(QByteArray::fromStdString(frame))) {
+            recover(QStringLiteral("局域网文件连接已断开。"));
+            return;
+        }
+    }
 }
 
 void ViewerSession::receiveFrames() {
@@ -552,8 +588,14 @@ void ViewerSession::receiveFrames() {
         }
         const auto packet_size = frame_prefix_bytes + size;
         if (incoming_.size() < packet_size) return;
-        const auto document = QJsonDocument::fromJson(incoming_.mid(frame_prefix_bytes, size));
+        const auto frame = incoming_.mid(frame_prefix_bytes, size);
         incoming_.remove(0, packet_size);
+        const std::string_view bytes(frame.constData(), frame.size());
+        if (socket_.isEncrypted() && p2premote::IsLanFileFrame(bytes)) {
+            if (lan_files_ && plugins_ && p2premote::IsFileTransferFrame(bytes)) plugins_->Receive(bytes);
+            continue;
+        }
+        const auto document = QJsonDocument::fromJson(frame);
         if (!document.isObject()) {
             stop(QStringLiteral("收到无效的信令消息。"));
             return;
@@ -563,6 +605,15 @@ void ViewerSession::receiveFrames() {
 }
 
 void ViewerSession::handleFrame(const QJsonObject& message) {
+    if (lan_tls_requested_ && state_ == State::challenge && !socket_.isEncrypted()) {
+        const auto type = message.value("type").toString().toStdString();
+        if (type != p2premote::lan_file_tls_upgrade || !incoming_.isEmpty() || socket_.mode() != QSslSocket::UnencryptedMode) {
+            stop(QStringLiteral("局域网 TLS 协商失败。"));
+            return;
+        }
+        socket_.startClientEncryption();
+        return;
+    }
     const auto type = message.value("type").toString();
     const auto payload = message.value("payload").toString();
     if (cloud_ && !cloud_->machine_code.empty() && state_ == State::approval) {
@@ -621,6 +672,22 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
         return;
     }
     if (action == ViewerSignal::challenge) {
+        if (!cloud_ && !lan_tls_requested_ && message.value("file_tls").toBool()) {
+            lan_tls_requested_ = true;
+            if (!sendFrame({{"type", QString::fromLatin1(p2premote::lan_file_tls_upgrade)}})) {
+                stop(QStringLiteral("局域网 TLS 协商失败。"));
+            }
+            return;
+        }
+        std::string tls_digest;
+        if (lan_tls_requested_) {
+            const auto certificate = socket_.peerCertificate();
+            if (certificate.isNull()) {
+                stop(QStringLiteral("局域网 TLS 握手失败。"));
+                return;
+            }
+            tls_digest = certificate.digest(QCryptographicHash::Sha256).toHex().toStdString();
+        }
         const auto host_nonce = message.value("nonce").toString().toLatin1();
         QByteArray random(32, Qt::Uninitialized);
         if (!IsLanNonce(host_nonce.toStdString()) || RAND_bytes(reinterpret_cast<unsigned char*>(random.data()), random.size()) != 1) {
@@ -641,8 +708,9 @@ void ViewerSession::handleFrame(const QJsonObject& message) {
             QByteArray::fromStdString(p2premote::LanHostIdentityProof(host, viewer, pending_lan_id_)));
         const auto role = !reconnect_ && message.value("code_takeover").toBool()
             ? LanProofRole::viewer_takeover : LanProofRole::viewer;
-        const auto proof = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, role)));
-        expected_host_mac_ = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, LanProofRole::host)));
+        const auto proof = authenticationMac(key_, QByteArray::fromStdString(LanProofMessage(host, viewer, role, tls_digest)));
+        expected_host_mac_ = authenticationMac(key_,
+            QByteArray::fromStdString(LanProofMessage(host, viewer, LanProofRole::host, tls_digest)));
         key_.fill('\0');
         key_.clear();
         state_ = State::authentication;
@@ -687,6 +755,7 @@ void ViewerSession::accept(const QString& mode) {
         return;
     }
     control_allowed_ = accepted == SessionMode::control;
+    if (control_allowed_ && socket_.isEncrypted()) lan_files_ = std::make_shared<p2premote::LanFileChannel>();
     state_ = State::negotiation;
     if (statusChanged) statusChanged(QStringLiteral("认证成功，正在协商连接…"));
     timeout_.start(20000);
@@ -836,11 +905,13 @@ void ViewerSession::startStreaming() {
         }
     }
     if (plugin_channel_) {
-        plugins_ = std::make_unique<p2premote::PluginHost>(false, [api = api_, peer = peer_](std::string_view bytes) {
+        plugins_ = std::make_unique<p2premote::PluginHost>(false, [api = api_, peer = peer_, files = lan_files_](std::string_view bytes) {
+            if (files && p2premote::IsFileTransferFrame(bytes)) return files->Send(bytes);
             return api->send_reliable(peer, bytes.data(), bytes.size(), plugin_stream) == 0;
         }, std::filesystem::path{}, p2premote::PluginHost::Notify{}, std::filesystem::path{},
             false, overlay_, diagnostics_);
         plugins_->SetConnected(true);
+        if (lan_files_ && !trusted_lan_) lan_file_timer_.start();
         plugin_timer_.start();
     }
     if (tunnel_channel_ && tunnel_ && peer_) {
@@ -1060,7 +1131,7 @@ void ViewerSession::processData(QByteArray data, const QByteArray& label) {
     } else if (label == plugin_stream && plugins_) {
         const std::string_view frame(data.constData(), data.size());
         const auto packet = p2premote::DecodePluginPacket(frame);
-        if (!packet) return;
+        if (!packet || (lan_files_ && p2premote::IsFileTransferPacket(*packet))) return;
         if (packet->id == p2premote::workspace_protocol_id) {
             if (packet->type == "ready" && packet->payload == "1") plugin_ready_ = true;
         } else if (!diagnostics_ || packet->id == "ai-agent") {

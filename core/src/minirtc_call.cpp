@@ -8,6 +8,7 @@
 #include "qpc.h"
 
 #include <p2premote/plugin_protocol.h>
+#include <p2premote/lan_file_channel.h>
 #include <p2premote/user_bridge_protocol.h>
 #include <p2premote/tunnel_protocol.h>
 #include <winrt/Windows.Data.Json.h>
@@ -211,9 +212,9 @@ bool MiniRtcCall::Available(const ConnectionOptions& options) {
 
 MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const ConnectionOptions& options,
     bool allow_input, unsigned frame_rate, ID3D11Device* device, std::shared_ptr<PluginOverlays> overlays,
-    bool diagnostics, bool browser)
+    bool diagnostics, bool browser, std::shared_ptr<LanFileChannel> lan_files)
     : host_(host), allow_input_(allow_input && !diagnostics), diagnostics_(diagnostics), browser_(browser),
-      events_(std::move(events)),
+      events_(std::move(events)), lan_files_(std::move(lan_files)),
       api_(NativeApi()), ice_(options.ice_servers) {
     device_.copy_from(device);
     if (!api_) throw std::runtime_error("MiniRTC 模块缺失或版本不匹配，请更新程序目录中的 p2premote_minirtc.dll");
@@ -244,13 +245,15 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
     if (allow_input_ || diagnostics_) {
         try {
             const auto send_plugin = [this](std::string_view frame) {
+                if (!connected_.load()) return false;
+                if (lan_files_ && IsFileTransferFrame(frame)) return lan_files_->Send(frame);
                 if (browser_) {
                     const auto packet = DecodePluginPacket(frame);
                     // The user bridge retries failed sends before reading the next packet.
                     if (!packet || !BrowserClipboardPacket(*packet, false)) return true;
                 }
                 const auto* label = browser_clipboard_on_control_.load() ? controls_name : plugin_name;
-                return connected_.load() && api_->send_reliable(peer_, frame.data(), frame.size(), label) == 0;
+                return api_->send_reliable(peer_, frame.data(), frame.size(), label) == 0;
             };
             plugins_ = std::make_unique<PluginHost>(host_, send_plugin,
                 std::filesystem::path{}, [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
@@ -497,7 +500,8 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
     } else if (self.plugins_ && label == plugin_name && self.workspace_running_.load()) {
         const std::string_view frame(data, size);
         const auto packet = DecodePluginPacket(frame);
-        if (!packet || (self.diagnostics_ && packet->id != "ai-agent")) return;
+        if (!packet || (self.diagnostics_ && packet->id != "ai-agent") ||
+            (self.lan_files_ && IsFileTransferPacket(*packet))) return;
         if (packet->id != workspace_protocol_id) {
             if (self.user_plugin_bridge_ && IsUserSessionPlugin(packet->id)) self.user_plugin_bridge_->Receive(frame);
             else self.plugins_->Receive(frame);
@@ -522,6 +526,12 @@ void MiniRtcCall::Data(const char* data, size_t size, const char*, size_t, const
             } catch (...) {}
         }
     }
+}
+
+void MiniRtcCall::ReceiveLanFile(std::string_view frame) {
+    if (!lan_files_ || !plugins_ || !workspace_running_.load() || !IsFileTransferFrame(frame)) return;
+    if (user_plugin_bridge_) user_plugin_bridge_->Receive(frame);
+    else plugins_->Receive(frame);
 }
 
 void MiniRtcCall::ReceiveBrowserClipboard(std::string_view frame, bool on_control) {

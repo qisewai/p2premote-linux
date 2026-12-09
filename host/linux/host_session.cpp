@@ -1,5 +1,6 @@
 #include "port_forward_policy.h"
 #include "host_session.h"
+#include <p2premote/lan_file_channel.h>
 #include "service_support.h"
 
 #include "minirtc_desktop_video.h"
@@ -80,7 +81,13 @@ LinuxHostSession::LinuxHostSession(HostConfig config, std::unique_ptr<DesktopSes
     if (!cloud_) {
         LanSignalServer::Callbacks cb;
         cb.allow_control = [this] { return SupportsControl(); };
-        cb.on_client_authed = [this](const std::string& ip, bool control) { OnClientAuthed(ip, control); };
+        cb.on_client_authed = [this](const std::string& ip, bool control, std::shared_ptr<LanFileChannel> files) {
+            OnClientAuthed(ip, control, std::move(files));
+        };
+        cb.on_lan_file = [this](std::string_view frame) {
+            const std::lock_guard lock(clipboard_mutex_);
+            if (clipboard_ && lan_files_ && ClipboardAllowed()) clipboard_->Receive(frame);
+        };
         cb.on_minirtc = [this](const std::string& payload) { OnMiniRtcSignal(payload); };
         cb.on_ended = [this](const std::string& reason) { OnClientEnded(reason); };
         server_ = std::make_unique<LanSignalServer>(
@@ -110,9 +117,9 @@ LinuxHostSession::~LinuxHostSession() {
     if (desktop_) desktop_->Stop();
 }
 
-void LinuxHostSession::OnClientAuthed(const std::string& peer_ip, bool control) {
+void LinuxHostSession::OnClientAuthed(const std::string& peer_ip, bool control, std::shared_ptr<LanFileChannel> lan_files) {
     std::cout << "[host] viewer authenticated from " << peer_ip << "\n" << std::flush;
-    if (StartPeer(TurnDisabled, control)) PublishState("negotiating");
+    if (StartPeer(TurnDisabled, control, false, std::move(lan_files))) PublishState("negotiating");
     else server_->EndActiveClient("本机正在被远控或无法建立连接");
 }
 
@@ -157,7 +164,7 @@ std::string_view LinuxHostSession::RemotePeerId() const noexcept {
     return browser_peer_.load() ? "viewer-web" : "viewer";
 }
 
-bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser) {
+bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser, std::shared_ptr<LanFileChannel> lan_files) {
     StopPeer();
     const std::lock_guard lock(peer_mutex_);
     if (!api_) return false;
@@ -244,13 +251,15 @@ bool LinuxHostSession::StartPeer(TurnMode turn, bool control, bool browser) {
             };
         }
         const std::lock_guard guard(clipboard_mutex_);
+        lan_files_ = lan_files;
         clipboard_ = CreateClipboardBridge([this] { return ClipboardAllowed(); },
             [this] { return desktop_->UserTarget(desktop_->Target()).value_or(DesktopTarget{}); },
-            [this, browser](std::string_view frame) {
+            [this, browser, lan_files = std::move(lan_files)](std::string_view frame) {
                 if (browser) {
                     const auto packet = DecodePluginPacket(frame);
                     if (!packet || !BrowserClipboardPacket(*packet, false)) return true;
                 }
+                if (lan_files && IsFileTransferFrame(frame)) return ClipboardAllowed() && lan_files->Send(frame);
                 const std::lock_guard lock(peer_mutex_);
                 return peer_ && ClipboardAllowed() && api_->send_reliable(peer_, frame.data(), frame.size(), "plugin") == 0;
             }, [this] {
@@ -287,6 +296,7 @@ void LinuxHostSession::StopPeer() {
     std::unique_ptr<ClipboardBridge> clipboard;
     {
         const std::lock_guard lock(clipboard_mutex_);
+        lan_files_.reset();
         clipboard = std::move(clipboard_);
     }
     clipboard.reset();
@@ -374,6 +384,7 @@ void LinuxHostSession::HandleData(const char* data, std::size_t size, const char
             return;
         }
         const std::lock_guard lock(clipboard_mutex_);
+        if (lan_files_ && packet && IsFileTransferPacket(*packet)) return;
         if (clipboard_) clipboard_->Receive(frame);
         return;
     }

@@ -21,7 +21,7 @@
 #include <QElapsedTimer>
 #include <QObject>
 #include <QSize>
-#include <QTcpSocket>
+#include <QSslSocket>
 #include <QTimer>
 #include <QWebSocket>
 
@@ -125,6 +125,8 @@ private:
     void receiveFrames();
     void handleFrame(const QJsonObject& message);
     bool sendFrame(const QJsonObject& message);
+    bool sendLanFrame(const QByteArray& body);
+    void flushLanFiles();
     bool startPeer();
     void accept(const QString& mode);
     void startStreaming();
@@ -148,7 +150,10 @@ private:
     static void receiveAudio(const char*, size_t, const char*, size_t, const char*, size_t, void*);
     static void reportTraffic(const char*, size_t, TraversalMode, const MiniRtcNetTrafficStats*, const char*, size_t, void*);
 
-    QTcpSocket socket_;
+    QSslSocket socket_;
+    std::shared_ptr<p2premote::LanFileChannel> lan_files_;
+    bool lan_tls_requested_{};
+    QTimer lan_file_timer_;
     std::unique_ptr<p2premote::LanTrustClient> trusted_lan_;
     std::string lan_pairing_code_;
     QWebSocket web_socket_;

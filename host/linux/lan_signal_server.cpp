@@ -1,5 +1,6 @@
 #include <p2premote/session_policy.h>
 #include <p2premote/lan_trust_client.h>
+#include <p2premote/lan_file_channel.h>
 #include <p2premote/machine_auth.h>
 
 #include "desktop_target.h"
@@ -478,6 +479,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     const auto port = port_;
     const auto discovery_port = discovery_port_;
     const auto key = Sha256(lan_access_key_prefix + access_code_);
+    const auto code_tls = !trust_ && callbacks_.on_lan_file ? LanTlsContext::AccessCode(true) : LanTlsContext{};
     const auto instance_id = trust_ ? trust_->Identity().DeviceId() : lan_host_id_.empty() ? RandomHex(8) : lan_host_id_;
 
     int yes = 1;
@@ -520,7 +522,10 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
         std::string ip;
         std::string nonce;
         std::uint64_t deadline;
-        FrameReader reader;
+        FrameReader reader{};
+        std::unique_ptr<LanTlsSocket> tls{};
+        LanTlsFrameReader tls_reader{};
+        std::string tls_digest{};
     };
     struct TrustedAdmission {
         FdGuard socket;
@@ -534,6 +539,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     FrameReader reader;
     std::unique_ptr<LanTlsSocket> client_tls;
     LanTlsFrameReader tls_reader;
+    std::shared_ptr<LanFileChannel> lan_files;
     LanViewerAuthorization authorization;
     std::uint64_t check_owner_at{};
     std::uint64_t media_deadline = 0;
@@ -542,6 +548,8 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     std::jthread admission_worker;
 
     auto close_client = [&](std::string reason) {
+        if (lan_files) lan_files->Close();
+        lan_files.reset();
         client_tls.reset();
         tls_reader = {};
         authorization = {};
@@ -558,6 +566,12 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
         if (!client_tls) return SendTyped(client_fd.Get(), type, payload);
         return SendLanFrame(*client_tls, "{\"type\":\"" + JsonEscape(type) + "\",\"payload\":\"" +
             JsonEscape(payload) + "\"}", stop);
+    };
+
+    auto challenge = [&](std::string_view nonce) {
+        return "{\"type\":\"challenge\",\"nonce\":\"" + std::string(nonce) +
+            "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"host_id\":\"" + lan_host_id_ +
+            "\",\"version\":1,\"code_takeover\":true" + (code_tls ? ",\"file_tls\":true}" : "}");
     };
 
     auto accept_trusted = [&](FdGuard incoming, std::string ip) {
@@ -600,20 +614,22 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                         send_client("ended", reason);
                         close_client(reason);
                     }
-                    if (SendLanFrame(*candidate.tls, control ? "control" : "view", stop)) {
+                    const bool file_tcp = control && grant.file_tcp && callbacks_.on_lan_file;
+                    if (SendLanFrame(*candidate.tls, file_tcp ? lan_file_trust_control : control ? "control" : "view", stop)) {
                         failures.erase(candidate.ip);
                         client_fd = std::move(candidate.socket);
                         client_tls = std::move(candidate.tls);
+                        if (file_tcp) lan_files = std::make_shared<LanFileChannel>();
                         authorization = std::move(candidate.grant);
                         check_owner_at = 0;
                         media_connected_.store(false, std::memory_order_release);
                         media_deadline = NowMs() + kMediaConnectTimeoutMs;
-                        if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control);
+                        if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control, lan_files);
                     }
                 }
             }
         }
-        if (client_tls && now >= check_owner_at) {
+        if (client_tls && trust_ && now >= check_owner_at) {
             check_owner_at = now + 250;
             if (trust_->Owner().id != authorization.owner_id || (authorization.decision == LanTrustDecision::remember &&
                 !trust_->IsTrusted(authorization.peer_id, authorization.owner_id))) {
@@ -644,6 +660,9 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                     break;
                 }
             }
+        }
+        if (lan_files && !end_client_.load(std::memory_order_acquire) && !SendLanFileBatch(*client_tls, *lan_files, stop)) {
+            close_client("Viewer file connection lost");
         }
 
         pollfd pfds[3]{};
@@ -677,8 +696,21 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             std::vector<std::string> frames;
             if (client_tls) {
                 std::string frame;
-                if (!tls_reader.Next(*client_tls, frame)) close_client("Viewer disconnected");
-                else if (!frame.empty()) frames.push_back(std::move(frame));
+                for (std::size_t i = 0; i < lan_file_batch; ++i) {
+                    if (!tls_reader.Next(*client_tls, frame)) {
+                        close_client("Viewer disconnected");
+                        break;
+                    }
+                    if (frame.empty()) break;
+                    if (IsLanFileFrame(frame)) {
+                        if (lan_files && media_connected_.load(std::memory_order_acquire) &&
+                            !end_client_.load(std::memory_order_acquire) && IsFileTransferFrame(frame))
+                            callbacks_.on_lan_file(frame);
+                    } else {
+                        frames.push_back(std::move(frame));
+                        break;
+                    }
+                }
             } else if (!reader.Pump(client_fd.Get(), frames)) {
                 close_client("Viewer disconnected");
             }
@@ -734,12 +766,9 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                     SendTyped(incoming.Get(), "error", "设备正在处理其他主控连接", 0);
                 } else {
                     auto nonce = RandomHex(32);
-                    const std::string challenge = "{\"type\":\"challenge\",\"nonce\":\"" + nonce +
-                        "\",\"host_name\":\"" + JsonEscape(display_name) + "\",\"host_id\":\"" + lan_host_id_ +
-                        "\",\"version\":1,\"code_takeover\":true}";
-                    if (SendFramedJson(incoming.Get(), challenge, 0)) {
+                    if (SendFramedJson(incoming.Get(), challenge(nonce), 0)) {
                         pending.push_back({std::move(incoming), std::move(ip), std::move(nonce),
-                            NowMs() + kAuthTimeoutMs, {}});
+                            NowMs() + kAuthTimeoutMs});
                     }
                 }
             }
@@ -748,18 +777,44 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
         std::erase_if(pending, [&](PendingClient& candidate) {
             if (NowMs() >= candidate.deadline) return true;
             std::vector<std::string> frames;
-            if (!candidate.reader.Pump(candidate.socket.Get(), frames)) return true;
+            if (candidate.tls) {
+                if (candidate.tls_digest.empty()) {
+                    const auto status = candidate.tls->AcceptStep();
+                    if (status == LanTlsSocket::AcceptStatus::pending) return false;
+                    if (status == LanTlsSocket::AcceptStatus::failed) return true;
+                    candidate.tls_digest = candidate.tls->ServerCertificateDigest(true);
+                    if (candidate.tls_digest.empty() || !SendLanFrame(*candidate.tls, challenge(candidate.nonce), stop)) return true;
+                }
+                std::string frame;
+                if (!candidate.tls_reader.Next(*candidate.tls, frame)) return true;
+                if (!frame.empty()) frames.push_back(std::move(frame));
+            } else if (!candidate.reader.Pump(candidate.socket.Get(), frames)) return true;
             if (frames.empty()) return false;
             const auto& auth = frames.front();
+            const auto type = ExtractJsonString(auth, "type");
+            if (code_tls && !candidate.tls && type == lan_file_tls_upgrade) {
+                if (!SendTyped(candidate.socket.Get(), lan_file_tls_upgrade, {}, 0)) return true;
+                candidate.tls = std::make_unique<LanTlsSocket>(code_tls, candidate.socket.Get());
+                candidate.deadline = NowMs() + 2 * kAuthTimeoutMs;
+                return false;
+            }
+            const auto send = [&](std::string_view json) {
+                return candidate.tls ? SendLanFrame(*candidate.tls, json, stop) :
+                    SendFramedJson(candidate.socket.Get(), json, 0);
+            };
+            const auto error = [&](std::string_view message) {
+                send("{\"type\":\"error\",\"payload\":\"" + JsonEscape(message) + "\"}");
+            };
             const auto viewer_nonce = ExtractJsonString(auth, "nonce");
             const auto viewer_hmac = ExtractJsonString(auth, "hmac");
             const auto matches = [&](LanProofRole role) {
-                return ExtractJsonString(auth, "type") == "auth" && viewer_nonce.size() <= 128 &&
+                return type == "auth" && (candidate.tls ? IsLanNonce(viewer_nonce) : viewer_nonce.size() <= 128) &&
                     VerifyLanProof(candidate.nonce, viewer_nonce, role, viewer_hmac,
-                        [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual);
+                        [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual,
+                        candidate.tls_digest);
             };
             if (LanCodeExpired(code_expires_at_)) {
-                SendTyped(candidate.socket.Get(), "error", "本机连接码已过期", 0);
+                error("本机连接码已过期");
                 return true;
             }
             const bool takeover = matches(LanProofRole::viewer_takeover);
@@ -771,15 +826,16 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                     if (fail.count < kMaxAuthFailures) ++fail.count;
                     fail.expires = failed_at + kLockoutMs;
                 }
-                SendTyped(candidate.socket.Get(), "error", "连接验证码错误", 0);
+                error("连接验证码错误");
                 return true;
             }
             if (client_fd && !takeover) {
-                SendTyped(candidate.socket.Get(), "error", "设备正在被其他主控连接", 0);
+                error("设备正在被其他主控连接");
                 return true;
             }
 
-            const auto host_mac = HmacSha256Hex(key, LanProofMessage(candidate.nonce, viewer_nonce, LanProofRole::host));
+            const auto host_mac = HmacSha256Hex(key,
+                LanProofMessage(candidate.nonce, viewer_nonce, LanProofRole::host, candidate.tls_digest));
             const bool control = callbacks_.allow_control && callbacks_.allow_control();
             const auto mode = control ? "control" : "view";
             auto accept = std::string{"{\"type\":\"accepted\",\"payload\":\""} + mode + "\",\"hmac\":\"" + host_mac + "\"";
@@ -788,16 +844,19 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                     HmacSha256Hex(key, LanHostIdentityProof(candidate.nonce, viewer_nonce, lan_host_id_)) + "\"";
             }
             accept += '}';
-            if (SendFramedJson(candidate.socket.Get(), accept, 0)) {
+            if (send(accept)) {
                 failures.erase(candidate.ip);
                 if (client_fd) {
                     send_client("ended", "另一台主控已接管连接");
                     close_client("另一台主控已接管连接");
                 }
                 client_fd = std::move(candidate.socket);
+                client_tls = std::move(candidate.tls);
+                tls_reader = std::move(candidate.tls_reader);
+                if (client_tls && control) lan_files = std::make_shared<LanFileChannel>();
                 media_connected_.store(false, std::memory_order_release);
                 media_deadline = NowMs() + kMediaConnectTimeoutMs;
-                if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control);
+                if (callbacks_.on_client_authed) callbacks_.on_client_authed(candidate.ip, control, lan_files);
             }
             return true;
         });

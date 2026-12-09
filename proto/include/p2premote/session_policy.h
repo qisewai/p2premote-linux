@@ -114,9 +114,10 @@ constexpr bool IsLanNonce(std::string_view nonce) noexcept {
     });
 }
 
-inline std::string LanProofMessage(std::string_view host_nonce, std::string_view viewer_nonce, LanProofRole role) {
+inline std::string LanProofMessage(std::string_view host_nonce, std::string_view viewer_nonce, LanProofRole role,
+    std::string_view tls_digest = {}) {
     std::string message;
-    message.reserve(host_nonce.size() + viewer_nonce.size() + 8);
+    if (!tls_digest.empty()) message.append("p2premote:lan-code-tls:v1:").append(tls_digest).append(":");
     message.append(host_nonce).append(":").append(viewer_nonce);
     if (role == LanProofRole::host) return message.append(":host");
     return message.append(role == LanProofRole::viewer_takeover ? ":viewer-takeover" : ":viewer");
@@ -124,9 +125,9 @@ inline std::string LanProofMessage(std::string_view host_nonce, std::string_view
 
 template<class Mac, class Equals>
 bool VerifyLanProof(std::string_view host_nonce, std::string_view viewer_nonce, LanProofRole role,
-    std::string_view proof, Mac make_mac, Equals equals) {
+    std::string_view proof, Mac make_mac, Equals equals, std::string_view tls_digest = {}) {
     if (host_nonce.empty() || viewer_nonce.empty() || proof.size() != 64) return false;
-    return equals(proof, make_mac(LanProofMessage(host_nonce, viewer_nonce, role)));
+    return equals(proof, make_mac(LanProofMessage(host_nonce, viewer_nonce, role, tls_digest)));
 }
 
 struct VideoSettings {

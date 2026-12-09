@@ -30,6 +30,7 @@ class LanTlsContext {
 public:
     LanTlsContext() = default;
     static LanTlsContext Device(const std::filesystem::path& directory);
+    static LanTlsContext AccessCode(bool server);
     static LanTlsContext Browser(const std::filesystem::path& directory, std::span<const std::string> addresses);
     const std::string& CertificateAuthority() const noexcept { return ca_pem_; }
     const std::string& DeviceId() const noexcept { return id_; }
@@ -52,7 +53,11 @@ public:
     LanTlsSocket& operator=(const LanTlsSocket&) = delete;
 
     bool Handshake(bool server, std::stop_token stop);
+    // Incremental server handshake for a nonblocking listener.
+    enum class AcceptStatus { pending, established, failed };
+    AcceptStatus AcceptStep();
     std::string PeerId() const;
+    std::string ServerCertificateDigest(bool server) const;
     std::string PairingCode() const;
     // Positive byte count, 0 for closure, -1 for would-block, -2 for an error.
     int Read(char* bytes, int length);

@@ -74,6 +74,7 @@ struct LanViewerAuthorization {
     std::string peer_id, owner_id;
     LanTrustDecision decision{LanTrustDecision::deny};
     bool busy{};
+    bool file_tcp{};
 };
 
 LanViewerAuthorization AuthorizeLanViewer(LanTrustHost& trust, LanTlsSocket& socket,

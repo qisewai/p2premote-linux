@@ -23,7 +23,7 @@ std::optional<std::string> EncodePluginPacket(PluginPacket packet) {
     }
     std::string frame(header_size, '\0');
     frame.reserve(header_size + packet.id.size() + packet.type.size() + packet.payload.size());
-    frame[0] = 1;
+    frame[0] = plugin_frame_version;
     frame[1] = static_cast<char>(packet.id.size());
     frame[2] = static_cast<char>(packet.type.size());
     for (std::size_t byte = 0; byte < 4; ++byte) {
@@ -34,7 +34,7 @@ std::optional<std::string> EncodePluginPacket(PluginPacket packet) {
 }
 
 std::optional<PluginPacket> DecodePluginPacket(std::string_view frame) noexcept {
-    if (frame.size() < header_size || frame.size() > plugin_frame_limit || frame[0] != 1 || frame[3] != 0) {
+    if (frame.size() < header_size || frame.size() > plugin_frame_limit || frame[0] != plugin_frame_version || frame[3] != 0) {
         return std::nullopt;
     }
     const auto id_size = static_cast<unsigned char>(frame[1]);

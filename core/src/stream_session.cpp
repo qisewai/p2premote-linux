@@ -120,6 +120,7 @@ struct ActiveStream {
     std::shared_ptr<StreamEvents> events;
     EXECUTION_STATE previous_execution_state{};
     std::unique_ptr<ISignalTransport> signal;
+    std::shared_ptr<LanFileChannel> lan_files;
     std::string lan_pairing_code;
     std::unique_ptr<MachineHostAuth> machine_auth;
     std::unique_ptr<MachineObservers> observers;
@@ -773,7 +774,8 @@ void StreamSession::Approve(StreamInputMode input) {
         }
     }
     active.rtc = std::make_unique<MiniRtcCall>(true, active.events, impl_->connection, allow_input,
-        impl_->stats.target_fps, active.device.get(), nullptr, false, active.browser_viewer);
+        impl_->stats.target_fps, active.device.get(), nullptr, false, active.browser_viewer,
+        allow_input ? active.lan_files : nullptr);
     active.signal->Send("accept", allow_input ? "control" : "view");
 }
 
@@ -1270,6 +1272,7 @@ void StreamSession::ProcessEvents() {
                 }
                 active.diagnostics = false;
                 active.browser_viewer = event.name == "request_browser";
+                active.lan_files = std::move(event.lan_files);
                 if (active.browser_viewer) active.remote_speaker_enabled = false;
                 impl_->state = StreamState::approval;
                 if (impl_->connection.auto_control) Approve(StreamInputMode::desktop);
@@ -1297,7 +1300,8 @@ void StreamSession::ProcessEvents() {
                 active.device = CreateD3d11Device(true);
                 active.overlays = std::make_shared<PluginOverlays>();
                 active.rtc = std::make_unique<MiniRtcCall>(false, active.events, impl_->connection,
-                    mode == SessionMode::control, 60, active.device.get(), active.overlays);
+                    mode == SessionMode::control, 60, active.device.get(), active.overlays,
+                    false, false, std::move(event.lan_files));
             } else if (signal == ViewerSignal::minirtc) {
                 if (active.relay_id.empty()) active.rtc->ReceiveSignal(event.payload);
             } else {
@@ -1306,6 +1310,9 @@ void StreamSession::ProcessEvents() {
             }
             break;
         }
+        case StreamEventType::lan_file_transfer:
+            if (active.rtc) active.rtc->ReceiveLanFile(event.payload);
+            break;
         case StreamEventType::minirtc_signal:
             if (MiniRtcCall::IsSessionSignal(event.payload)) {
                 active.SendRtcSignal(std::move(event.payload));
