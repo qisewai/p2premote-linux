@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <utility>
 
 namespace p2premote {
 namespace {
@@ -40,8 +41,8 @@ std::string MachineAccessProof(std::string_view number, std::string_view nonce, 
     return std::string(nonce) + '\n' + Base64Url({reinterpret_cast<const char*>(mac.data()), mac.size()});
 }
 
-MachineHostAuth::MachineHostAuth(const std::filesystem::path& directory)
-    : identity_(LanTlsContext::Device(directory)) {}
+MachineHostAuth::MachineHostAuth(const std::filesystem::path& directory, HostConnectionCodeSource source)
+    : identity_(LanTlsContext::Device(directory)), source_(std::move(source)) {}
 
 std::string MachineHostAuth::PublicKey() const {
     return Base64Url(identity_.PublicKeyDer());
@@ -52,7 +53,17 @@ std::string MachineHostAuth::SignChallenge(std::string_view nonce) const {
     return Base64Url(identity_.SignSha256("p2premote:machine-host:v1\n" + std::string(nonce)));
 }
 
-bool MachineHostAuth::Verify(std::string_view number, std::string_view payload, std::string_view code, std::int64_t expires_at) {
+bool MachineHostAuth::Verify(std::string_view number, std::string_view payload, std::string_view static_code, std::int64_t expires_at) {
+    // The primary viewer and every observer must use the same live code.
+    // A missing or expired live code must never reactivate the startup code.
+    if (!source_) return VerifyCode(number, payload, static_code, expires_at);
+    auto current = source_();
+    const bool allowed = ValidMachineCode(current.code) && VerifyCode(number, payload, current.code, current.expires_at);
+    OPENSSL_cleanse(current.code.data(), current.code.size());
+    return allowed;
+}
+
+bool MachineHostAuth::VerifyCode(std::string_view number, std::string_view payload, std::string_view code, std::int64_t expires_at) {
     if (expires_at > 0 && std::chrono::system_clock::now() >= std::chrono::system_clock::time_point{
             std::chrono::seconds(expires_at)}) return false;
     const auto now = std::chrono::steady_clock::now();

@@ -709,7 +709,8 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
                 connection.lan_port, connection.lan_access_code, !impl_->reconnect, connection.expected_lan_id);
         }
     } else if (!connection.machine_code.empty()) {
-        if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(connection.machine_identity);
+        if (impl_->host) active->machine_auth = std::make_unique<MachineHostAuth>(
+            connection.machine_identity, impl_->host_connection_code);
         if (impl_->host && connection.auto_control) {
             active->observers = std::make_unique<MachineObservers>();
         }
@@ -1196,15 +1197,8 @@ void StreamSession::ProcessEvents() {
                 if (event.name == "machine_verify" && active.machine_auth && active.host_registered) {
                     const auto nonce = event.payload.substr(0, event.payload.find('\n'));
                     if (!ValidMachineNonce(nonce)) { Stop(L"公网连接挑战无效"); return; }
-                    if (impl_->host_connection_code) {
-                        auto code = impl_->host_connection_code();
-                        active.machine_verified = ValidMachineCode(code.code) && active.machine_auth->Verify(
-                            impl_->machine_number, event.payload, code.code, code.expires_at);
-                        SecureZeroMemory(code.code.data(), code.code.size());
-                    } else {
-                        active.machine_verified = active.machine_auth->Verify(impl_->machine_number,
-                            event.payload, connection.machine_code, connection.machine_code_expires_at);
-                    }
+                    active.machine_verified = active.machine_auth->Verify(impl_->machine_number,
+                        event.payload, connection.machine_code, connection.machine_code_expires_at);
                     active.signal->Send(active.machine_verified ? "machine_allow" : "machine_deny", nonce);
                     break;
                 }

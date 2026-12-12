@@ -38,7 +38,7 @@ async function checkRemotePaste(page, origin) {
             if (event.code === "KeyV" && event.ctrlKey) event.preventDefault();
         });
         window.deliver = (type, value = "") => {
-            const payload = clipboard.pending ? clipboard.pending.id + "\n" + value : value;
+            const payload = clipboard.pending && type !== "clipboard_changed" ? clipboard.pending.id + "\n" + value : value;
             clipboard.receive(clipboardPacket(type, payload));
         };
         clipboard.receive(clipboardPacket("manual_ready", "1"));
@@ -132,6 +132,54 @@ async function checkRemotePaste(page, origin) {
     });
     assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text", "sidebar text"]);
     assert.equal(await page.evaluate(() => shortcuts.length), beforeMenuCopy + 2, "Send must not trigger a paste");
+    await page.evaluate(() => {
+        navigator.clipboard.writeText = async text => { window.localText = text; };
+        Object.defineProperties(desktop, {videoWidth: {value: 1280}, videoHeight: {value: 720}});
+        desktop.hidden = false;
+        form.hidden = true;
+        active.control = {readyState: "open", send() {}};
+        desktopInput.focus();
+        deliver("clipboard_changed");
+    });
+    assert.equal(await page.evaluate(() => !!active.clipboard.pending), false, "Unsolicited clipboard read");
+    const menuCopy = async () => {
+        await page.locator("#desktop").click();
+        await page.evaluate(() => deliver("clipboard_changed"));
+        assert.equal(await page.evaluate(() => active.clipboard.pending?.type), "read_text");
+    };
+    await menuCopy();
+    await page.evaluate(() => deliver("text_result", "被控端菜单复制"));
+    assert.equal(await page.evaluate(() => localText), "被控端菜单复制");
+    assert.equal(await page.evaluate(() => document.activeElement === desktopInput), true);
+    await page.evaluate(() => deliver("clipboard_changed"));
+    assert.equal(await page.evaluate(() => !!active.clipboard.pending), false, "A click can trigger only one read");
+    await menuCopy();
+    await page.evaluate(() => {
+        const id = active.clipboard.pending.id;
+        desktopInput.blur();
+        desktopInput.focus();
+        active.clipboard.receive(clipboardPacket("text_result", id + "\nstale remote text"));
+    });
+    assert.equal(await page.evaluate(() => localText), "被控端菜单复制", "A late response overwrote local text after blur");
+    const copies = await page.evaluate(() => shortcuts.length);
+    await page.keyboard.press("Control+c");
+    await page.waitForFunction(() => shortcuts.at(-1) === "KeyC");
+    await page.evaluate(() => {
+        deliver("copy_armed");
+        deliver("text_result", "slow remote copy");
+    });
+    assert.equal(await page.evaluate(() => localText), "slow remote copy");
+    assert.deepEqual(await page.evaluate(n => shortcuts.slice(n), copies), ["KeyC"], "Late acknowledgement duplicated Ctrl+C");
+    await page.keyboard.press("Control+c");
+    await page.waitForFunction(n => shortcuts.length === n + 2, copies);
+    await page.evaluate(() => {
+        const id = active.clipboard.pending.id;
+        deliver("clipboard_changed");
+        active.clipboard.receive(clipboardPacket("copy_armed", id + "\n"));
+        deliver("text_result", "input arrived first");
+    });
+    assert.equal(await page.evaluate(() => localText), "input arrived first");
+    assert.deepEqual(await page.evaluate(n => shortcuts.slice(n), copies), ["KeyC", "KeyC"]);
     await page.evaluate(() => active.clipboard.close());
 }
 

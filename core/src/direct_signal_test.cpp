@@ -1,4 +1,5 @@
 #include "direct_signal.h"
+#include "machine_observers.h"
 #include "stream_events.h"
 
 #include <p2premote/lan_trust.h>
@@ -282,6 +283,36 @@ bool TestBrowserTrust() {
 
 } // namespace
 
+static bool CheckObserverCodeRotation(const std::filesystem::path& directory) {
+    struct Signal final : ISignalTransport {
+        std::string reply;
+        void Send(std::string kind, std::string payload) override {
+            if (kind == "observer") reply = std::move(payload);
+        }
+        void EndSession() noexcept override {}
+    } signal;
+    constexpr auto number = "123456789";
+    ConnectionOptions connection;
+    connection.machine_code = "OriginalTestCode";
+    HostConnectionCode current{connection.machine_code};
+    MachineHostAuth auth(directory, [&] { return current; });
+    MachineObservers observers;
+    auto verify = [&](char seed, std::string_view code, std::string_view verdict) {
+        const auto nonce = std::string(42, seed) + "A";
+        signal.reply.clear();
+        observers.Receive(nonce + "\nmachine_verify\n" + MachineAccessProof(number, nonce, code),
+            signal, auth, number, connection, nullptr);
+        return signal.reply == nonce + "\n" + std::string(verdict) + "\n" + nonce;
+    };
+    current = {"ReplacementTestCode", 0};
+    if (!Check(verify('a', connection.machine_code, "machine_deny"), "Observer accepted old connection code") ||
+        !Check(verify('b', current.code, "machine_allow"), "Observer rejected updated connection code")) return false;
+    current.expires_at = 1;
+    if (!Check(verify('c', current.code, "machine_deny"), "Observer accepted expired connection code")) return false;
+    current = {};
+    return Check(verify('d', connection.machine_code, "machine_deny"), "Missing code source reverted to original code");
+}
+
 int main() {
     winrt::init_apartment();
     using winrt::Windows::Data::Json::JsonObject;
@@ -289,6 +320,7 @@ int main() {
     constexpr std::uint16_t udp_port = 39888;
     const std::wstring code(64, L'x');
     TestDirectory host_identity;
+    if (!CheckObserverCodeRotation(host_identity.path / "machine")) return 1;
     const auto device_id = LoadLanHostId(host_identity.path);
     const auto other_id = LoadLanHostId(host_identity.path / "other-installation");
     if (!Check(ValidLanHostId(device_id) && device_id == LoadLanHostId(host_identity.path) &&

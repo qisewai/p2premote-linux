@@ -198,7 +198,7 @@ add_test(NAME stream_events_test COMMAND stream_events_test)
 set_tests_properties(core_api_test PROPERTIES TIMEOUT 12)
 
 add_executable(direct_signal_test core/src/direct_signal_test.cpp)
-target_include_directories(direct_signal_test PRIVATE core/src)
+target_include_directories(direct_signal_test PRIVATE core/src "${P2PREMOTE_MINIRTC_DIR}" third_party/minirtc/include)
 target_link_libraries(direct_signal_test PRIVATE core p2premote_lan_trust OpenSSL::Crypto ws2_32 bcrypt winhttp windowsapp)
 target_compile_options(direct_signal_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_test(NAME direct_signal_test COMMAND direct_signal_test)

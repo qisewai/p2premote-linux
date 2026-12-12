@@ -1505,6 +1505,8 @@ desktop.addEventListener("pointerdown", event => {
 });
 desktop.addEventListener("pointerup", event => {
     const button = [1, 3, 2][event.button];
+    if (button === 1 && event.isTrusted && desktop.hasPointerCapture(event.pointerId) &&
+        active?.control?.readyState === "open" && !active.viewOnly) active.clipboard?.expectMenuCopy();
     if (button) pointer(event, input.release, button);
 });
 desktop.addEventListener("wheel", event => {

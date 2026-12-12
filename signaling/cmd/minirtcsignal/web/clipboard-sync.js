@@ -5,6 +5,7 @@ const clipboardHandshakeTimeoutMs = 6000;
 const pasteInputTimeoutMs = 500;
 const copyArmTimeoutMs = 400;
 const copyResultTimeoutMs = 2500;
+const menuCopyWindowMs = 1500;
 const clipboardDockHideDelayMs = 350;
 const clipboardCopyHint = "文字已收到，可在左侧剪贴板点「复制到本机」。";
 const clipboardEncoder = new TextEncoder();
@@ -301,12 +302,43 @@ class LanClipboard {
         this.updateDockSummary();
     }
 
+    desktopFocused() {
+        return !document.hidden && document.hasFocus() && document.activeElement === this.input;
+    }
+
     remoteClipboardChanged() {
-        if (document.hidden || !document.hasFocus() || document.activeElement !== this.input) return;
+        if (!this.desktopFocused()) return;
         // A remote copy can include formats the browser cannot mirror, or its
         // clipboard write may be denied. Keep pastes on that desktop until blur.
         this.preferRemotePaste = true;
         if (this.localPaste) this.finishLocalPaste(this.localPaste);
+    }
+
+    expectMenuCopy() {
+        // Only a recent action on the focused remote desktop may trigger a read.
+        if (this.ready && this.desktopFocused()) {
+            this.menuCopyUntil = performance.now() + menuCopyWindowMs;
+        }
+    }
+
+    onTextClipboardChanged() {
+        this.remoteClipboardChanged();
+        const recent = performance.now() < this.menuCopyUntil;
+        this.menuCopyUntil = 0;
+        if (this.pending?.autoCopy) this.finish();
+        if (!this.desktopFocused() || !navigator.userActivation?.isActive) return;
+
+        // Input and plugin traffic can arrive out of order. If Ctrl+C
+        // reached the host before watch_copy, only a change notice arrives.
+        const copy = this.pending;
+        if (copy?.type === "watch_copy" && copy.sent && !copy.focusLost) {
+            this.finish();
+            if (copy.paste) {
+                this.pasteConfirmed = true;
+                this.flushPaste();
+            }
+        } else if (copy || !recent) return;
+        this.request("read_text", "", { autoCopy: true });
     }
 
     updateDockSummary() {
@@ -418,26 +450,27 @@ class LanClipboard {
         } catch { return false; }
     }
 
-    request(type, text = "", { paste = false } = {}) {
+    request(type, text = "", { paste = false, autoCopy = false } = {}) {
         if (type === "write_text" && !fitsClipboardText(text)) {
             this.report("请输入 60 KiB 以内的纯文本。", paste);
             return;
         }
+        if (this.pending?.autoCopy) this.finish();
         if (this.pending) return this.report("正在处理上一次剪贴板操作。", paste);
+        this.menuCopyUntil = 0;
         this.sequence = this.sequence % 0xffffffff + 1;
         const id = String(this.sequence);
         if (!this.ready || !this.send(type, type === "write_text" ? id + "\n" + text : id)) {
             this.report("剪贴板暂不可用。", paste);
             return;
         }
-        const request = { id, type, text, paste };
+        const request = { id, type, text, paste, autoCopy };
         request.timer = setTimeout(() => {
             if (type === "watch_copy") {
                 this.releasePendingCopy();
-                if (request.paste) this.report("未能确认复制，已取消粘贴。", true);
             } else {
                 this.finish();
-                this.report("剪贴板操作超时。", request.paste);
+                if (!autoCopy) this.report("剪贴板操作超时。", request.paste);
             }
         }, type === "watch_copy" ? copyArmTimeoutMs : 5000);
         this.pending = request;
@@ -510,7 +543,7 @@ class LanClipboard {
             return;
         }
         if (type === "clipboard_changed" && !payload && this.ready) {
-            this.remoteClipboardChanged();
+            this.onTextClipboardChanged();
             return;
         }
         if (type === "unavailable") {
@@ -520,6 +553,7 @@ class LanClipboard {
             this.releasePendingCopy();
             this.ready = false;
             this.copySupported = false;
+            this.menuCopyUntil = 0;
             this.preferRemotePaste = false;
             this.lastSyncedText = undefined;
             this.cancelPaste();
@@ -532,17 +566,12 @@ class LanClipboard {
         const request = this.pending;
         if (!request || !payload.startsWith(request.id + "\n")) return;
         const value = payload.slice(request.id.length + 1);
-        if (type === "copy_armed" && request.type === "watch_copy" && !request.armed && !value) {
-            clearTimeout(request.timer);
-            request.armed = true;
-            request.timer = setTimeout(() => {
-                this.finish();
-                this.report("被控端没有复制新的纯文本。", true);
-            }, copyResultTimeoutMs);
-            this.copyRemote();
-        } else if (type === "text_result" && request.type === "watch_copy" && request.armed &&
+        if (type === "copy_armed" && request.type === "watch_copy" && !value) {
+            this.releasePendingCopy();
+        } else if (type === "text_result" && (request.autoCopy || (request.type === "watch_copy" && request.sent)) &&
                    clipboardEncoder.encode(value).length <= clipboardTextLimit && !value.includes("\0")) {
             this.finish();
+            if (request.autoCopy && (!value || !this.desktopFocused())) return;
             if (request.paste) {
                 // A file, image or large selection can have an empty text result.
                 this.pasteConfirmed = true;
@@ -601,12 +630,13 @@ class LanClipboard {
                 return;
             }
             this.finish();
-            this.report(request.type === "read_text" ? "读取被控端剪贴板失败。" : "写入被控端剪贴板失败。", request.paste);
+            if (!request.autoCopy) this.report(request.type === "read_text" ? "读取被控端剪贴板失败。" : "写入被控端剪贴板失败。", request.paste);
         }
     }
 
     handleKey(event) {
         const down = event.type === "keydown";
+        if (down) this.menuCopyUntil = 0;
         if (event.code === "ControlLeft" || event.code === "ControlRight") {
             if (down) this.controls.add(event.code);
             else this.controls.delete(event.code);
@@ -629,6 +659,7 @@ class LanClipboard {
         const anyReady = this.ready || this.fileClipboard?.ready;
         if (shortcut && event.isTrusted && (event.code === "KeyC" || event.code === "KeyX")) {
             this.remoteClipboardChanged();
+            if (event.code === "KeyX" || !this.copySupported) this.expectMenuCopy();
         }
         if (paste && event.isTrusted && anyReady) {
             const copy = this.pending?.type === "watch_copy" ? this.pending : undefined;
@@ -644,7 +675,7 @@ class LanClipboard {
         if (down) this.releasePendingCopy();
         if (shortcut && event.code === "KeyC" && event.isTrusted && !event.repeat && this.copySupported) {
             this.cancelPaste();
-            if (this.pending?.type === "watch_copy") this.finish();
+            if (this.pending?.type === "watch_copy" || this.pending?.autoCopy) this.finish();
             if (!this.pending && this.request("watch_copy")) {
                 this.copyKey = true;
                 event.preventDefault();
@@ -670,14 +701,22 @@ class LanClipboard {
     }
 
     copyRemote() {
-        if (document.activeElement === this.input && document.hasFocus() && !document.hidden) {
+        if (this.desktopFocused()) {
             this.sendShortcut("KeyC", this.controls.size > 0);
         }
     }
 
     releasePendingCopy() {
-        if (this.pending?.type !== "watch_copy" || this.pending.armed) return;
-        this.finish();
+        const request = this.pending;
+        if (request?.type !== "watch_copy" || request.sent) return;
+        // The key must not overtake later input. Keep the request alive for
+        // the result even if we had to send the key before copy_armed arrived.
+        clearTimeout(request.timer);
+        request.sent = true;
+        request.timer = setTimeout(() => {
+            this.finish();
+            this.report("被控端没有复制新的纯文本。", true);
+        }, copyResultTimeoutMs);
         this.copyRemote();
     }
 
@@ -730,10 +769,12 @@ class LanClipboard {
 
     resetKeys() {
         this.controls.clear();
+        this.menuCopyUntil = 0;
+        if (this.pending?.autoCopy) this.finish();
         this.preferRemotePaste = false;
         this.copyKey = false;
         if (this.pending?.type === "watch_copy") {
-            if (this.pending.armed) this.pending.focusLost = true;
+            if (this.pending.sent) this.pending.focusLost = true;
             else this.finish();
         }
         if (this.localWrite) this.localWrite.fromRemote = false;

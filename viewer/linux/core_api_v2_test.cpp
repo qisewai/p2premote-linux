@@ -27,9 +27,11 @@ bool check(bool passed, const char* description) {
 }
 
 bool checkMachineConnection(QWebSocketServer& server, p2p_account* account, const QByteArray& origin) {
+    const QString first_nonce(43, 'A');
     const QString nonce = QStringLiteral("XV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV1dXV0");
     const QString number = QStringLiteral("123456789");
-    bool joined{}, proved{};
+    int joins{};
+    bool rejected{}, proved{};
     QObject::connect(&server, &QWebSocketServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
         socket->setParent(&server);
@@ -39,10 +41,14 @@ bool checkMachineConnection(QWebSocketServer& server, p2p_account* account, cons
             const auto payload = message.value("payload").toString();
             if (type == "join_machine" && payload == number && socket->requestUrl().path() == "/signal/machine" &&
                 socket->request().rawHeader("Authorization") == QByteArray("Bearer ") + QByteArray(43, 'a')) {
-                joined = true;
+                ++joins;
                 socket->sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
-                    {"type", "machine_challenge"}, {"payload", nonce}}).toJson(QJsonDocument::Compact)));
-            } else if (type == "machine_proof" &&
+                    {"type", "machine_challenge"}, {"payload", joins == 1 ? first_nonce : nonce}}).toJson(QJsonDocument::Compact)));
+            } else if (type == "machine_proof" && joins == 1 &&
+                payload == first_nonce + "\n9y8ueHgnAkyB1LJ2iWyeDhmkIN54_HsgGYpnWc11iUs") {
+                rejected = true;
+                socket->sendTextMessage(QStringLiteral(R"({"type":"error","payload":"机器号或验证码不正确，或设备暂不可连接"})"));
+            } else if (type == "machine_proof" && joins == 2 &&
                 payload == nonce + "\nQ1CqWVcy_I_kBynYszCyz6CZNbvUsHyCi6je62USLzs") {
                 proved = true;
                 socket->sendTextMessage(QStringLiteral(R"({"type":"accepted","payload":"control"})"));
@@ -60,8 +66,7 @@ bool checkMachineConnection(QWebSocketServer& server, p2p_account* account, cons
     if (anonymous) return false;
     const std::unique_ptr<p2p_stream, decltype(destroy)> stream(
         p2p_stream_create_machine_viewer(account, &renderer, &options, nullptr), destroy);
-    if (!stream || p2p_stream_set_machine_code(stream.get(), "LoopbackMachineCode") != P2P_OK ||
-        p2p_stream_start(stream.get(), nullptr, 0) != P2P_OK) return false;
+    if (!stream || p2p_stream_start(stream.get(), nullptr, 0) != P2P_OK) return false;
 
     QEventLoop loop;
     QTimer poll;
@@ -72,7 +77,13 @@ bool checkMachineConnection(QWebSocketServer& server, p2p_account* account, cons
     QTimer::singleShot(3000, &loop, &QEventLoop::quit);
     loop.exec();
     p2p_stream_snapshot_v2 snapshot{};
-    return joined && proved && p2p_stream_state(stream.get()) == P2P_STOPPED &&
+    if (!rejected || p2p_stream_state(stream.get()) != P2P_STOPPED ||
+        p2p_stream_snapshot_v2_read(stream.get(), &snapshot) != P2P_OK ||
+        QString::fromUtf8(snapshot.status) != QStringLiteral("机器号或验证码不正确，或设备暂不可连接") ||
+        p2p_stream_set_machine_code(stream.get(), "LoopbackMachineCode") != P2P_OK ||
+        p2p_stream_start(stream.get(), nullptr, 0) != P2P_OK) return false;
+    loop.exec();
+    return joins == 2 && proved && p2p_stream_state(stream.get()) == P2P_STOPPED &&
         p2p_stream_snapshot_v2_read(stream.get(), &snapshot) == P2P_OK &&
         QString::fromUtf8(snapshot.status) == QStringLiteral("公网连接缺少已授权的媒体配置");
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <p2premote/lan_device.h>
 #include <p2premote/lan_tls.h>
 
 namespace p2premote {
@@ -18,13 +19,15 @@ std::string MachineAccessProof(std::string_view number, std::string_view nonce, 
 
 class MachineHostAuth {
 public:
-    explicit MachineHostAuth(const std::filesystem::path& directory);
+    explicit MachineHostAuth(const std::filesystem::path& directory, HostConnectionCodeSource source = {});
     std::string PublicKey() const;
     std::string SignChallenge(std::string_view nonce) const;
-    bool Verify(std::string_view number, std::string_view payload, std::string_view code, std::int64_t expires_at = 0);
+    bool Verify(std::string_view number, std::string_view payload, std::string_view static_code, std::int64_t expires_at = 0);
 
 private:
+    bool VerifyCode(std::string_view number, std::string_view payload, std::string_view code, std::int64_t expires_at);
     LanTlsContext identity_;
+    HostConnectionCodeSource source_;
     std::chrono::steady_clock::time_point window_{};
     unsigned failures_{};
 };
