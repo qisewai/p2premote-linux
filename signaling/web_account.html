@@ -1,33 +1,134 @@
         <section id="connect" class="account-panel" aria-label="公网主控">
-            <form id="web-login">
-                <h1>登录 P2P Remote</h1>
-                <label for="web-user">用户名</label>
-                <input id="web-user" name="username" autocomplete="username" minlength="3" maxlength="32" required>
-                <label for="web-password">密码</label>
-                <input id="web-password" name="password" type="password" autocomplete="current-password"
-                       minlength="8" maxlength="72" required>
-                <button id="web-sign-in" type="submit">登录</button>
-            </form>
-            <section id="web-devices" hidden>
-                <div class="device-heading">
-                    <h1>我的设备</h1>
-                    <div class="device-actions">
-                        <button id="web-refresh" type="button">刷新</button>
-                        <button id="web-sign-out" type="button">退出</button>
+            <svg class="icon-library" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+                <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21v-1a7 6 0 0 1 7-6h2a7 6 0 0 1 7 6v1"/></symbol>
+                <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 4v3"/></symbol>
+                <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12-4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+                <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+                <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-5 0h10"/></symbol>
+                <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+                <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6m-10 10v-6h6m10-4a8.3 8.3 0 0 0-15-3m-1 7a8.3 8.3 0 0 0 15 3"/></symbol>
+            </svg>
+            <header class="portal-bar">
+                <div class="portal-brand">
+                    <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#3264f5"/>
+                        <path d="M8 11a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2ZM14 28h8m-9-11.5h10m-4-4 4 4-4 4" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+                    </svg>P2P Remote
+                </div>
+                <div class="portal-actions">
+                    <button type="button" id="web-help" aria-haspopup="dialog"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 9a3 3 0 1 1 4 2.83c-.7.2-1 .6-1 1.67M12 16.5v.1"/></svg>使用帮助</button>
+                    <button type="button" id="web-theme" aria-label="切换到深色模式">
+                        <svg class="moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
+                        <svg class="sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+                    </button>
+                    <div class="session-user" hidden>
+                        <span id="web-identity"></span>
+                        <button type="button" id="web-sign-out"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5"/></svg>退出</button>
                     </div>
                 </div>
-                <ul id="web-device-list" class="device-list" aria-label="我的设备"></ul>
-                <p id="web-device-empty" hidden>暂无已保存的设备。</p>
-                <form id="web-connect-machine" class="web-connect-machine">
-                    <label for="web-machine-number">机器号</label>
-                    <input id="web-machine-number" inputmode="numeric" pattern="[1-9][0-9]{8}" maxlength="9" required>
-                    <label for="web-machine-code">连接码</label>
-                    <input id="web-machine-code" type="password" autocomplete="off" minlength="8" maxlength="64" required>
-                    <label><input id="web-remember-device" type="checkbox">连接成功后保存设备</label>
-                    <label for="web-machine-name">设备备注</label>
-                    <input id="web-machine-name" maxlength="80" autocomplete="off">
-                    <button id="web-connect-button" type="submit">连接</button>
-                </form>
-            </section>
-            <p id="status" role="status"></p>
+            </header>
+            <div class="portal-stage">
+                <div class="portal-shell">
+                    <div class="portal-hero">
+                        {{template "web_landscape.svg"}}
+                        <div class="hero-copy">
+                            <h2>随时连接你的电脑</h2>
+                            <p>在浏览器中远程访问 Windows 和 Linux 桌面</p>
+                        </div>
+                    </div>
+                    <div class="portal-content">
+                        <form id="web-login">
+                            <h1>账号登录</h1>
+                            <p class="account-hint">使用 P2P Remote 客户端账号登录</p>
+                            <label for="web-user">用户名</label>
+                            <div class="entry">
+                                <svg aria-hidden="true"><use href="#i-user"/></svg>
+                                <input id="web-user" name="username" autocomplete="username" placeholder="请输入用户名" autocapitalize="none" spellcheck="false" minlength="3" maxlength="32" required>
+                            </div>
+                            <label for="web-password">密码</label>
+                            <div class="entry">
+                                <svg aria-hidden="true"><use href="#i-lock"/></svg>
+                                <input id="web-password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" minlength="8" maxlength="72" required>
+                                <button class="reveal" type="button" aria-controls="web-password" aria-label="显示密码"><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#i-eye"/><path d="M3 3l18 18"/></svg></button>
+                            </div>
+                            <button class="primary" id="web-sign-in" type="submit"><span>登录</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+                        </form>
+                        <section id="web-devices" hidden>
+                            <section class="saved-panel">
+                                <div class="device-heading">
+                                    <h1>我的设备 <span id="web-count"></span></h1>
+                                    <button id="web-refresh" type="button"><svg aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+                                </div>
+                                <div class="entry" id="web-search-field">
+                                    <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+                                    <input id="web-search" type="search" placeholder="搜索设备备注或机器号" aria-label="搜索设备备注或机器号" autocomplete="off">
+                                </div>
+                                <ul id="web-device-list" class="device-list" aria-label="我的设备"></ul>
+                                <template id="web-device-row">
+                                    <li>
+                                        <span class="device-icon"><svg aria-hidden="true"><use href="#i-monitor"/></svg></span>
+                                        <div><strong></strong><small></small></div>
+                                        <button type="button"><span>连接</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+                                    </li>
+                                </template>
+                                <div id="web-device-empty" hidden>
+                                    <svg aria-hidden="true"><use href="#i-monitor"/></svg>
+                                    <strong>暂无已保存的设备</strong>
+                                    <p>连接时勾选保存，下次即可从这里直接连接。</p>
+                                </div>
+                            </section>
+                            <form id="web-connect-machine">
+                                <h2>连接新设备</h2>
+                                <label for="web-machine-number">机器号</label>
+                                <div class="entry">
+                                    <svg aria-hidden="true"><use href="#i-monitor"/></svg>
+                                    <input id="web-machine-number" inputmode="numeric" pattern="[1-9][0-9]{8}" maxlength="9" placeholder="输入 9 位机器号" autocomplete="off" required>
+                                </div>
+                                <label for="web-machine-code">连接码</label>
+                                <div class="entry">
+                                    <svg aria-hidden="true"><use href="#i-lock"/></svg>
+                                    <input id="web-machine-code" type="password" autocomplete="off" placeholder="输入被控端显示的连接码" minlength="8" maxlength="64" required>
+                                    <button class="reveal" type="button" aria-controls="web-machine-code" aria-label="显示连接码"><svg aria-hidden="true" viewBox="0 0 24 24"><use href="#i-eye"/><path d="M3 3l18 18"/></svg></button>
+                                </div>
+                                <label class="remember"><input id="web-remember-device" type="checkbox" aria-controls="web-note">连接成功后保存设备</label>
+                                <div id="web-note" hidden>
+                                    <label for="web-machine-name">设备备注（选填）</label>
+                                    <div class="entry"><input id="web-machine-name" placeholder="例如，办公室电脑" maxlength="80" autocomplete="off"></div>
+                                </div>
+                                <button class="primary" id="web-connect-button" type="submit"><span>连接设备</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+                            </form>
+                        </section>
+                        <p id="status" role="status"></p>
+                        {{with .}}
+                        <section class="client-downloads" aria-labelledby="download-title">
+                            <h2 id="download-title">下载客户端 <span>v{{.}} · x64</span></h2>
+                            <div class="client-links">
+                                <a href="/downloads/windows" download title="下载 Windows x64 安装程序 (.exe)">
+                                    <svg class="platform" viewBox="0 0 20 20" aria-hidden="true"><path fill="#1986ec" d="M1 3.2 8.5 2v7.3H1Zm9-1.4 9-1.3v8.8h-9ZM1 10.7h7.5V18L1 16.8Zm9 0h9v8.8l-9-1.3Z"/></svg>
+                                    Windows<svg aria-hidden="true"><use href="#i-download"/></svg>
+                                </a>
+                                <a href="/downloads/linux" download title="下载 Linux x64 安装包 (.tar.gz)">
+                                    <svg class="platform" viewBox="0 0 24 24" aria-hidden="true">
+                                        <path fill="#202839" d="M6.5 8C6.5 3 8 1 12 1s5.5 2 5.5 7c0 2 5 7 3 11-2 4-15 4-17 0-2-4 3-9 3-11Z"/>
+                                        <ellipse cx="12" cy="15.5" rx="5.6" ry="6" fill="#fff"/>
+                                        <path d="M10 8V6m4 2V6" stroke="white" stroke-width="3" stroke-linecap="round"/>
+                                        <path d="M10 7v.5m4-.5v.5" stroke="#202839" stroke-width="1.5" stroke-linecap="round"/>
+                                        <path fill="#ffb720" d="m8 9 4-2 4 2-4 3Zm-3 8-4 4 8 2 1-2Zm14 0 4 4-8 2-1-2Z"/>
+                                    </svg>
+                                    Linux<svg aria-hidden="true"><use href="#i-download"/></svg>
+                                </a>
+                            </div>
+                        </section>
+                        {{end}}
+                    </div>
+                </div>
+            </div>
+            <dialog id="web-guide" aria-labelledby="guide-title">
+                <div class="device-heading"><h2 id="guide-title">使用帮助</h2>
+                    <button type="button" aria-label="关闭帮助"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></svg></button>
+                </div>
+                <h3>如何登录？</h3><p>使用 P2P Remote 客户端的用户名和密码。首次使用请先在客户端注册账号。</p>
+                <h3>在哪里查看机器号和连接码？</h3><p>在被控电脑的「本机」页面开启远程控制和公网接收，保持客户端运行。请只向信任的人提供连接码。</p>
+                <h3>如何安装客户端？</h3><p>Windows 双击运行下载的 .exe 文件。Linux 解压 .tar.gz 后，在解压目录中运行以下命令。</p>
+                <code>sudo bash install.sh</code>
+            </dialog>
         </section>

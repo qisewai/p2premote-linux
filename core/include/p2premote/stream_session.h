@@ -2,6 +2,7 @@
 
 #include <p2premote/connection_options.h>
 #include <p2premote/input_protocol.h>
+#include <p2premote/lan_device.h>
 #include <p2premote/media_settings.h>
 #include <p2premote/plugin_workspace.h>
 
@@ -104,6 +105,7 @@ public:
     const char* LanDeviceId() const noexcept;
     const char* LanDeviceName() const noexcept;
     void SetLanHostIdentity(std::filesystem::path directory, std::int64_t expires_at);
+    void SetHostConnectionCodeSource(HostConnectionCodeSource source);
     void SetLanMachineNumber(std::string_view number);
     void SetLanCode(std::wstring_view code);
     void SetExpectedLanId(std::string_view id);

@@ -14,9 +14,9 @@
         <audio id="desktop-audio"></audio>
         <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
                   autocapitalize="off" inputmode="none" hidden></textarea>
-        <aside id="network" aria-label="Connection info" data-path="pending" hidden>
+        <aside id="network" aria-label="连接信息" data-path="pending" hidden>
             <div class="network-primary">
-                <span class="network-badge"><span class="network-dot" aria-hidden="true"></span><span id="network-path">LINK</span></span>
+                <span class="network-badge"><span class="network-dot" aria-hidden="true"></span><span id="network-path">连接中</span></span>
                 <span id="network-video">—</span>
             </div>
             <div id="network-metrics" class="network-secondary"></div>
@@ -29,10 +29,24 @@
             <button id="start" type="submit">连接</button>
             <p id="status" role="status"></p>
         </form>
+        <dialog id="retry-code" aria-labelledby="retry-code-title" aria-describedby="retry-code-reason">
+            <form>
+                <h2 id="retry-code-title">重新输入连接码</h2>
+                <p id="retry-code-reason"></p>
+                <label for="new-code">被控端当前的连接码</label>
+                <input id="new-code" type="password" autocomplete="off" spellcheck="false"
+                       maxlength="64" aria-describedby="retry-code-error" required autofocus>
+                <p id="retry-code-error" role="alert" hidden></p>
+                <div class="retry-code-actions">
+                    <button id="cancel-retry-code" type="button">取消</button>
+                    <button type="submit">重新连接</button>
+                </div>
+            </form>
+        </dialog>
         <section id="session-tools" class="session-tools" aria-label="远控工具栏" hidden>
             <div id="toolbar-controls" class="toolbar-controls">
                 <span id="session-role" class="role-badge" hidden>仅观看</span>
-                <button id="control-center" type="button" aria-controls="quality-panel" aria-expanded="false">
+                <button id="control-center" type="button" aria-controls="quality-panel" aria-expanded="false" aria-label="控制中心" title="控制中心">
                     <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M2.5 4h3.5m3 0h4.5M2.5 8h7.5m3 0h0.5M2.5 12h1.5m3 0h6.5"/>
                         <circle cx="7.5" cy="4" r="1.4"/>
@@ -45,13 +59,13 @@
                     </svg>
                 </button>
                 <span class="toolbar-sep" aria-hidden="true"></span>
-                <button id="fullscreen" type="button">
+                <button id="fullscreen" type="button" aria-label="全屏" title="全屏">
                     <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M2.5 5.5v-3h3M10.5 2.5h3v3M13.5 10.5v3h-3M5.5 13.5h-3v-3"/>
                     </svg>
                     <span class="btn-label">全屏</span>
                 </button>
-                <button id="disconnect" type="button">
+                <button id="disconnect" type="button" aria-label="断开连接" title="断开连接">
                     <svg class="tool-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M8 2.2v4.3M4.8 3.8a5 5 0 1 0 6.4 0"/>
                     </svg>
@@ -68,30 +82,38 @@
                 <header class="panel-header">
                     <h2 class="panel-title">控制中心</h2>
                     <span id="quality-status" class="status-pill" role="status"></span>
+                    <button class="panel-action" id="session-theme" type="button" aria-label="切换主题">
+                        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></svg>
+                        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+                    </button>
+                    <button class="panel-action" type="button" id="close-quality" aria-label="关闭控制中心" title="关闭控制中心">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg>
+                    </button>
                 </header>
                 <fieldset id="quality-controls" class="panel-card" disabled>
                     <legend class="sr-only">画质</legend>
                     <div class="section-head">
+                        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-5 0h10"/></svg>
                         <span class="section-title">画质与流畅度</span>
+                        <span class="control-label">码率上限 · Mbps</span>
                     </div>
                     <div class="control-block">
-                        <span class="control-label">码率上限</span>
                         <div id="quality-mode" class="preset-grid" role="group" aria-label="码率上限">
                             <button type="button" class="preset-btn" data-mode="automatic" aria-pressed="true">
                                 <span class="preset-name">自动</span>
-                                <small>Auto</small>
+                                <small>自适应</small>
                             </button>
                             <button type="button" class="preset-btn" data-mode="original" aria-pressed="false">
                                 <span class="preset-name">原画</span>
-                                <small>30M</small>
+                                <small>30</small>
                             </button>
                             <button type="button" class="preset-btn" data-mode="ultra" aria-pressed="false">
                                 <span class="preset-name">超清</span>
-                                <small>14M</small>
+                                <small>14</small>
                             </button>
                             <button type="button" class="preset-btn" data-mode="high" aria-pressed="false">
                                 <span class="preset-name">高清</span>
-                                <small>8M</small>
+                                <small>8</small>
                             </button>
                             <button type="button" class="preset-btn" data-mode="custom" aria-pressed="false">
                                 <span class="preset-name">自定义</span>
@@ -207,6 +229,9 @@
                         <h2 id="file-clip-title" class="panel-title">剪贴板</h2>
                     </div>
                     <span id="clip-dock-badge" class="status-pill" role="status">连接中</span>
+                    <button class="panel-action" type="button" id="close-clipboard" aria-label="关闭剪贴板" title="关闭剪贴板">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg>
+                    </button>
                 </header>
                 <div id="clip-tabs" class="segmented clip-tabs" role="tablist" aria-label="剪贴板类型">
                     <button id="clip-tab-files" class="seg-btn clip-tab" type="button" role="tab"

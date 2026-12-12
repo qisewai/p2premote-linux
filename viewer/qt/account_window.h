@@ -80,7 +80,6 @@ private:
     void setHostServiceError(const QString& text, bool persistent = true);
     void updateControls();
     void updateLocalPage();
-    void updateLocalAddresses();
     void updateDetailView();
     void showLoginPopup();
     void showAccountMenu();
@@ -98,11 +97,9 @@ private:
 #if defined(Q_OS_LINUX)
     void setLanAllowEnabled(bool enabled);
 #endif
-    void setUnattendedEnabled(bool enabled);
     void startClientAliveBeacon();
     void stopClientAliveBeacon();
     void syncCloudHostIfEnabled(bool enable_cloud, std::function<void(bool)> completed = {});
-    void copyLanConnectionInfo();
     void configureLanCode();
     QString localConnectionCode() const;
     qint64 localCodeExpiry() const;
@@ -113,13 +110,15 @@ private:
     void showLocalPage();
     void selectSavedMachine(const QString& number);
     void selectLanFavorite(const QString& id);
-    void connectLanFavorite(const QString& id, DeviceAction action, bool renew_code = false);
+    void connectLanFavorite(const QString& id, DeviceAction action);
     void startLanConnection(const LanConnectOptions& target, const QString& name, DeviceAction action,
         bool save, bool remember_code, bool existing_favorite);
     void editSelectedDevice();
     void editLanFavorite();
     void openLanConnectDialog();
     void openMachineConnectDialog();
+    void startMachineConnection(const MachineConnectOptions& machine, const QString& name, DeviceAction action,
+        AddressBookDialog* book, bool existing_device);
     AddressBookDialog* addressBook();
     void configureMachineHost();
     bool canConnectSelectedDevice() const;
@@ -216,10 +215,9 @@ private:
 
     // Local machine page widgets
     QLabel *local_title_{}, *local_status_pill_{};
-    QLabel* local_lan_number_{};
-    QLabel *local_code_value_{}, *local_code_sub_{};
-    QPushButton *local_code_toggle_btn_{}, *local_code_copy_btn_{}, *local_code_edit_btn_{};
-    bool local_code_visible_{};
+    QLineEdit* local_code_value_{};
+    QLabel* local_code_sub_{};
+    QPushButton *local_code_copy_btn_{}, *local_code_edit_btn_{};
     QFrame* local_host_card_{};
     QFrame* host_div_{};
     ToggleSwitch* host_enable_switch_{};
@@ -232,8 +230,6 @@ private:
     QLabel *machine_host_status_{}, *machine_number_badge_{};
     QPushButton* machine_host_configure_{};
     QPushButton* machine_number_copy_{};
-    QWidget *lan_info_area_{}, *lan_off_hint_{};
-    QCheckBox* unattended_check_{};
 #if defined(Q_OS_LINUX)
     ToggleSwitch* hardware_encoding_switch_{};
     QProcess* virtual_desktop_process_{};
@@ -250,13 +246,6 @@ private:
     quint64 virtual_desktop_cloud_generation_{};
     QString virtual_desktop_code_;
     bool virtual_desktop_ready_{};
-#endif
-    QLabel *local_ip_value_{}, *local_ip_extra_{};
-    QPushButton* lan_copy_btn_{};
-#if defined(Q_OS_WIN)
-    QPushButton* lan_browser_copy_{};
-    QPushButton* lan_browser_export_{};
-    QLabel* lan_browser_hint_{};
 #endif
     QComboBox* screens_{};
     QFrame* cloud_host_section_{};
@@ -288,5 +277,7 @@ private:
 #else
     QSocketNotifier* client_notifier_{};
     int client_alive_fd_{-1};
+    QString service_connection_code_;
+    qint64 service_connection_code_expiry_{};
 #endif
 };

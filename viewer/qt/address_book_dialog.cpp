@@ -290,10 +290,10 @@ void AddressBookDialog::complete(const QByteArray& response, const QString& erro
     }
     if (completed == Pending::import_legacy) clear(legacy_secret_);
     if (pending_ != Pending::save) pending_entries_ = {};
-    if (unlocked() && pending_ == Pending::none && !deferred_.empty()) {
+    while (unlocked() && pending_ == Pending::none && !deferred_.empty()) {
         auto device = std::move(deferred_.front());
         deferred_.pop_front();
-        saveDevice(device.number, device.name, device.code, device.preserve_name);
+        saveDevice(device.number, device.name, device.code, device.mode);
     }
     updateControls();
     notifyChanged();
@@ -398,18 +398,29 @@ void AddressBookDialog::updateControls() {
     remove_->setEnabled(unlocked() && selectedIndex() >= 0);
 }
 
-void AddressBookDialog::saveDevice(const QString& number, const QString& name, const QString& code, bool preserve_name) {
+void AddressBookDialog::saveDevice(const QString& number, const QString& name, const QString& code, SaveMode mode) {
     QJsonObject entry{{"number", number}, {"name", name}, {"code", code}};
     if (!validEntry(entry)) return;
     if (!unlocked() || pending_ != Pending::none) {
-        deferred_.push_back({number, name, code, preserve_name});
+        deferred_.push_back({number, name, code, mode});
         if (!unlocked()) load();
+        return;
+    }
+    if (mode == SaveMode::update_code) {
+        const auto index = indexOf(number);
+        if (index == -1) return;
+        auto saved = entries_[index].toObject();
+        if (saved.value("code").toString() == code) return;
+        saved.insert("code", code);
+        auto updated = entries_;
+        updated.replace(index, saved);
+        write(std::move(updated));
         return;
     }
     QJsonArray updated;
     for (const auto& item : entries_) {
         if (item.toObject().value("number").toString() != number) updated.append(item);
-        else if (preserve_name) entry.insert("name", item.toObject().value("name"));
+        else if (mode == SaveMode::preserve_name) entry.insert("name", item.toObject().value("name"));
     }
     updated.append(entry);
     write(std::move(updated));

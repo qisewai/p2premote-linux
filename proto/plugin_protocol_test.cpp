@@ -37,10 +37,12 @@ int main() {
         check(BrowserClipboardPacket({"clipboard-sync", type, ""}, true), "Rejected incoming clipboard-sync packet");
         check(!BrowserClipboardPacket({"clipboard-sync", type, ""}, false), "Accepted incoming clipboard-sync packet as outgoing");
     }
-    for (const auto type : {"manual_ready", "text_result", "text_written", "text_error", "unavailable", "copy_supported", "copy_armed"}) {
+    for (const auto type : {"manual_ready", "text_result", "text_written", "text_error", "unavailable", "copy_supported", "copy_armed", "clipboard_changed"}) {
         check(BrowserClipboardPacket({"clipboard-sync", type, ""}, false), "Rejected outgoing clipboard-sync packet");
         check(!BrowserClipboardPacket({"clipboard-sync", type, ""}, true), "Accepted outgoing clipboard-sync packet as incoming");
     }
+    check(!BrowserClipboardPacket({"clipboard-sync", "clipboard_changed", "private text"}, false),
+        "Clipboard change notifications must not contain clipboard data");
     for (const auto type : {"hello", "offer", "clear", "read", "data", "cancel", "error"}) {
         check(BrowserClipboardPacket({"file-clipboard", type, ""}, true), "Rejected incoming file-clipboard packet");
     }

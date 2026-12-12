@@ -167,11 +167,11 @@ bool Systemctl(const char* unit, const char* action, const char* option = "--qui
     return SystemctlExit(unit, action, option) == 0;
 }
 
-int LockServiceChanges() {
+int LockServiceChanges(int operation = LOCK_EX) {
     Fd lock(open("/run/lock/p2premote-host.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600));
     struct stat st{};
     if (lock.get() < 0 || fstat(lock.get(), &st) || st.st_uid != 0 ||
-        !S_ISREG(st.st_mode) || (st.st_mode & 0077) || flock(lock.get(), LOCK_EX)) return -1;
+        !S_ISREG(st.st_mode) || (st.st_mode & 0077) || flock(lock.get(), operation)) return -1;
     return lock.release();
 }
 
@@ -218,6 +218,25 @@ bool PersistMigratedConnectionCode(const HostConfig& config) {
     const Fd directory(open("/var/lib/p2premote", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
     if (!TrustedDirectory(directory.get())) return false;
     return WriteLanState(migrated_code_path, config.access_code + '\n' + std::to_string(config.lan_code_expires_at) + '\n', false);
+}
+
+std::optional<HostConnectionCode> RenewConnectionCode() {
+    const Fd lock(LockServiceChanges(LOCK_EX | LOCK_NB));
+    if (lock.get() < 0) return std::nullopt;
+    const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+    if (!TrustedDirectory(directory.get()) || faccessat(directory.get(), changing_marker, F_OK, 0) == 0 ||
+        faccessat(directory.get(), enabled_marker, F_OK, 0) != 0) return std::nullopt;
+    HostConfig stored;
+    bool found{};
+    if (!LoadConnectionCode(stored, found)) return std::nullopt;
+    if (found && !LanCodeExpired(stored.lan_code_expires_at)) {
+        return HostConnectionCode{std::move(stored.access_code), stored.lan_code_expires_at};
+    }
+    HostConnectionCode next{LanRandomId().substr(0, 16), NewConnectionCodeExpiry()};
+    if (!WriteConfig(directory.get(), connection_code_name, next.code + '\n' + std::to_string(next.expires_at) + '\n')) {
+        return std::nullopt;
+    }
+    return next;
 }
 
 bool LoadCloudServiceConfig(std::optional<std::string>& config) {
@@ -483,17 +502,6 @@ bool IsServiceHardwareEncodingEnabled() noexcept {
         S_ISREG(marker.st_mode) && marker.st_uid == 0 && (marker.st_mode & 0022) == 0;
 }
 
-int SetUnattended(bool enabled) {
-    if (geteuid() != 0) return 1;
-    const Fd lock(LockServiceChanges());
-    const Fd config(open(config_directory, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
-    if (lock.get() < 0 || !TrustedDirectory(config.get()) || faccessat(config.get(), changing_marker, F_OK, 0) == 0) return 1;
-    if (faccessat(config.get(), enabled_marker, F_OK, 0) != 0) return 1;
-    const bool ok = enabled ? WriteFileAtomic(config.get(), config_directory, unattended_marker, "1\n", 0644)
-                            : RemoveFile(config.get(), unattended_marker);
-    return ok ? 0 : 1;
-}
-
 int UninstallHostServices() {
     if (geteuid() != 0) return 1;
     const Fd lock(LockServiceChanges());
@@ -527,10 +535,6 @@ int UninstallHostServices() {
     }
     // Preserve any unrelated administrator-owned files.
     return rmdir(config_directory) == 0 || errno == ENOTEMPTY ? 0 : 1;
-}
-
-bool IsUnattendedModeEnabled() noexcept {
-    return access("/etc/p2premote/host.unattended", F_OK) == 0;
 }
 
 int ApplyLinuxSystemUpdate(std::string_view archive_path, std::string_view manifest_path) {
@@ -730,33 +734,27 @@ int ApplyLinuxSystemUpdate(std::string_view archive_path, std::string_view manif
     return 0;
 }
 
-int ApplyDownloadedLinuxUpdate(std::string_view directory) {
-    constexpr std::string_view prefix = "/tmp/p2premote-auto-";
-    if (geteuid() != 0 || !directory.starts_with(prefix)) return 1;
-    const auto name = directory.substr(prefix.size());
-    if (name.size() != 6 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") !=
-        std::string_view::npos) return 1;
-    const std::string path(directory);
-    const Fd dir(open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (!TrustedDirectory(dir.get())) return 1;
-    const int result = IsUnattendedModeEnabled()
-        ? ApplyLinuxSystemUpdate(path + "/update.tar.gz", path + "/manifest.json") : 1;
-    unlinkat(dir.get(), "update.tar.gz", 0);
-    unlinkat(dir.get(), "manifest.json", 0);
-    rmdir(path.c_str());
-    return result;
-}
-
-static bool IsClientAlive() noexcept {
+static bool IsClientAlive(const HostConnectionCode& code) {
     // Each service keeps a connection to the verified GUI. EOF also invalidates
     // the old session when a replacement GUI has already started.
     static Fd peer(-1), process(-1);
     static uid_t owner{};
+    static HostConnectionCode published;
+    const auto publish = [&] {
+        if (code.code.empty() || code == published || LanCodeExpired(code.expires_at)) return true;
+        const auto message = std::to_string(code.expires_at) + ' ' + code.code + '\n';
+        const auto written = send(peer.get(), message.data(), message.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (written == static_cast<ssize_t>(message.size())) {
+            published = code;
+            return true;
+        }
+        return written < 0 && (errno == EAGAIN || errno == EINTR);
+    };
     uid_t active_uid{};
     const bool active = sd_seat_get_active("seat0", nullptr, &active_uid) >= 0;
     if (peer.get() >= 0) {
         pollfd status[]{{peer.get(), POLLIN | POLLRDHUP, 0}, {process.get(), POLLIN, 0}};
-        if (active && active_uid == owner && poll(status, 2, 0) == 0) return true;
+        if (active && active_uid == owner && poll(status, 2, 0) == 0 && publish()) return true;
         peer.reset();
         process.reset();
         return false;
@@ -782,12 +780,13 @@ static bool IsClientAlive() noexcept {
     owner = active_uid;
     process.reset(lifetime.release());
     peer.reset(fd.release());
-    return true;
+    published = {};
+    return publish();
 }
 
-bool HostReceptionAllowed() noexcept {
+bool HostReceptionAllowed(const HostConnectionCode& code) {
     if (access("/etc/p2premote/host.inactive", F_OK) == 0 || errno != ENOENT) return false;
-    return access("/etc/p2premote/host.enabled", F_OK) == 0 && (IsUnattendedModeEnabled() || IsClientAlive());
+    return access("/etc/p2premote/host.enabled", F_OK) == 0 && IsClientAlive(code);
 }
 
 void NotifyHostState(std::string_view state, std::uint16_t port, bool ready) noexcept {

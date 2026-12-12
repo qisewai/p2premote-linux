@@ -87,7 +87,6 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     const bool active = unit->state == QStringLiteral("active");
     info.needs_cleanup |= !marker && (unit->enabled || active);
     info.installed = marker || info.needs_cleanup;
-    info.unattended = marker && QFileInfo::exists(QStringLiteral("/etc/p2premote/host.unattended"));
     const QFileInfo hardware_encoding(QStringLiteral("/etc/p2premote/host.hardware-encoding"));
     info.hardware_encoding = marker && hardware_encoding.isFile() && !hardware_encoding.isSymLink() &&
         hardware_encoding.ownerId() == 0 && !(hardware_encoding.permissions() & (QFile::WriteGroup | QFile::WriteOther));
@@ -99,9 +98,6 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     QString cloud_state;
     const auto fields = unit->status.split(u' ');
     const bool machine = fields.contains(QStringLiteral("machine=1"));
-    for (const auto& field : fields) {
-        if (field.startsWith(QStringLiteral("lan_id="))) info.lan_device_id = field.mid(7);
-    }
     if (fields.size() >= 3 && fields[0] == QStringLiteral("p2premote") &&
         fields[1].startsWith(QStringLiteral("lan=")) && fields[2].startsWith(QStringLiteral("cloud="))) {
         const auto lan_parts = fields[1].mid(4).split(u':');
@@ -150,9 +146,7 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
             info.lan_state = P2P_IDLE;
             info.lan_status = QStringLiteral("已休眠，等待前台软件启动");
         }
-        if (info.lan_status.isEmpty()) info.lan_status = info.unattended
-            ? QStringLiteral("无人值守服务正在等待连接，退出客户端后仍继续运行")
-            : QStringLiteral("同网段设备已可发现此电脑，退出客户端后自动休眠断网");
+        if (info.lan_status.isEmpty()) info.lan_status = QStringLiteral("同网段设备可以发现并连接本机");
     }
 
     if (remote_enabled) {
@@ -301,9 +295,6 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
                 {"accessCode", config.connection_code}, {"codeExpiresAt", config.connection_code_expires_at},
                 {"relayOnly", config.machine_relay_only}}).toJson(QJsonDocument::Compact);
         }
-        break;
-    case HostConfigUpdate::unattended:
-        command = enabled ? QStringLiteral("--enable-unattended") : QStringLiteral("--disable-unattended");
         break;
     case HostConfigUpdate::monitor:
     case HostConfigUpdate::upgrade:

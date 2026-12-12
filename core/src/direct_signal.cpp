@@ -390,15 +390,16 @@ bool SameLan(const sockaddr_in& local, const sockaddr_in& peer) {
 DirectSignalServer::DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address,
     std::uint16_t port, std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled,
     std::shared_ptr<LanTrustHost> trust, std::filesystem::path browser_certificate_dir,
-    std::string lan_host_id, std::int64_t expires_at)
+    std::string lan_host_id, std::int64_t expires_at, HostConnectionCodeSource connection_code)
     : events_(std::move(events)),
       worker_([this, bind_address = std::move(bind_address), port, access_code = std::move(access_code),
                discovery_port, browser_enabled, trust = std::move(trust),
-               browser_certificate_dir = std::move(browser_certificate_dir), lan_host_id = std::move(lan_host_id), expires_at](std::stop_token stop) mutable {
+               browser_certificate_dir = std::move(browser_certificate_dir), lan_host_id = std::move(lan_host_id),
+               expires_at, connection_code = std::move(connection_code)](std::stop_token stop) mutable {
           try {
               const WinrtApartment apartment;
               Run(stop, bind_address, port, access_code, discovery_port, browser_enabled, std::move(trust), browser_certificate_dir,
-                  lan_host_id, expires_at);
+                  lan_host_id, expires_at, connection_code);
           } catch (const std::exception& error) {
               if (!stop.stop_requested()) {
                   events_->Push({StreamEventType::error, {}, error.what()});
@@ -438,10 +439,11 @@ void DirectSignalServer::SetMachineNumber(std::string_view number) {
 
 void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port,
     std::wstring access_code, std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
-    const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at) {
+    const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at,
+    const HostConnectionCodeSource& connection_code) {
     EnsureWinsock();
     if (!port) port = kLanDefaultPort;
-    const auto key = DeriveAccessKey(access_code);
+    const auto initial_key = DeriveAccessKey(access_code);
     if (access_code.empty() && !trust) trust = WinLanHostTrust();
     const auto code_tls = trust ? LanTlsContext{} : LanTlsContext::AccessCode(true);
     const auto instance_id = trust ? trust->Identity().DeviceId() : lan_host_id.empty() ? RandomHex(8) : std::string(lan_host_id);
@@ -674,7 +676,18 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             send(TypedMessage("error", "设备正在被其他主控连接"));
             return {};
         }
-        if (LanCodeExpired(expires_at)) {
+        auto key = initial_key;
+        auto expiry = expires_at;
+        if (connection_code) {
+            auto current = connection_code();
+            if (!ValidMachineCode(current.code)) return {};
+            auto code = std::wstring(current.code.begin(), current.code.end());
+            key = DeriveAccessKey(code);
+            SecureZeroMemory(code.data(), code.size() * sizeof(wchar_t));
+            SecureZeroMemory(current.code.data(), current.code.size());
+            expiry = current.expires_at;
+        }
+        if (LanCodeExpired(expiry)) {
             send(TypedMessage("error", "本机连接码已过期"));
             return {};
         }
@@ -714,7 +727,7 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
                 VerifyLanProof(host_nonce, viewer_nonce, role, viewer_hmac,
                     [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEquals, tls_digest);
         };
-        if (LanCodeExpired(expires_at)) {
+        if (LanCodeExpired(expiry)) {
             send(TypedMessage("error", "本机连接码已过期"));
             return {};
         }

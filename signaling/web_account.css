@@ -1,0 +1,230 @@
+.account-panel {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+    color: var(--ink);
+    background: radial-gradient(ellipse at 20% 42%, #588bff13, transparent 58%),
+                radial-gradient(ellipse at 90% 90%, #9974ff0d, transparent 54%), var(--page);
+    line-height: 1.5;
+}
+.account-panel :is(h1,h2,h3,p) { margin: 0; }
+.account-panel :is(button,a) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 9px;
+    background: none;
+    color: var(--muted);
+    text-decoration: none;
+    font-weight: 500;
+    transition: background .16s, color .16s, border-color .16s;
+}
+.account-panel button:enabled:hover { background: var(--tint); color: var(--link); }
+.account-panel :is(button,a):focus-visible { outline: 3px solid #7fa3ff; outline-offset: 2px; }
+.account-panel :is(button,a,.entry,.device-icon,#web-device-empty) svg:not(.platform) {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+.account-panel .icon-library { position: absolute; width: 0; height: 0; }
+.portal-bar, .portal-brand, .portal-actions, .session-user, .device-heading { display: flex; align-items: center; }
+.portal-bar {
+    width: min(100%, 1480px);
+    justify-content: space-between;
+    margin: 0 auto;
+    padding: 24px clamp(24px, 5vw, 84px);
+}
+.portal-brand { font-size: 21px; font-weight: 700; letter-spacing: -.7px; gap: 10px; white-space: nowrap; }
+.portal-brand svg { width: 36px; height: 36px; }
+.portal-actions, .session-user { gap: 10px; }
+.portal-actions button, .device-heading button { padding: 8px 10px; }
+.portal-actions #web-theme { padding: 9px; border: 1px solid var(--rule); background: var(--card); border-radius: 50%; }
+.portal-actions #web-theme:hover { color: var(--link); border-color: var(--link); }
+.session-user { margin-left: 10px; padding-left: 18px; border-left: 1px solid var(--rule); }
+#web-identity { max-width: 20vw; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.portal-stage { display: flex; flex: 1 0 auto; padding: 24px 32px clamp(48px, 10vh, 108px); }
+.portal-shell {
+    width: min(100%, 968px);
+    margin: auto;
+    display: grid;
+    grid-template-columns: 48% minmax(0, 1fr);
+    background: var(--card);
+    box-shadow: var(--shadow);
+    border-radius: 24px;
+    overflow: hidden;
+}
+.portal-hero { position: relative; background: #133487; color: #fff; }
+.portal-art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.hero-copy { position: absolute; bottom: 8.5%; left: 9%; right: 5%; }
+.hero-copy h2 { font-size: clamp(23px, 2.6vw, 30px); letter-spacing: .02em; }
+.hero-copy p { color: #d4e3ff; font-size: 14px; margin-top: 9px; }
+.portal-content { min-width: 0; padding: 48px clamp(36px, 4.6vw, 64px) 44px; }
+.account-panel form { display: block; width: auto; padding: 0; border: 0; background: transparent; }
+.account-panel h1 { font-size: 28px; line-height: 1.35; font-weight: 700; }
+.account-panel .account-hint { margin: 7px 0 28px; color: var(--muted); }
+.account-panel label { display: block; margin: 18px 0 8px; font-weight: 600; color: var(--ink); }
+.entry {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    padding: 0 13px;
+    border-radius: 10px;
+    background: var(--field);
+    border: 1px solid var(--rule);
+    color: var(--quiet);
+    transition: border-color .16s, box-shadow .16s;
+}
+.entry:focus-within { border-color: #517df8; box-shadow: 0 0 0 3px #3f74fe1a; color: var(--link); }
+.entry input {
+    min-width: 0;
+    width: 100%;
+    height: 46px;
+    padding: 0;
+    color: var(--ink);
+    border: 0;
+    outline: none;
+    background: none;
+}
+.entry input::placeholder { color: var(--quiet); }
+.entry .reveal { width: 40px; height: 38px; flex: none; margin-right: -9px; color: var(--quiet); }
+.reveal:not([aria-pressed=true]) path { display: none; }
+.account-panel button.primary {
+    margin-top: 26px;
+    width: 100%;
+    height: 48px;
+    gap: 10px;
+    background: var(--action);
+    box-shadow: 0 5px 12px #2956dd25;
+    color: #fff;
+    font-size: 16px;
+    font-weight: 600;
+}
+.account-panel button.primary:enabled:hover { background: #204edb; color: white; }
+.account-panel button[aria-busy=true] { opacity: .82; cursor: progress; }
+.account-panel button[aria-busy=true] svg { display: none; }
+.account-panel button[aria-busy=true]::after {
+    content: "";
+    width: 14px;
+    height: 14px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: portal-spin .8s linear infinite;
+}
+@keyframes portal-spin { to { transform: rotate(360deg); } }
+.account-panel #status { margin-top: 16px; color: var(--link); overflow-wrap: anywhere; }
+.account-panel #status[data-error] { color: var(--error); }
+.client-downloads { margin-top: 32px; }
+.client-downloads h2 {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--muted);
+}
+.client-downloads h2 span { font-size: 12px; color: var(--muted); }
+.client-downloads h2::before, .client-downloads h2::after { content: ""; flex: 1; height: 1px; background: var(--rule); }
+.client-links { display: flex; gap: 12px; margin-top: 16px; }
+.client-links a {
+    flex: 1;
+    height: 46px;
+    color: var(--ink);
+    border: 1px solid var(--rule);
+    font-weight: 600;
+    gap: 10px;
+}
+.account-panel .client-links a svg:last-child { width: 16px; color: var(--muted); }
+.client-links .platform { width: 20px; height: 20px; }
+.client-links a:hover { border-color: var(--link); color: var(--link); background: var(--tint); }
+.portal-shell:has(#web-login[hidden]) { display: block; width: min(100%, 1020px); background: transparent; box-shadow: none; overflow: visible; }
+.portal-shell:has(#web-login[hidden]) .portal-hero { display: none; }
+.portal-shell:has(#web-login[hidden]) .portal-content { padding: 0; }
+#web-devices { display: grid; grid-template-columns: 1.3fr 1fr; gap: 24px; }
+.saved-panel, .account-panel #web-connect-machine {
+    min-width: 0;
+    padding: 32px;
+    background: var(--card);
+    box-shadow: var(--shadow);
+    border-radius: 20px;
+}
+.device-heading { justify-content: space-between; gap: 8px; }
+.device-heading h1, #web-connect-machine h2, #guide-title { font-size: 22px; line-height: 37px; }
+#web-count { display: inline-block; vertical-align: middle; margin-left: 4px; padding: 2px 8px; border-radius: 8px; font-size: 13px; line-height: 1.5; color: var(--link); background: var(--tint); }
+#web-search-field { margin-top: 20px; }
+#web-search { height: 40px; }
+.device-list { list-style: none; margin: 12px 0 0; padding: 0; max-height: clamp(235px, 40dvh, 440px); overflow: auto; }
+.device-list li { display: flex; align-items: center; gap: 12px; padding: 16px 0; }
+.device-list li + li { border-top: 1px solid var(--rule); }
+.device-list div { min-width: 0; flex: 1; }
+.device-list strong { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
+.device-list small { display: block; margin-top: 3px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.device-list button { padding: 8px 13px; color: var(--link); background: var(--tint); }
+.device-list button:enabled:hover { color: white; background: var(--action); }
+.device-icon, .account-panel #web-device-empty svg { border-radius: 13px; color: var(--link); background: var(--tint); padding: 12px; display: inline-flex; }
+.account-panel #web-device-empty svg { width: 56px; height: 56px; padding: 14px; margin-bottom: 14px; }
+#web-device-empty { padding: 60px 0; text-align: center; color: var(--muted); }
+#web-device-empty strong { display: block; font-size: 16px; color: var(--ink); margin-bottom: 6px; }
+.account-panel .remember { display: flex; align-items: center; gap: 8px; color: var(--muted); font-weight: 400; cursor: pointer; }
+.remember input { width: 16px; height: 16px; margin: 0; accent-color: var(--action); }
+#web-devices:not([hidden]) ~ .client-downloads { width: min(100%, 440px); margin: 38px auto 0; }
+#web-devices:not([hidden]) ~ .client-downloads a { background: var(--card); }
+#web-guide { width: min(440px, calc(100% - 32px)); border: 1px solid var(--rule); padding: 26px; color: var(--ink); background: var(--card); box-shadow: var(--shadow); border-radius: 18px; }
+#web-guide::backdrop { background: #0c1a3866; }
+#web-guide h3 { margin: 20px 0 6px; font-size: 15px; }
+#web-guide p { color: var(--muted); line-height: 1.7; }
+#web-guide code { display: block; background: var(--tint); border-radius: 8px; padding: 12px; margin-top: 12px; user-select: all; }
+.account-panel ~ #retry-code { color: var(--ink); background: var(--card); box-shadow: var(--shadow); }
+.account-panel ~ #retry-code form { border: 1px solid var(--rule); background: var(--card); padding: 26px; }
+.account-panel ~ #retry-code :is(p,label) { color: var(--muted); }
+.account-panel ~ #retry-code #retry-code-error { color: var(--error); }
+.account-panel ~ #retry-code input { background: var(--field); border-color: var(--rule); }
+.account-panel ~ #retry-code button { color: white; background: var(--action); }
+.account-panel ~ #retry-code #cancel-retry-code { color: var(--link); background: var(--tint); }
+@media (max-width: 900px) {
+    .portal-shell { grid-template-columns: 44% minmax(0, 1fr); }
+    .portal-content { padding: 36px 30px; }
+    .hero-copy p { font-size: 12px; }
+    #web-devices { gap: 14px; grid-template-columns: 1fr 1fr; }
+    .saved-panel, .account-panel #web-connect-machine { padding: 22px; }
+}
+@media (max-width: 760px) {
+    .portal-bar { padding: 16px; }
+    .portal-brand { font-size: 17px; gap: 7px; }
+    .portal-brand svg { width: 30px; height: 30px; }
+    .portal-actions, .session-user { gap: 4px; }
+    .session-user { margin-left: 0; padding-left: 0; border: 0; }
+    #web-identity, .portal-hero { display: none; }
+    .portal-stage { padding: 14px 16px 32px; }
+    .portal-shell { display: block; width: min(100%, 440px); border-radius: 18px; }
+    .portal-shell:has(#web-login[hidden]) { width: min(100%, 520px); }
+    #web-devices { grid-template-columns: minmax(0, 1fr); }
+    #web-device-empty { padding: 16px 0; }
+    .device-list { max-height: 228px; }
+    .entry input { font-size: 16px; }
+}
+@media (max-width: 430px) {
+    .portal-content, .saved-panel, .account-panel #web-connect-machine { padding: 24px 20px; }
+    .portal-actions button { padding: 8px 6px; }
+    .portal-actions #web-help, .portal-actions #web-sign-out { font-size: 0; gap: 0; width: 36px; }
+    .client-links { gap: 8px; }
+    .client-links a { gap: 6px; font-size: 13px; }
+    .device-list li { gap: 8px; }
+    .device-list button { padding: 8px; }
+    .device-list button svg, .client-links a svg:last-child { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .account-panel button[aria-busy=true]::after { animation: none; }
+}

@@ -55,6 +55,7 @@ bool BrowserClipboardPacket(const PluginPacket& packet, bool incoming) noexcept 
     const auto type = packet.type;
     if (packet.id == "clipboard-sync") {
         if (incoming) return type == "manual_hello" || type == "read_text" || type == "write_text" || type == "watch_copy";
+        if (type == "clipboard_changed") return packet.payload.empty();
         return type == "manual_ready" || type == "text_result" || type == "text_written" ||
             type == "text_error" || type == "unavailable" || type == "copy_supported" || type == "copy_armed";
     }

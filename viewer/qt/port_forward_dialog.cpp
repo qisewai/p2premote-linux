@@ -257,11 +257,19 @@ void PortForwardDialog::showEditorError(const QString& error) {
 
 void PortForwardDialog::finishWaiting() {
     if (!startingRule()) return;
+    waiting_for_code_ = false;
     connecting_.invalidate();
     waiting_for_tunnel_.invalidate();
     progress_->hide();
     updateActionButtons();
     emit usageChanged();
+}
+
+void PortForwardDialog::waitForConnectionCode(bool waiting) {
+    if (!startingRule()) return;
+    waiting_for_code_ = waiting;
+    if (waiting) progress_->setStage(P2P_WAITING, QStringLiteral("等待重新输入连接码…"));
+    else connecting_.restart();
 }
 
 void PortForwardDialog::startRule() {
@@ -376,7 +384,7 @@ void PortForwardDialog::refresh() {
         status_pill_->style()->polish(status_pill_);
     }
 
-    if (startingRule()) {
+    if (startingRule() && !waiting_for_code_) {
         if (supported) {
             addRule();
             return;

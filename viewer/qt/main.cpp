@@ -51,7 +51,7 @@ int main(int argc, char* argv[]) {
 #if defined(Q_OS_WIN)
     const QCommandLineOption ice(QStringLiteral("ice-trace"), QStringLiteral("记录 ICE 诊断"), QStringLiteral("目录"));
     const QCommandLineOption latency(QStringLiteral("latency-trace"), QStringLiteral("记录延迟诊断"), QStringLiteral("目录"));
-    const QCommandLineOption lan_host(QStringLiteral("lan-host"), QStringLiteral("启动局域网无人值守被控模式"));
+    const QCommandLineOption lan_host(QStringLiteral("lan-host"), QStringLiteral("开启局域网被控"));
     const QCommandLineOption lan_port(QStringLiteral("lan-port"), QStringLiteral("局域网监听端口"), QStringLiteral("端口"));
     QCommandLineOption elevated_restart(QStringLiteral("elevated-restart"));
     elevated_restart.setFlags(QCommandLineOption::HiddenFromHelp);

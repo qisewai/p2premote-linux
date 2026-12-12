@@ -1,6 +1,7 @@
 #pragma once
 
 #include <p2premote/lan_trust.h>
+#include <p2premote/lan_device.h>
 
 #include <atomic>
 #include <cstdint>
@@ -40,7 +41,8 @@ public:
 
     LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
         Callbacks callbacks, std::uint16_t discovery_port = kDefaultDiscoveryPort, bool device_trust = false,
-        std::unique_ptr<LanTrustHost> trust = {}, std::string lan_host_id = {}, std::int64_t expires_at = 0);
+        std::unique_ptr<LanTrustHost> trust = {}, std::string lan_host_id = {}, std::int64_t expires_at = 0,
+        HostConnectionCodeSource connection_code = {});
     ~LanSignalServer();
 
     LanSignalServer(const LanSignalServer&) = delete;
@@ -68,6 +70,7 @@ private:
     std::unique_ptr<LanTrustHost> trust_;
     std::string lan_host_id_;
     std::int64_t code_expires_at_{};
+    HostConnectionCodeSource connection_code_;
     std::mutex mutex_;
     std::string machine_number_;
     std::atomic_bool machine_number_changed_{};

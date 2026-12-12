@@ -2,6 +2,8 @@
 
 #include "signal_socket.h"
 
+#include <p2premote/lan_device.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -39,7 +41,7 @@ public:
     DirectSignalServer(std::shared_ptr<StreamEvents> events, std::wstring bind_address, std::uint16_t port,
         std::wstring access_code, std::uint16_t discovery_port = kLanDiscoveryPort, bool browser_enabled = false,
         std::shared_ptr<LanTrustHost> trust = {}, std::filesystem::path browser_certificate_dir = {},
-        std::string lan_host_id = {}, std::int64_t expires_at = 0);
+        std::string lan_host_id = {}, std::int64_t expires_at = 0, HostConnectionCodeSource connection_code = {});
     ~DirectSignalServer() override;
 
     void Send(std::string kind, std::string payload = {}) override;
@@ -52,7 +54,8 @@ public:
 private:
     void Run(std::stop_token stop, std::wstring bind_address, std::uint16_t port, std::wstring access_code,
         std::uint16_t discovery_port, bool browser_enabled, std::shared_ptr<LanTrustHost> trust,
-        const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at);
+        const std::filesystem::path& browser_certificate_dir, std::string_view lan_host_id, std::int64_t expires_at,
+        const HostConnectionCodeSource& connection_code);
 
     std::shared_ptr<StreamEvents> events_;
     std::mutex mutex_;

@@ -33,6 +33,7 @@ struct HostConfig {
     std::string access_code;
     std::string lan_host_id;
     std::int64_t lan_code_expires_at{};
+    HostConnectionCodeSource connection_code;
     std::string display_name;
     std::uint16_t port{kDefaultLanPort};
     std::uint16_t discovery_port{kDefaultDiscoveryPort};

@@ -549,6 +549,20 @@ int32_t p2p_service_configure_lan_identity(p2p_stream* stream, int64_t expires_a
     });
 }
 
+int32_t p2p_service_set_code_source(p2p_stream* stream, p2p_service_code_source source, void* context) {
+    return Guard([&] {
+        if (!source) throw std::invalid_argument("Missing host connection code source");
+        Required(stream).session.SetHostConnectionCodeSource([source, context] {
+            char code[64]{};
+            HostConnectionCode current;
+            const auto size = source(context, code, sizeof(code), &current.expires_at);
+            if (size <= sizeof(code)) current.code.assign(code, size);
+            SecureZeroMemory(code, sizeof(code));
+            return current;
+        });
+    });
+}
+
 int32_t p2p_service_set_lan_machine_number(p2p_stream* stream, const char* number) {
     return Guard([&] { Required(stream).session.SetLanMachineNumber(number ? number : ""); });
 }

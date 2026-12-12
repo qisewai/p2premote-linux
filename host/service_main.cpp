@@ -46,6 +46,57 @@ using namespace p2premote::service;
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
 
+struct ClearPlaintext {
+    std::string& value;
+    ~ClearPlaintext() { SecureZeroMemory(value.data(), value.size()); }
+};
+
+std::string GenerateConnectionCode() {
+    unsigned char bytes[8]{};
+    if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return {};
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string code(sizeof(bytes) * 2, '\0');
+    for (std::size_t i = 0; i < sizeof(bytes); ++i) {
+        code[i * 2] = hex[bytes[i] >> 4];
+        code[i * 2 + 1] = hex[bytes[i] & 0x0f];
+    }
+    SecureZeroMemory(bytes, sizeof(bytes));
+    return code;
+}
+
+winrt::handle LockServiceDirectory(const std::filesystem::path& root);
+
+std::optional<HostConnectionCode> RenewHostConnectionCode(const std::filesystem::path& directory) {
+    const auto lock = LockServiceDirectory(directory.parent_path());
+    if (!lock) return std::nullopt;
+    const auto path = directory / L"host.dat";
+    auto raw = ReadEncryptedConfig(path);
+    if (!raw) return std::nullopt;
+    const ClearPlaintext clear_raw{*raw};
+    try {
+        auto config = JsonObject::Parse(winrt::to_hstring(*raw));
+        const auto expiry = config.GetNamedNumber(L"connection_code_expires_at", 0);
+        if (expiry < 0 || expiry > 4'102'444'800.0 || !LanCodeExpired(static_cast<std::int64_t>(expiry))) return std::nullopt;
+        HostConnectionCode next{GenerateConnectionCode(), NewConnectionCodeExpiry()};
+        if (next.code.empty()) return std::nullopt;
+        config.SetNamedValue(L"connection_code", JsonValue::CreateStringValue(winrt::to_hstring(next.code)));
+        config.SetNamedValue(L"connection_code_expires_at", JsonValue::CreateNumberValue(static_cast<double>(next.expires_at)));
+        auto updated = winrt::to_string(config.Stringify());
+        const ClearPlaintext clear_updated{updated};
+        const auto suffix = UniqueSuffix();
+        if (suffix.empty()) return std::nullopt;
+        const auto temporary = directory / (L"host-" + suffix + L".tmp");
+        if (!WriteEncryptedConfig(temporary, updated, false)) return std::nullopt;
+        if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileW(temporary.c_str());
+            return std::nullopt;
+        }
+        return next;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 struct HostConfig {
     std::wstring server;
     std::wstring user;
@@ -62,7 +113,6 @@ struct HostConfig {
     std::string lan_access_code;
     std::int64_t lan_code_expires_at{};
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
-    bool unattended{};
     std::wstring client_path, client_hash;
 
     int monitor_index{};
@@ -204,7 +254,6 @@ std::optional<HostConfig> ParseHostConfig(const std::string& json_utf8) {
             ? static_cast<std::uint16_t>(raw_port) : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
         cfg.client_path = obj.GetNamedString(L"client_path", L"");
         cfg.client_hash = obj.GetNamedString(L"client_hash", L"");
-        cfg.unattended = obj.GetNamedBoolean(L"unattended", false);
         return cfg;
     } catch (...) {
         return std::nullopt;
@@ -229,7 +278,6 @@ struct WorkerSharedStatus {
     std::int64_t lan_code_expires_at{};
     DWORD lan_client_pid{};
     bool lan_desktop_control{};
-    bool unattended{};
     int monitor_index{};
     std::wstring user;
     std::wstring device_id;
@@ -239,6 +287,16 @@ struct WorkerSharedStatus {
     std::wstring status{L"服务已启动，正在初始化…"};
     std::wstring lan_status;
 };
+
+size_t ReadHostConnectionCode(void* context, char* code, size_t capacity, int64_t* expires_at) {
+    auto& shared = *static_cast<WorkerSharedStatus*>(context);
+    const std::lock_guard lock(shared.mutex);
+    const auto size = shared.lan_access_code.size();
+    if (size > capacity || size == 0) return 0;
+    std::memcpy(code, shared.lan_access_code.data(), size);
+    *expires_at = shared.lan_code_expires_at;
+    return size;
+}
 
 std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     const std::lock_guard lock(shared.mutex);
@@ -265,7 +323,6 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     }
     obj.SetNamedValue(L"lan_state", JsonValue::CreateNumberValue(shared.lan_state));
     obj.SetNamedValue(L"lan_desktop_control", JsonValue::CreateBooleanValue(shared.lan_desktop_control));
-    obj.SetNamedValue(L"unattended", JsonValue::CreateBooleanValue(shared.unattended));
     obj.SetNamedValue(L"monitor_index", JsonValue::CreateNumberValue(shared.monitor_index));
     obj.SetNamedValue(L"user", JsonValue::CreateStringValue(shared.user));
     obj.SetNamedValue(L"device_id", JsonValue::CreateStringValue(shared.machine_enabled ? L"" : shared.device_id));
@@ -594,6 +651,7 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
             p2p_stream_create_lan_v2(1, nullptr, &settings), p2p_stream_destroy);
         if (!stream || p2p_service_configure_lan_identity(stream.get(), cfg.lan_code_expires_at) != P2P_OK ||
+            p2p_service_set_code_source(stream.get(), ReadHostConnectionCode, &shared) != P2P_OK ||
             p2p_service_enable_lan_browser(stream.get(), 1) != P2P_OK ||
             p2p_service_start_console_host(stream.get()) != P2P_OK) {
             const std::wstring error = CoreError(L"无法启动局域网接收");
@@ -645,7 +703,8 @@ void RunMachineHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, Worke
         SetWorkerStatus(shared, P2P_WAITING, L"正在向公网服务注册本机…", false, L"");
         std::unique_ptr<p2p_stream, decltype(&p2p_stream_destroy)> stream(
             p2p_stream_create_machine_v1(1, nullptr, &machine, nullptr), p2p_stream_destroy);
-        if (!stream || p2p_service_start_console_host(stream.get()) != P2P_OK) {
+        if (!stream || p2p_service_set_code_source(stream.get(), ReadHostConnectionCode, &shared) != P2P_OK ||
+            p2p_service_start_console_host(stream.get()) != P2P_OK) {
             SetWorkerStatus(shared, P2P_STOPPED, CoreError(L"无法启动公网接收"));
             exit.Pending(5000);
             continue;
@@ -822,10 +881,16 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             sleep_interruptible(3000);
             continue;
         }
+        if (LanCodeExpired(cfg->lan_code_expires_at)) {
+            if (auto code = RenewHostConnectionCode(directory)) {
+                SecureZeroMemory(cfg->lan_access_code.data(), cfg->lan_access_code.size());
+                cfg->lan_access_code = std::move(code->code);
+                cfg->lan_code_expires_at = code->expires_at;
+            }
+        }
 
         const bool account_cloud = cfg->HasCloud() && !cfg->HasMachine();
-        const bool watch_client = !cfg->unattended || account_cloud || cfg->HasLan();
-        const auto client = watch_client ? watch.Refresh() : ClientPresence{};
+        const auto client = watch.Refresh();
         const bool foreground = account_cloud && client.diagnostics;
         const bool run_cloud = cfg->HasMachine() || (account_cloud && !foreground);
         const bool run_lan = cfg->HasLan();
@@ -862,7 +927,6 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             SecureZeroMemory(shared.lan_access_code.data(), shared.lan_access_code.size());
             shared.lan_access_code = cfg->lan_access_code;
             shared.lan_code_expires_at = cfg->lan_code_expires_at;
-            shared.unattended = cfg->unattended;
             shared.monitor_index = cfg->monitor_index;
             if (!run_cloud) {
                 shared.state = P2P_IDLE;
@@ -878,7 +942,7 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             }
         }
 
-        if (!cfg->unattended && !client.pid) {
+        if (!client.pid) {
             SetWorkerStatus(shared, P2P_IDLE, L"[系统服务] 已休眠（前台软件未运行，已禁止远程连接）",
                 false, cfg->device_id, cfg->user, cfg->monitor_index);
             if (run_lan) {
@@ -894,14 +958,22 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
         const auto active_stop = session_stop.get();
         const WorkerExit stream_exit{active_stop};
         std::jthread client_watcher([&](std::stop_token token) {
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            auto expiry = cfg->lan_code_expires_at;
+            ULONGLONG next_renewal{};
             while (!token.stop_requested() && !worker_exit.Pending(100)) {
-                if (!watch_client) continue;
                 const auto presence = watch.Refresh();
-                if (run_lan) {
-                    const std::lock_guard lock(shared.mutex);
-                    shared.lan_client_pid = presence.pid;
+                if (presence.pid != client.pid) break;
+                const auto now = GetTickCount64();
+                if (now >= next_renewal && LanCodeExpired(expiry)) {
+                    next_renewal = now + 1000;
+                    if (auto code = RenewHostConnectionCode(directory)) {
+                        const std::lock_guard lock(shared.mutex);
+                        SecureZeroMemory(shared.lan_access_code.data(), shared.lan_access_code.size());
+                        shared.lan_access_code = std::move(code->code);
+                        shared.lan_code_expires_at = expiry = code->expires_at;
+                    }
                 }
-                if ((!cfg->unattended && !presence.pid) || (foreground && presence.pid != client.pid)) break;
                 if (account_cloud && presence.diagnostics != foreground) {
                     const std::lock_guard lock(shared.mutex);
                     const auto busy = [](int state) {
@@ -1163,10 +1235,7 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
     if (patch && !service) return mode == L"--disable-cloud" ? 0 : 4;
     auto config = ReadEncryptedConfig(patch ? previous / L"host.dat" : std::filesystem::path(staging_path));
     if (!config || !ParseHostConfig(*config)) return 2;
-    struct ClearPlaintext {
-        std::string& value;
-        ~ClearPlaintext() { SecureZeroMemory(value.data(), value.size()); }
-    } clear{*config};
+    const ClearPlaintext clear{*config};
     try {
         auto obj = JsonObject::Parse(winrt::to_hstring(*config));
         if (mode == L"--install" && obj.HasKey(L"update")) {
@@ -1202,9 +1271,8 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             for (auto key : {L"server", L"user", L"password", L"installation_id", L"device_id"}) {
                 if (obj.HasKey(key)) obj.Remove(key);
             }
-        } else if (mode == L"--enable-unattended" || mode == L"--disable-unattended") {
-            obj.SetNamedValue(L"unattended", JsonValue::CreateBooleanValue(mode == L"--enable-unattended"));
         }
+        if (obj.HasKey(L"unattended")) obj.Remove(L"unattended");
         auto lan_code = winrt::to_string(obj.GetNamedString(L"connection_code", L""));
         auto code_expiry = obj.GetNamedNumber(L"connection_code_expires_at", 0);
         if (lan_code.empty()) {
@@ -1219,20 +1287,14 @@ int InstallAndStartService(const std::wstring& staging_path, std::wstring_view m
             }
         }
         ClearPlaintext clear_lan_code{lan_code};
-        if (lan_code.empty()) {
-            unsigned char bytes[8]{};
-            if (BCryptGenRandom(nullptr, bytes, sizeof(bytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return 3;
-            constexpr char hex[] = "0123456789abcdef";
+        if (code_expiry < 0 || code_expiry > 4'102'444'800.0) return 2;
+        if (lan_code.empty() || LanCodeExpired(static_cast<std::int64_t>(code_expiry))) {
             SecureZeroMemory(lan_code.data(), lan_code.size());
-            lan_code.clear();
-            for (const auto byte : bytes) {
-                lan_code.push_back(hex[byte >> 4]);
-                lan_code.push_back(hex[byte & 0x0f]);
-            }
-            SecureZeroMemory(bytes, sizeof(bytes));
-            code_expiry = static_cast<double>(std::time(nullptr) + 24 * 60 * 60);
+            lan_code = GenerateConnectionCode();
+            if (lan_code.empty()) return 3;
+            code_expiry = static_cast<double>(NewConnectionCodeExpiry());
         }
-        if (!p2premote::ValidMachineCode(lan_code) || code_expiry < 0 || code_expiry > 4'102'444'800.0) return 2;
+        if (!ValidMachineCode(lan_code)) return 2;
         obj.SetNamedValue(L"connection_code", JsonValue::CreateStringValue(winrt::to_hstring(lan_code)));
         obj.SetNamedValue(L"connection_code_expires_at", JsonValue::CreateNumberValue(code_expiry));
         for (const auto key : {L"lan_access_code", L"machine_code", L"machine_code_expires_at"}) {
@@ -1340,7 +1402,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         }
         if (arg == L"--service" || arg == L"--desktop-worker" || arg == L"--console-client-watch" || arg == L"--user-agent" ||
             arg == L"--install" || arg == L"--uninstall" ||
-            arg == L"--upgrade" || arg == L"--enable-unattended" || arg == L"--disable-unattended" || arg == L"--disable-cloud") {
+            arg == L"--upgrade" || arg == L"--disable-cloud") {
             mode = arg;
         } else if (arg == L"--config-file" && i + 1 < argc) {
             config_file = argv[++i];
@@ -1387,8 +1449,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         };
         return StartServiceCtrlDispatcherW(table) ? 0 : 1;
     }
-    if (mode == L"--install" || mode == L"--upgrade" || mode == L"--enable-unattended" || mode == L"--disable-unattended" ||
-        mode == L"--disable-cloud") {
+    if (mode == L"--install" || mode == L"--upgrade" || mode == L"--disable-cloud") {
         winrt::init_apartment();
         return InstallAndStartService(config_file, mode);
     }

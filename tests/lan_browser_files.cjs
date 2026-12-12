@@ -11,6 +11,194 @@ const { chromium } = require("playwright");
 const web = path.resolve(__dirname, "../signaling/cmd/minirtcsignal/web");
 const token = "a".repeat(64);
 
+async function checkRemotePaste(page, origin) {
+    await page.goto(origin + "/?lan-service=1");
+    await page.evaluate(() => {
+        window.localText = "old controller text";
+        window.hostWrites = [];
+        window.shortcuts = [];
+        Object.defineProperty(navigator, "permissions", {value: undefined});
+        Object.defineProperty(navigator, "clipboard", {value: {
+            readText: async () => window.localText,
+            writeText: async () => { throw new Error("Clipboard write denied"); },
+        }});
+        const channel = Object.assign(new EventTarget(), {
+            readyState: "open", bufferedAmount: 0,
+            send(data) {
+                const {type, payload} = readClipboardPacket(data);
+                if (type === "write_text") window.hostWrites.push(payload.slice(payload.indexOf("\n") + 1));
+            },
+        });
+        desktopInput.hidden = false;
+        desktopInput.focus();
+        const clipboard = new LanClipboard(channel, () => channel, desktopInput, key => window.shortcuts.push(key));
+        active = {clipboard};
+        // Use the mocked readText path without touching the test machine's clipboard.
+        desktopInput.addEventListener("keydown", event => {
+            if (event.code === "KeyV" && event.ctrlKey) event.preventDefault();
+        });
+        window.deliver = (type, value = "") => {
+            const payload = clipboard.pending ? clipboard.pending.id + "\n" + value : value;
+            clipboard.receive(clipboardPacket(type, payload));
+        };
+        clipboard.receive(clipboardPacket("manual_ready", "1"));
+        clipboard.receive(clipboardPacket("copy_supported", "1"));
+        clipboard.readPermission = {state: "granted"};
+    });
+    const paste = () => page.keyboard.press("Control+v");
+    await page.locator("#file-clip-toggle").click();
+    assert.equal(await page.locator("#file-clipboard-controls").isVisible(), true);
+    await page.locator("#close-clipboard").click();
+    assert.equal(await page.locator("#file-clipboard-controls").isHidden(), true);
+    assert.equal(await page.locator("#file-clip-toggle").getAttribute("aria-expanded"), "false");
+    // Menu actions on the host only produce mouse input and a change notice.
+    // A focus-triggered write can arrive on the plugin channel after the click.
+    await page.evaluate(async () => {
+        desktopInput.blur();
+        desktopInput.focus();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(await page.evaluate(() => hostWrites), [], "First click sent controller clipboard text");
+    await page.evaluate(async () => {
+        deliver("clipboard_changed");
+        desktopInput.blur();
+        window.localText = "unrelated controller text";
+        desktopInput.focus();
+        await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    assert.deepEqual(await page.evaluate(() => hostWrites), [], "Refocusing overwrote a host menu copy");
+    await page.keyboard.press("Control+c");
+    await page.evaluate(() => {
+        deliver("copy_armed");
+        deliver("text_result", "new remote text");
+    });
+    await page.waitForFunction(() => !active.clipboard.localWrite);
+    await paste();
+    await paste();
+    assert.deepEqual(await page.evaluate(() => hostWrites), [], "Stale controller text replaced the remote copy");
+    assert.deepEqual(await page.evaluate(() => shortcuts), ["KeyC", "KeyV", "KeyV"]);
+    await page.keyboard.press("Control+x");
+    await paste();
+    assert.deepEqual(await page.evaluate(() => hostWrites), [], "Pasting after cut replaced the remote clipboard");
+    assert.deepEqual(await page.evaluate(() => shortcuts), ["KeyC", "KeyV", "KeyV", "KeyV"]);
+    await page.keyboard.press("Control+c");
+    await paste();
+    await page.evaluate(() => {
+        deliver("copy_armed");
+        deliver("text_result", "");
+    });
+    assert.deepEqual(await page.evaluate(() => shortcuts.slice(-2)), ["KeyC", "KeyV"],
+        "A quick paste of non-text data must stay on the host");
+    await page.evaluate(() => {
+        desktopInput.blur();
+        window.localText = "new controller text";
+        desktopInput.focus();
+    });
+    const beforeAck = await page.evaluate(() => shortcuts.length);
+    await paste();
+    await page.waitForFunction(() => active.clipboard.pending?.type === "write_text");
+    assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text"]);
+    assert.equal(await page.evaluate(() => shortcuts.length), beforeAck);
+    await page.evaluate(() => deliver("text_written"));
+    assert.deepEqual(await page.evaluate(count => shortcuts.slice(count), beforeAck), ["KeyV"]);
+    const beforeMenuCopy = await page.evaluate(() => shortcuts.length);
+    await page.evaluate(() => {
+        active.clipboard.readPermission = {state: "denied"};
+        deliver("clipboard_changed");
+    });
+    await paste();
+    assert.deepEqual(await page.evaluate(count => shortcuts.slice(count), beforeMenuCopy), ["KeyV"]);
+    assert.equal(await page.evaluate(() => active.clipboard.localPaste === undefined), true);
+    await page.evaluate(() => {
+        desktopInput.blur();
+        desktopInput.focus();
+        active.clipboard.readPermission = {state: "granted"};
+        navigator.clipboard.readText = () => new Promise(resolve => { window.finishRead = resolve; });
+    });
+    await paste();
+    await page.waitForFunction(() => !!window.finishRead);
+    await page.keyboard.press("Control+x");
+    await page.evaluate(() => window.finishRead("stale paste read"));
+    await paste();
+    assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text"],
+        "An earlier paste read must not overwrite a later remote cut");
+    assert.equal(await page.evaluate(() => shortcuts.length), beforeMenuCopy + 2);
+    await page.evaluate(() => {
+        const clipboard = active.clipboard;
+        clipboard.text.value = "sidebar text";
+        clipboard.text.dispatchEvent(new Event("input"));
+        clipboard.sendButton.click();
+        deliver("text_written");
+    });
+    assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text", "sidebar text"]);
+    assert.equal(await page.evaluate(() => shortcuts.length), beforeMenuCopy + 2, "Send must not trigger a paste");
+    await page.evaluate(() => active.clipboard.close());
+}
+
+async function checkConnectionCodeRetry(page, origin) {
+    const unavailable = "机器号或验证码不正确，或设备暂不可连接";
+    const attempts = [];
+    await page.routeWebSocket(/\/signal\/web$/, socket => {
+        socket.onMessage(message => {
+            const event = JSON.parse(message);
+            if (event.type !== "join_machine_browser") return;
+            attempts.push(event.payload);
+            if (attempts.length < 3) socket.send(JSON.stringify({type: "error", payload: unavailable}));
+        });
+    });
+    await page.goto(origin + "/?account=1");
+    await page.evaluate(() => {
+        window.savedDevices = [];
+        window.endedConnections = 0;
+        window.addEventListener("web-device-saved", event => window.savedDevices.push(event.detail));
+        window.addEventListener("web-device-ended", () => ++window.endedConnections);
+        window.dispatchEvent(new CustomEvent("web-device-connect", {detail: {
+            device: "123456789", code: "old-code",
+            saveOnCodeRetry: {replaceOnly: true},
+        }}));
+    });
+
+    const prompt = page.getByRole("dialog", {name: "重新输入连接码"});
+    const code = prompt.getByLabel("被控端当前的连接码");
+    const reconnect = prompt.getByRole("button", {name: "重新连接"});
+    await prompt.getByText(unavailable).waitFor();
+    await code.fill("short");
+    await reconnect.click();
+    await prompt.getByRole("alert").waitFor();
+    assert.deepEqual(attempts, ["123456789"]);
+    await code.fill("wrong-code");
+    await reconnect.click();
+    await prompt.getByText(unavailable).waitFor();
+    assert.equal(await code.inputValue(), "");
+    assert.equal(await page.evaluate(() => window.endedConnections), 0);
+    assert.deepEqual(await page.evaluate(() => window.savedDevices), []);
+    await code.fill("current-code");
+    await code.press("Enter");
+    await prompt.waitFor({state: "hidden"});
+    await page.waitForFunction(() => active?.code === "current-code" && active.socket.readyState === WebSocket.OPEN);
+    await page.evaluate(() => {
+        Object.defineProperty(desktop, "videoWidth", {value: 1280});
+        active.control = {readyState: "open", send() {}};
+        startDesktop(active);
+    });
+    assert.deepEqual(attempts, ["123456789", "123456789", "123456789"]);
+    assert.deepEqual(await page.evaluate(() => window.savedDevices), [
+        {number: "123456789", code: "current-code", replaceOnly: true},
+    ]);
+
+    await page.routeWebSocket(/\/signal$/, socket => {
+        socket.send(JSON.stringify({type: "error", payload: "本机连接码已过期"}));
+    });
+    await page.goto(origin + "/?lan-service=1");
+    await page.locator("#code").fill("expired-code");
+    await page.locator("#start").click();
+    await prompt.getByText("本机连接码已过期").waitFor();
+    await page.keyboard.press("Escape");
+    await prompt.waitFor({state: "hidden"});
+    assert.equal(await page.evaluate(() => active === undefined && codeRetry === undefined), true);
+    assert.equal(await page.locator("#start").isEnabled(), true);
+}
+
 async function main() {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "p2p-browser-smoke-"));
     let browser, secure, plain, origin;
@@ -40,6 +228,8 @@ async function main() {
         }
         const names = {
             "/": ["index.html", "text/html; charset=utf-8"],
+            "/lan-auth.js": ["lan-auth.js", "application/javascript; charset=utf-8"],
+            "/clipboard-sync.js": ["clipboard-sync.js", "application/javascript; charset=utf-8"],
             "/viewer.js": ["viewer.js", "application/javascript; charset=utf-8"],
             "/viewer.css": ["viewer.css", "text/css; charset=utf-8"],
         };
@@ -48,6 +238,10 @@ async function main() {
         let body = fs.readFileSync(path.join(web, name), "utf8");
         if (url.searchParams.has("account") && name === "index.html") {
             body = body.replace("</head>", '<meta name="p2premote-account" content="1"></head>');
+        }
+        if (url.searchParams.has("lan-service") && name === "index.html") {
+            body = body.replace('<script src="/viewer.js"',
+                '<script src="/lan-auth.js" defer></script><script src="/clipboard-sync.js" defer></script><script src="/viewer.js"');
         }
         response.writeHead(200, {"content-type": contentType, "content-security-policy":
             "default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'"}).end(body);
@@ -86,6 +280,20 @@ async function main() {
         assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
         await authorize();
         await page.locator("#control-center").click();
+        const workspace = page.locator("#workspace");
+        const theme = await workspace.getAttribute("data-theme");
+        assert.ok(["light", "dark"].includes(theme));
+        await page.locator("#session-theme").click();
+        assert.notEqual(await workspace.getAttribute("data-theme"), theme);
+        await page.keyboard.press("Escape");
+        assert.equal(await page.locator("#quality-panel").isHidden(), true);
+        assert.equal(await page.locator("#control-center").getAttribute("aria-expanded"), "false");
+        await page.locator("#toolbar-toggle").click();
+        assert.equal(await page.locator("#toolbar-controls").isHidden(), true);
+        await page.locator("#toolbar-toggle").click();
+        await page.locator("#control-center").click();
+        await page.locator("#session-theme").click();
+        assert.equal(await workspace.getAttribute("data-theme"), theme);
         await page.locator("#lan-file-controls summary").click();
         await page.locator("#lan-upload-file").setInputFiles({
             name: "测试.txt", mimeType: "text/plain", buffer: Buffer.from("hello"),
@@ -281,7 +489,10 @@ async function main() {
         });
         assert.deepEqual(sound, {blocked: true, enabled: true, muted: true, viewOnly: true, settings: [1, 0, 1, 0]});
         console.log("PASS blocked autoplay leaves video connected and the speaker switch retries and mutes audio");
-        console.log("PASS LAN browser uploads, downloads, disconnect, HTTPS, account scope and feedback without an ICE pair");
+        await checkConnectionCodeRetry(page, origin);
+        await checkRemotePaste(page, origin);
+        console.log("PASS host menu copy across focus changes, shortcuts, and explicit clipboard sends");
+        console.log("PASS LAN browser transfers, media feedback, and LAN and account connection code retry");
         console.log("PASS closing the old control channel waits for the relay commit result");
         console.log("PASS a repeated click leaves the relay switch pending");
         console.log("PASS the relay commits only after the player presents pixels from the new source");

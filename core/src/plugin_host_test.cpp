@@ -510,6 +510,8 @@ int TestClipboard(const std::filesystem::path& root) {
     Deliver(web_host, {"clipboard-sync", "manual_hello", "1"});
     Check(web_log.Wait({"clipboard-sync", "manual_ready", "1"}), "Browser clipboard could not negotiate");
     Check(clipboard.Put(L"被控端现有文本\r\nOffice"), "Could not prepare text for the browser read");
+    Check(web_log.Wait({"clipboard-sync", "clipboard_changed", ""}),
+        "A local copy did not notify the web viewer to paste on the host");
     Deliver(web_host, {"clipboard-sync", "read_text", "2"});
     Check(web_log.Wait({"clipboard-sync", "text_result", "2\n被控端现有文本\r\nOffice"}),
         "The requested text did not match the Win32 clipboard");

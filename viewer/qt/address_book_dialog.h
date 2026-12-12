@@ -28,6 +28,7 @@ public:
     using Request = std::function<bool(unsigned, const QByteArray&)>;
     using Connect = std::function<void(const QString&, const QString&, const QString&)>;
     using Changed = std::function<void()>;
+    enum class SaveMode { edit, preserve_name, update_code };
 
     AddressBookDialog(QString user, QByteArray secret, Request request, Connect connect, Changed on_changed, QWidget* parent);
     ~AddressBookDialog() override;
@@ -39,7 +40,7 @@ public:
     std::optional<Entry> find(const QString& number) const;
     void load();
     void refreshStatuses();
-    void saveDevice(const QString& number, const QString& name, const QString& code, bool preserve_name = false);
+    void saveDevice(const QString& number, const QString& name, const QString& code, SaveMode mode = SaveMode::edit);
     void addDevice();
     void editDevice(const QString& number);
     void removeDevice(const QString& number);
@@ -60,7 +61,7 @@ private:
 
     QString user_;
     QByteArray secret_, key_, salt_, legacy_secret_;
-    struct SavedDevice { QString number, name, code; bool preserve_name; };
+    struct SavedDevice { QString number, name, code; SaveMode mode; };
     std::deque<SavedDevice> deferred_;
     Request request_;
     Connect connect_;

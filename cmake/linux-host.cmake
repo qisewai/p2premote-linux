@@ -236,7 +236,8 @@ set_tests_properties(linux_host_test PROPERTIES TIMEOUT 10)
 find_program(P2PREMOTE_TEST_PYTHON python3)
 if(P2PREMOTE_TEST_PYTHON)
     add_test(NAME linux_service_lifecycle_test COMMAND "${P2PREMOTE_TEST_PYTHON}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/host/linux/service_lifecycle_test.py" "$<TARGET_FILE:p2premote_linux_host>")
+        "${CMAKE_CURRENT_SOURCE_DIR}/host/linux/service_lifecycle_test.py" "$<TARGET_FILE:p2premote_linux_host>"
+        "${CMAKE_INSTALL_FULL_LIBEXECDIR}/p2premote/gui/p2premote")
     set_tests_properties(linux_service_lifecycle_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 25)
     add_test(NAME linux_tarball_install_test COMMAND "${P2PREMOTE_TEST_PYTHON}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/p2prelease/install_test.py"

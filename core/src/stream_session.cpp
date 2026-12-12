@@ -496,6 +496,7 @@ struct StreamSession::Impl {
     bool host;
     bool console_capture{};
     ConnectionOptions connection;
+    HostConnectionCodeSource host_connection_code;
     bool drawable{true};
     StreamState state{StreamState::idle};
     std::wstring detail;
@@ -572,6 +573,11 @@ void StreamSession::SetLanHostIdentity(std::filesystem::path directory, std::int
     if (!impl_->host || impl_->active || !impl_->connection.lan_direct) throw std::logic_error("Invalid LAN host configuration");
     impl_->connection.lan_identity_directory = std::move(directory);
     impl_->connection.lan_code_expires_at = expires_at;
+}
+
+void StreamSession::SetHostConnectionCodeSource(HostConnectionCodeSource source) {
+    if (!impl_->host || impl_->active) throw std::logic_error("Invalid host connection code source");
+    impl_->host_connection_code = std::move(source);
 }
 
 void StreamSession::SetLanMachineNumber(std::string_view number) {
@@ -695,7 +701,8 @@ void StreamSession::Open(HMONITOR monitor, HWND surface, StreamFrameRate frame_r
                 active->signal = std::make_unique<DirectSignalServer>(active->events, connection.lan_host,
                     connection.lan_port, connection.lan_access_code, kLanDiscoveryPort, connection.lan_browser_enabled,
                     nullptr, connection.lan_browser_certificate_dir,
-                    impl_->lan_device_id = LoadLanHostId(connection.lan_identity_directory), connection.lan_code_expires_at);
+                    impl_->lan_device_id = LoadLanHostId(connection.lan_identity_directory), connection.lan_code_expires_at,
+                    impl_->host_connection_code);
             }
         } else {
             active->signal = std::make_unique<DirectSignalClient>(active->events, connection.lan_host,
@@ -1189,8 +1196,15 @@ void StreamSession::ProcessEvents() {
                 if (event.name == "machine_verify" && active.machine_auth && active.host_registered) {
                     const auto nonce = event.payload.substr(0, event.payload.find('\n'));
                     if (!ValidMachineNonce(nonce)) { Stop(L"公网连接挑战无效"); return; }
-                    active.machine_verified = active.machine_auth->Verify(impl_->machine_number,
-                        event.payload, connection.machine_code, connection.machine_code_expires_at);
+                    if (impl_->host_connection_code) {
+                        auto code = impl_->host_connection_code();
+                        active.machine_verified = ValidMachineCode(code.code) && active.machine_auth->Verify(
+                            impl_->machine_number, event.payload, code.code, code.expires_at);
+                        SecureZeroMemory(code.code.data(), code.code.size());
+                    } else {
+                        active.machine_verified = active.machine_auth->Verify(impl_->machine_number,
+                            event.payload, connection.machine_code, connection.machine_code_expires_at);
+                    }
                     active.signal->Send(active.machine_verified ? "machine_allow" : "machine_deny", nonce);
                     break;
                 }

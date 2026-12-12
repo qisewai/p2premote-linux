@@ -2,6 +2,14 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.9.0
+
+- Refresh the web login page, searchable device list, remote toolbar, control center and clipboard panels. Switch between light and dark themes and use the controls on smaller screens.
+- Download Windows and Linux x64 installers directly from the public sign-in page when the server administrator enables client downloads.
+- Keep the remote clipboard intact when the browser regains focus. Copy and paste within remote applications using menus or keyboard shortcuts.
+- Simplify host settings and automatically renew temporary connection codes after 24 hours. Re-enter a changed connection code from the web or desktop client without recreating a saved device.
+- Keep remote control available on the lock screen while the desktop client is running. Exiting the client ends incoming sessions and suspends remote access.
+
 ## 0.8.0
 
 - Use encrypted TCP automatically for native file transfers over LAN connections on Windows and Linux. Internet sessions continue to use the UDP-preferred MiniRTC data channel.

@@ -339,12 +339,27 @@ int main() {
     }
     {
         auto expired_events = std::make_shared<StreamEvents>();
-        DirectSignalServer expired(expired_events, L"127.0.0.1", 39895, code, 0, false, {}, {}, device_id, 1);
+        const std::wstring renewed_code = L"test-renewed-code";
+        std::atomic_bool renewed{};
+        DirectSignalServer expired(expired_events, L"127.0.0.1", 39895, code, 0, false, {}, {}, device_id, 1, [&] {
+            return renewed ? HostConnectionCode{winrt::to_string(renewed_code), NewConnectionCodeExpiry()}
+                : HostConnectionCode{winrt::to_string(code), 1};
+        });
         if (!Check(WaitForEvent(*expired_events, "ready").has_value(), "expired-code test listener")) return 1;
-        auto expired_viewer = std::make_shared<StreamEvents>();
-        DirectSignalClient client(expired_viewer, L"127.0.0.1", 39895, code);
-        if (!Check(WaitForEvent(*expired_viewer, "", StreamEventType::error).has_value(),
-            "expired code must fail LAN authentication")) return 1;
+        {
+            auto expired_viewer = std::make_shared<StreamEvents>();
+            DirectSignalClient client(expired_viewer, L"127.0.0.1", 39895, code);
+            if (!Check(WaitForEvent(*expired_viewer, "", StreamEventType::error).has_value(),
+                "expired code must fail LAN authentication")) return 1;
+        }
+        renewed = true;
+        auto renewed_viewer = std::make_shared<StreamEvents>();
+        DirectSignalClient client(renewed_viewer, L"127.0.0.1", 39895, renewed_code);
+        if (!Check(WaitForEvent(*expired_events, "request").has_value(),
+                "the running LAN listener must authenticate the renewed code")) return 1;
+        expired.Send("accept", "control");
+        if (!Check(WaitForEvent(*renewed_viewer, "accepted").has_value(),
+                "viewer must verify the host with the renewed code")) return 1;
     }
 
     // 3. Test mutual HMAC authentication, file frames and media signaling on the same connection.

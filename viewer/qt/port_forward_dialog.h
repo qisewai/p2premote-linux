@@ -28,6 +28,8 @@ public:
     PortForwardDialog(StreamDriver* driver, const QString& device_name, QWidget* parent = nullptr);
 
     bool startingRule() const { return connecting_.isValid(); }
+    QWidget* connectionPromptParent() const { return editor_; }
+    void waitForConnectionCode(bool waiting);
 
 signals:
     void connectionRequested();
@@ -88,6 +90,7 @@ private:
     QTimer poll_timer_;
     ToolConnectionProgress* progress_{};
     QElapsedTimer connecting_, waiting_for_tunnel_;
+    bool waiting_for_code_{};
     QString connection_status_;
     std::vector<RuleRow> cached_rules_;
     std::uint32_t pending_select_id_{};

@@ -402,10 +402,11 @@ std::string RelayMiniRtcJson(std::string_view payload, bool from_host) {
 
 LanSignalServer::LanSignalServer(std::string display_name, std::uint16_t port, std::string access_code,
     Callbacks callbacks, std::uint16_t discovery_port, bool device_trust, std::unique_ptr<LanTrustHost> trust,
-    std::string lan_host_id, std::int64_t expires_at)
+    std::string lan_host_id, std::int64_t expires_at, HostConnectionCodeSource connection_code)
     : callbacks_(std::move(callbacks)), display_name_(std::move(display_name)),
       port_(port ? port : kDefaultLanPort), access_code_(std::move(access_code)), discovery_port_(discovery_port),
-      device_trust_(device_trust), trust_(std::move(trust)), lan_host_id_(std::move(lan_host_id)), code_expires_at_(expires_at) {}
+      device_trust_(device_trust), trust_(std::move(trust)), lan_host_id_(std::move(lan_host_id)), code_expires_at_(expires_at),
+      connection_code_(std::move(connection_code)) {}
 
 LanSignalServer::~LanSignalServer() {
     Stop();
@@ -478,7 +479,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
     const auto& display_name = display_name_;
     const auto port = port_;
     const auto discovery_port = discovery_port_;
-    const auto key = Sha256(lan_access_key_prefix + access_code_);
+    const auto initial_key = Sha256(lan_access_key_prefix + access_code_);
     const auto code_tls = !trust_ && callbacks_.on_lan_file ? LanTlsContext::AccessCode(true) : LanTlsContext{};
     const auto instance_id = trust_ ? trust_->Identity().DeviceId() : lan_host_id_.empty() ? RandomHex(8) : lan_host_id_;
 
@@ -757,7 +758,7 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
                         (failure == failures.end() || failure->second.expires <= now)) {
                         accept_trusted(std::move(incoming), std::move(ip));
                     }
-                } else if (LanCodeExpired(code_expires_at_)) {
+                } else if (LanCodeExpired(connection_code_ ? connection_code_().expires_at : code_expires_at_)) {
                     SendTyped(incoming.Get(), "error", "本机连接码已过期", 0);
                 } else if (failure != failures.end() && failure->second.count >= kMaxAuthFailures &&
                     failure->second.expires > now) {
@@ -807,13 +808,24 @@ void LanSignalServer::Run(std::stop_token stop, int listen_fd) {
             };
             const auto viewer_nonce = ExtractJsonString(auth, "nonce");
             const auto viewer_hmac = ExtractJsonString(auth, "hmac");
+            auto key = initial_key;
+            auto expiry = code_expires_at_;
+            if (connection_code_) {
+                const auto current = connection_code_();
+                if (!ValidMachineCode(current.code)) {
+                    error("本机连接码尚未就绪");
+                    return true;
+                }
+                key = Sha256(lan_access_key_prefix + current.code);
+                expiry = current.expires_at;
+            }
             const auto matches = [&](LanProofRole role) {
                 return type == "auth" && (candidate.tls ? IsLanNonce(viewer_nonce) : viewer_nonce.size() <= 128) &&
                     VerifyLanProof(candidate.nonce, viewer_nonce, role, viewer_hmac,
                         [&](std::string_view bytes) { return HmacSha256Hex(key, bytes); }, ConstantTimeEqual,
                         candidate.tls_digest);
             };
-            if (LanCodeExpired(code_expires_at_)) {
+            if (LanCodeExpired(expiry)) {
                 error("本机连接码已过期");
                 return true;
             }

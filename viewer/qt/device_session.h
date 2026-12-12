@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QPointer>
 #include <QString>
+#include <functional>
 #include <map>
 #include <optional>
 
@@ -38,7 +39,8 @@ public:
     void openTool(DeviceAction action);
     bool hasPortForwardWindow() const;
     bool needsConnection() const;
-    void updateMachineCode(const QString& code);
+    bool updateConnectionCode(const QString& code);
+    void saveOnConnection(std::function<void(const QString&)> save);
 
 signals:
     void fullscreenRequested();
@@ -46,6 +48,10 @@ signals:
     void toolError(const QString& message);
 
 private:
+    bool canRetryCode(const QString& status) const;
+    void showConnectionCodeDialog(const QString& reason);
+    void cancelCodeRetry();
+    void cancelCodeRetryIfUnused();
     void dispatchFileTransfer();
     void showFileProgress();
     void finishFileRequest();
@@ -58,8 +64,13 @@ private:
     std::unique_ptr<StreamDriver> driver_;
     std::unique_ptr<PluginDialogManager> dialogs_;
     QPointer<PortForwardDialog> port_forward_;
+    QPointer<FramelessDialog> code_dialog_;
+    enum class CodeKind { none, lan, machine };
+    const CodeKind code_kind_;
+    QString connection_code_;
+    std::function<void(const QString&)> save_on_connection_;
     int state_{P2P_IDLE};
-    bool stopping_{}, driver_failed_{};
+    bool stopping_{}, driver_failed_{}, retrying_code_{};
     QString error_;
     struct ToolRequest { QElapsedTimer wait; bool invoked{}; };
     std::optional<ToolRequest> file_request_;

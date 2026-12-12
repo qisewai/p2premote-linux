@@ -118,14 +118,9 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
             info.lan_port = (port >= 1 && port <= 65535)
                 ? static_cast<std::uint16_t>(port) : static_cast<std::uint16_t>(P2P_LAN_DEFAULT_PORT);
             info.lan_state = obj.value(QStringLiteral("lan_state")).toInt();
-            const auto browser_port = obj.value(QStringLiteral("lan_browser_port")).toInt();
-            if (browser_port > 0 && browser_port <= 65535) info.lan_browser_port = static_cast<std::uint16_t>(browser_port);
-            info.lan_browser_authority = obj.value(QStringLiteral("lan_browser_authority")).toString();
             info.lan_access_code = obj.value(QStringLiteral("lan_access_code")).toString();
-            info.lan_device_id = obj.value(QStringLiteral("lan_device_id")).toString();
             info.connection_code_expires_at = obj.value(QStringLiteral("connection_code_expires_at")).toInteger();
             info.lan_desktop_control = obj.value(QStringLiteral("lan_desktop_control")).toBool();
-            info.unattended = obj.value(QStringLiteral("unattended")).toBool();
             info.monitor_index = obj.value(QStringLiteral("monitor_index")).toInt();
             info.status = obj.value(QStringLiteral("status")).toString();
             info.lan_status = obj.value(QStringLiteral("lan_status")).toString();
@@ -152,7 +147,6 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
         obj.insert(QStringLiteral("port_forward_enabled"), AppSettings::portForwardEnabled());
         break;
     case HostConfigUpdate::port_forward:
-    case HostConfigUpdate::unattended:
     case HostConfigUpdate::upgrade:
         return false;
     }
@@ -178,7 +172,6 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     obj.insert(QStringLiteral("lan_enabled"), config.lan_enabled);
     if (!config.lan_access_code.isEmpty()) obj.insert(QStringLiteral("lan_access_code"), config.lan_access_code);
     obj.insert(QStringLiteral("lan_port"), static_cast<int>(config.lan_port ? config.lan_port : P2P_LAN_DEFAULT_PORT));
-    obj.insert(QStringLiteral("unattended"), config.unattended);
     obj.insert(QStringLiteral("monitor_index"), config.monitor_index);
     QByteArray json = QJsonDocument(obj).toJson(QJsonDocument::Compact);
 
@@ -217,8 +210,6 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
     case HostConfigUpdate::cloud:
         return enabled ? installHostService(config, update, error)
                        : runElevatedAndWait(serviceExePath(), L"--disable-cloud", error);
-    case HostConfigUpdate::unattended:
-        return runElevatedAndWait(serviceExePath(), enabled ? L"--enable-unattended" : L"--disable-unattended", error);
     case HostConfigUpdate::port_forward:
         return runElevatedAndWait(serviceExePath(), enabled ? L"--enable-port-forward" : L"--disable-port-forward", error);
     case HostConfigUpdate::upgrade:

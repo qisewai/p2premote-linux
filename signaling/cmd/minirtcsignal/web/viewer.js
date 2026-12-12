@@ -15,6 +15,9 @@ const desktopInput = document.querySelector("#desktop-input");
 const form = document.querySelector("#connect");
 const codeField = document.querySelector("#code");
 const start = document.querySelector("#start");
+const retryCodeDialog = document.querySelector("#retry-code");
+const newCodeField = document.querySelector("#new-code");
+const retryCodeError = document.querySelector("#retry-code-error");
 const sessionTools = document.querySelector("#session-tools");
 const sessionRole = document.querySelector("#session-role");
 const toolbarControls = document.querySelector("#toolbar-controls");
@@ -95,6 +98,7 @@ for (let index = 0; index < 10; ++index) {
 }
 
 let active;
+let codeRetry;
 
 function signal(session, type, fields = {}) {
     if (session.socket.readyState !== WebSocket.OPEN) return;
@@ -126,7 +130,7 @@ function sendInput(kind, value = 0, x = 0, y = 0) {
     channel.send(packet.buffer);
 }
 
-function stop(session, reason) {
+function stop(session, reason, retryingCode = false) {
     if (!session || active !== session) return;
     sendInput(input.reset);
     session.fileClipboard?.close();
@@ -158,7 +162,7 @@ function stop(session, reason) {
     desktop.hidden = true;
     network.hidden = true;
     network.dataset.path = "pending";
-    networkPath.textContent = "LINK";
+    networkPath.textContent = "连接中";
     networkVideo.textContent = "—";
     networkMetrics.textContent = "";
     desktopInput.hidden = true;
@@ -172,6 +176,21 @@ function stop(session, reason) {
     form.hidden = false;
     if (start) start.disabled = false;
     status.textContent = reason;
+    if (accountHosted && !retryingCode) window.dispatchEvent(new Event("web-device-ended"));
+}
+
+function promptForConnectionCode(session, reason) {
+    codeRetry = {device: session.device, save: session.save ?? session.saveOnCodeRetry};
+    stop(session, reason, true);
+    retryCodeDialog.querySelector("#retry-code-reason").textContent = reason;
+    retryCodeError.hidden = true;
+    retryCodeDialog.showModal();
+}
+
+function dismissCodeRetry() {
+    codeRetry = undefined;
+    newCodeField.value = "";
+    retryCodeDialog.close();
     if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
 }
 
@@ -299,6 +318,25 @@ lanUpload?.addEventListener("click", () => {
 lanDownload?.addEventListener("click", () => lanTransfer(active, false, lanDownloadName.value));
 lanTransferCancel?.addEventListener("click", () => active?.transfer?.abort());
 
+const themeButtons = document.querySelectorAll("#web-theme, #session-theme");
+const themeKey = "p2premote:portal-theme";
+function applyTheme(dark) {
+    workspace.dataset.theme = dark ? "dark" : "light";
+    for (const button of themeButtons) {
+        button.title = dark ? "切换到浅色模式" : "切换到深色模式";
+        button.setAttribute("aria-label", button.title);
+    }
+}
+let themePreference;
+try { themePreference = localStorage.getItem(themeKey); } catch {}
+applyTheme(themePreference ? themePreference === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
+for (const button of themeButtons) {
+    button.addEventListener("click", () => {
+        applyTheme(workspace.dataset.theme !== "dark");
+        try { localStorage.setItem(themeKey, workspace.dataset.theme); } catch {}
+    });
+}
+
 function setToolbarExpanded(expanded) {
     const label = expanded ? "收起工具栏" : "展开工具栏";
     toolbarControls.hidden = !expanded;
@@ -309,6 +347,7 @@ function setToolbarExpanded(expanded) {
 }
 
 function setQualityPanelOpen(open) {
+    if (open) active?.clipboard?.setDockOpen(false);
     qualityPanel.hidden = !open;
     controlCenter.setAttribute("aria-expanded", String(open));
 }
@@ -835,7 +874,7 @@ function startDesktop(session) {
     desktopInput.hidden = session.viewOnly;
     sessionRole.hidden = !session.viewOnly;
     network.dataset.path = "pending";
-    networkPath.textContent = "LINK";
+    networkPath.textContent = "连接中";
     networkVideo.textContent = desktop.videoWidth && desktop.videoHeight
         ? `${desktop.videoWidth}×${desktop.videoHeight}` : "—";
     networkMetrics.textContent = "";
@@ -853,7 +892,7 @@ function startDesktop(session) {
     if (serviceHosted) sendInput(input.cursorReady);
     if (accountHosted) {
         if (session.save) window.dispatchEvent(new CustomEvent("web-device-saved", { detail: {
-            number: session.device, code: session.code, name: session.save.name,
+            number: session.device, code: session.code, ...session.save,
         }}));
         session.code = "";
         session.save = undefined;
@@ -896,13 +935,13 @@ function updateConnectionInfo(session, stats) {
     const remoteType = stats.get(pair?.remoteCandidateId)?.candidateType;
 
     let pathState = "pending";
-    let pathLabel = "LINK";
+    let pathLabel = "连接中";
     if (localType === "relay" || remoteType === "relay") {
         pathState = "relay";
-        pathLabel = "RELAY";
+        pathLabel = "中转";
     } else if (localType && remoteType) {
         pathState = "direct";
-        pathLabel = accountHosted ? "P2P" : "LAN";
+        pathLabel = accountHosted ? "P2P 直连" : "局域网";
     }
 
     const previous = session.statsSample;
@@ -926,11 +965,11 @@ function updateConnectionInfo(session, stats) {
 
     const metrics = [];
     const rtt = formatRtt(pair?.currentRoundTripTime);
-    if (rtt) metrics.push(`RTT ${rtt}`);
+    if (rtt) metrics.push(`延迟 ${rtt}`);
     const rate = formatRate(videoBps);
     if (rate) metrics.push(rate);
     const loss = formatLoss(received, Math.max(0, lost));
-    if (loss) metrics.push(`Loss ${loss}`);
+    if (loss) metrics.push(`丢包 ${loss}`);
     const metricsSummary = metrics.join(" · ");
 
     if (network.dataset.path !== pathState) network.dataset.path = pathState;
@@ -1159,6 +1198,14 @@ async function receiveSignal(session, message) {
         signal(session, "join_transmission");
         break;
     case "error":
+        if (!session.accepted && (accountHosted
+            ? !session.authorizedIce && message.payload === "机器号或验证码不正确，或设备暂不可连接"
+            : serviceHosted && !connectionApproval &&
+                ["被控码错误", "连接验证码错误", "连接码错误", "本机连接码已过期"].includes(message.payload))) {
+            const reason = !accountHosted && message.payload === "被控码错误" ? "连接码不正确。" : message.payload;
+            promptForConnectionCode(session, reason);
+            break;
+        }
         throw new Error(message.payload === "被控码错误" ? "验证码无效。" : (message.payload || "被控端拒绝连接。"));
     case "login":
         if (message.status !== "success") throw new Error("验证码无效，或已有主控连接。");
@@ -1214,8 +1261,8 @@ function bindControl(session, channel, peer) {
     channel.onclose = () => { if (current()) primaryPathLost(session, "键鼠通道已关闭。"); };
 }
 
-async function connectDesktop({ device, code, save }) {
-    if (active || start?.disabled) return;
+async function connectDesktop({ device, code, save, saveOnCodeRetry }) {
+    if (active || codeRetry || start?.disabled) return;
     if (start) start.disabled = true;
     status.textContent = "正在验证连接…";
     const browserIdentity = connectionApproval ? await loadLanBrowserIdentity().catch(() => undefined) : undefined;
@@ -1231,7 +1278,7 @@ async function connectDesktop({ device, code, save }) {
         if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
         return;
     }
-    const session = { peer, socket, device, code, save, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
+    const session = { peer, socket, device, code, save, saveOnCodeRetry, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
     active = session;
     delete qualityStatus.dataset.tone;
     qualityStatus.textContent = "探测画质能力…";
@@ -1289,6 +1336,29 @@ async function connectDesktop({ device, code, save }) {
     session.heartbeat = setInterval(() => sendInput(input.heartbeat), 150);
 }
 
+retryCodeDialog.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!codeRetry) return;
+    const code = accountHosted ? newCodeField.value : newCodeField.value.trim();
+    if (!(accountHosted ? /^[!-~]{8,64}$/ : /^[!-~]{6,64}$/).test(code)) {
+        retryCodeError.textContent = accountHosted ? "请输入 8 至 64 位连接码。" : "请输入 6 至 64 位连接码。";
+        retryCodeError.hidden = false;
+        newCodeField.focus();
+        return;
+    }
+    const retry = codeRetry;
+    codeRetry = undefined;
+    newCodeField.value = "";
+    retryCodeDialog.close();
+    connectDesktop({...retry, code});
+});
+newCodeField.addEventListener("input", () => { retryCodeError.hidden = true; });
+retryCodeDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    dismissCodeRetry();
+});
+document.querySelector("#cancel-retry-code").addEventListener("click", dismissCodeRetry);
+
 if (accountHosted) {
     window.addEventListener("web-device-connect", event => connectDesktop(event.detail));
 } else {
@@ -1312,15 +1382,26 @@ desktop.addEventListener("playing", () => {
 });
 disconnect.addEventListener("click", () => stop(active, "已断开。"));
 toolbarToggle.addEventListener("click", () => setToolbarExpanded(toolbarControls.hidden));
-controlCenter.addEventListener("click", () => setQualityPanelOpen(qualityPanel.hidden));
+controlCenter.addEventListener("click", () => {
+    setQualityPanelOpen(qualityPanel.hidden);
+    if (!qualityPanel.hidden && controlCenter.matches(":focus-visible")) {
+        qualityPanel.querySelector("button:enabled").focus({preventScroll: true});
+    }
+});
+function closeQualityPanel() {
+    setQualityPanelOpen(false);
+    controlCenter.focus({preventScroll: true});
+}
+document.querySelector("#close-quality").addEventListener("click", closeQualityPanel);
 showConnectionInfo.addEventListener("change", () => { network.hidden = desktop.hidden || !showConnectionInfo.checked; });
 document.addEventListener("pointerdown", event => {
     if (!qualityPanel.hidden && !sessionTools.contains(event.target)) setQualityPanelOpen(false);
 });
-qualityPanel.addEventListener("keydown", event => {
-    if (event.key !== "Escape") return;
-    setQualityPanelOpen(false);
-    controlCenter.focus();
+sessionTools.addEventListener("keydown", event => {
+    if (event.key === "Escape" && !qualityPanel.hidden) {
+        event.preventDefault();
+        closeQualityPanel();
+    }
 });
 relayStart.addEventListener("click", () => {
     const session = active;
@@ -1388,6 +1469,8 @@ document.addEventListener("fullscreenchange", () => {
     const label = document.fullscreenElement === workspace ? "退出全屏" : "全屏";
     fullscreenLabel.textContent = label;
     fullscreen.title = label;
+    fullscreen.setAttribute("aria-label", label);
+    fullscreen.setAttribute("aria-pressed", String(Boolean(document.fullscreenElement)));
 });
 
 function position(event, clamp) {

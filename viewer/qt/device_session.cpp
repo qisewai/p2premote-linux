@@ -4,6 +4,12 @@
 #include "plugin_dialog.h"
 #include "port_forward_dialog.h"
 #include "tool_connection_progress.h"
+#include <p2premote/machine_auth.h>
+#include <p2premote/session_policy.h>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QHash>
 
@@ -30,7 +36,9 @@ QString pluginSource(const QString& id) {
 DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* account, const LanConnectOptions* address,
     const MachineConnectOptions* machine, const LaunchOptions& options, QWidget* owner)
     : name(std::move(title)), account_bound(!address), owner_(owner),
-      container_(std::make_unique<QWidget>()) {
+      container_(std::make_unique<QWidget>()),
+      code_kind_(address ? CodeKind::lan : machine ? CodeKind::machine : CodeKind::none),
+      connection_code_(address ? QString::fromStdWString(address->access_code) : machine ? machine->code : QString{}) {
 #if defined(Q_OS_WIN)
     container_->setAttribute(Qt::WA_NativeWindow);
 #endif
@@ -66,6 +74,7 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
         });
     connect(driver_.get(), &StreamDriver::failed, this, [this](const QString& message) {
         driver_failed_ = true;
+        save_on_connection_ = {};
         EventLog::instance().append(EventLevel::error, name, QStringLiteral("连接会话"), message);
         if (!file_request_) return;
         finishFileRequest();
@@ -76,9 +85,11 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
         dialogs_->poll(driver_->handle());
     });
     connect(driver_.get(), &StreamDriver::changed, this, [this](const p2p_stream_snapshot_v2& snapshot) {
-        if (state_ != snapshot.state) {
+        const bool state_changed = state_ != snapshot.state;
+        const auto status = QString::fromUtf8(snapshot.status);
+        const bool retry_code = state_changed && active() && snapshot.state == P2P_STOPPED && canRetryCode(status);
+        if (state_changed) {
             const auto source = QStringLiteral("连接会话");
-            const auto status = QString::fromUtf8(snapshot.status);
             if (snapshot.state == P2P_STREAMING) {
                 EventLog::instance().append(EventLevel::info, name, source, QStringLiteral("会话已连接"), status);
             } else if (snapshot.state == P2P_RECONNECTING) {
@@ -90,16 +101,31 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
         }
         state_ = snapshot.state;
         driver_failed_ = false;
+        if (retry_code) {
+            retrying_code_ = true;
+            if (port_forward_) port_forward_->waitForConnectionCode(true);
+            if (file_progress_ && file_request_) {
+                file_progress_->setStage(P2P_WAITING, QStringLiteral("等待重新输入连接码…"));
+            }
+            QTimer::singleShot(0, this, [this, status] { showConnectionCodeDialog(status); });
+        }
         if (!active()) {
-            if (file_request_) {
-                finishFileRequest();
-                emit toolError(QString::fromUtf8(snapshot.status));
+            if (!retrying_code_) {
+                save_on_connection_ = {};
+                if (file_request_) {
+                    finishFileRequest();
+                    emit toolError(status);
+                }
             }
             dialogs_->closeAll();
         } else if (file_request_) {
             if (state_ == P2P_RECONNECTING) *file_request_ = {};
             if (file_progress_) file_progress_->setStage(state_, QStringLiteral("正在打开文件传输…"));
             dispatchFileTransfer();
+        }
+        if (state_ == P2P_STREAMING && save_on_connection_) {
+            const auto save = std::exchange(save_on_connection_, {});
+            save(connection_code_);
         }
         if (!container_->parentWidget()) emit usageChanged();
     });
@@ -110,24 +136,137 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
 }
 
 DeviceSession::~DeviceSession() {
+    if (code_dialog_) delete code_dialog_.data();
     if (port_forward_) delete port_forward_.data();
 }
 
 bool DeviceSession::active() const { return state_ != P2P_IDLE && state_ != P2P_STOPPED; }
 
 void DeviceSession::start() {
-    if (!active() && driver_->handle()) driver_->update(p2p_stream_start(driver_->handle(), nullptr, 60));
+    if (!active() && !retrying_code_ && driver_->handle()) {
+        driver_->update(p2p_stream_start(driver_->handle(), nullptr, 60));
+    }
 }
 
-void DeviceSession::updateMachineCode(const QString& code) {
-    if (active() || !driver_->handle()) return;
+bool DeviceSession::updateConnectionCode(const QString& code) {
+    if (active() || retrying_code_ || !driver_->handle() || code_kind_ == CodeKind::none) return false;
+    if (code == connection_code_) return true;
     auto utf8 = code.toUtf8();
-    const auto result = p2p_stream_set_machine_code(driver_->handle(), utf8.constData());
+    const auto result = code_kind_ == CodeKind::lan
+        ? p2p_stream_set_lan_code(driver_->handle(), utf8.constData())
+        : p2p_stream_set_machine_code(driver_->handle(), utf8.constData());
     utf8.fill('\0');
-    if (result != P2P_OK) driver_->update(result);
+    if (result == P2P_OK) connection_code_ = code;
+    return result == P2P_OK;
+}
+
+void DeviceSession::saveOnConnection(std::function<void(const QString&)> save) {
+    if (retrying_code_ || !driver_->handle()) return;
+    if (state_ == P2P_STREAMING) save(connection_code_);
+    else save_on_connection_ = std::move(save);
+}
+
+bool DeviceSession::canRetryCode(const QString& status) const {
+    if (stopping_ || driver_failed_ || connection_code_.isEmpty()) return false;
+    if (code_kind_ == CodeKind::machine) {
+        return status == QStringLiteral("机器号或验证码不正确，或设备暂不可连接");
+    }
+    return code_kind_ == CodeKind::lan &&
+        (status == QStringLiteral("被控码错误") || status == QStringLiteral("连接验证码错误") ||
+         status == QStringLiteral("连接码错误") || status == QStringLiteral("本机连接码已过期"));
+}
+
+void DeviceSession::showConnectionCodeDialog(const QString& reason) {
+    cancelCodeRetryIfUnused();
+    if (!retrying_code_) return;
+    auto* parent = container_->parentWidget() ? container_->window() : owner_;
+    if (port_forward_ && port_forward_->startingRule()) parent = port_forward_->connectionPromptParent();
+    else if (!container_->parentWidget() && file_wait_ && file_request_) parent = file_wait_.get();
+
+    auto* dialog = new FramelessDialog(QStringLiteral("重新输入连接码"), false, parent);
+    code_dialog_ = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setMinimumWidth(360);
+    auto* message = new QLabel(dialog);
+    message->setTextFormat(Qt::PlainText);
+    message->setWordWrap(true);
+    message->setText(QStringLiteral("%1\n请输入「%2」当前显示的连接码。").arg(reason, name));
+    dialog->contentLayout()->addWidget(message);
+    auto* fields = new QFormLayout;
+    auto* code = new QLineEdit(dialog);
+    code->setEchoMode(QLineEdit::Password);
+    code->setMaxLength(64);
+    fields->addRow(QStringLiteral("连接码"), code);
+    dialog->contentLayout()->addLayout(fields);
+    auto* validation = new QLabel(dialog);
+    validation->hide();
+    dialog->contentLayout()->addWidget(validation);
+    auto* actions = new QHBoxLayout;
+    actions->addStretch();
+    auto* cancel = new QPushButton(QStringLiteral("取消"), dialog);
+    auto* retry = new QPushButton(QStringLiteral("重新连接"), dialog);
+    retry->setObjectName(QStringLiteral("primary"));
+    actions->addWidget(cancel);
+    actions->addWidget(retry);
+    dialog->contentLayout()->addLayout(actions);
+    const auto submit = [this, dialog, code, validation] {
+        const auto text = code->text();
+        auto utf8 = text.toUtf8();
+        const bool valid = code_kind_ == CodeKind::lan
+            ? p2premote::ValidLanAccessCode(std::string_view(utf8.constData(), utf8.size()))
+            : p2premote::ValidMachineCode(std::string_view(utf8.constData(), utf8.size()));
+        utf8.fill('\0');
+        if (!valid) {
+            validation->setText(code_kind_ == CodeKind::lan
+                ? QStringLiteral("请输入 6 至 64 位连接码。") : QStringLiteral("请输入 8 至 64 位连接码。"));
+            validation->show();
+            code->setFocus();
+            return;
+        }
+        retrying_code_ = false;
+        if (!updateConnectionCode(text)) {
+            retrying_code_ = true;
+            validation->setText(QStringLiteral("未能更新连接码，请重新输入后再试。"));
+            validation->show();
+            return;
+        }
+        code->clear();
+        dialog->accept();
+        if (port_forward_) port_forward_->waitForConnectionCode(false);
+        if (container_->parentWidget()) start();
+        else startForTool();
+    };
+    connect(code, &QLineEdit::textChanged, validation, &QWidget::hide);
+    connect(code, &QLineEdit::returnPressed, dialog, submit);
+    connect(retry, &QPushButton::clicked, dialog, submit);
+    connect(cancel, &QPushButton::clicked, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::rejected, this, &DeviceSession::cancelCodeRetry);
+    code->setFocus();
+    dialog->open();
+}
+
+void DeviceSession::cancelCodeRetry() {
+    if (!std::exchange(retrying_code_, false)) return;
+    save_on_connection_ = {};
+    if (port_forward_) {
+        port_forward_->waitForConnectionCode(false);
+        port_forward_->refresh();
+    }
+    if (file_request_) finishFileRequest();
+    emit usageChanged();
+}
+
+void DeviceSession::cancelCodeRetryIfUnused() {
+    if (!retrying_code_ || container_->parentWidget() || file_request_ ||
+        (port_forward_ && port_forward_->startingRule())) return;
+    if (code_dialog_) code_dialog_->reject();
+    else cancelCodeRetry();
 }
 
 void DeviceSession::stop() {
+    save_on_connection_ = {};
+    if (retrying_code_ && code_dialog_) code_dialog_->reject();
+    else cancelCodeRetry();
     if (driver_->handle()) {
         stopping_ = true;
         driver_->update(p2p_stream_stop_v2(driver_->handle(), nullptr));
@@ -150,6 +289,7 @@ void DeviceSession::detachDesktop() {
         const p2p_audio_options_v1 muted{};
         p2p_stream_set_audio(driver_->handle(), &muted);
     }
+    cancelCodeRetryIfUnused();
     emit usageChanged();
 }
 
@@ -158,7 +298,7 @@ bool DeviceSession::hasPortForwardWindow() const {
 }
 
 bool DeviceSession::needsConnection() const {
-    return container_->parentWidget() || file_request_ || dialogs_->hasDialogs()
+    return container_->parentWidget() || retrying_code_ || file_request_ || dialogs_->hasDialogs()
         || (port_forward_ && port_forward_->startingRule())
         || (active() && p2p_stream_tunnel_read(driver_->handle()) > 0);
 }
@@ -211,6 +351,7 @@ void DeviceSession::showFileProgress() {
 void DeviceSession::finishFileRequest() {
     file_request_.reset();
     if (file_wait_) file_wait_->hide();
+    cancelCodeRetryIfUnused();
     emit usageChanged();
 }
 
@@ -241,8 +382,12 @@ void DeviceSession::openPortForward() {
     if (!port_forward_) {
         port_forward_ = new PortForwardDialog(driver_.get(), name, owner_);
         connect(port_forward_, &PortForwardDialog::connectionRequested, this, &DeviceSession::startForTool);
-        connect(port_forward_, &PortForwardDialog::usageChanged, this, &DeviceSession::usageChanged);
-        connect(port_forward_, &QObject::destroyed, this, &DeviceSession::usageChanged);
+        const auto usage_changed = [this] {
+            cancelCodeRetryIfUnused();
+            emit usageChanged();
+        };
+        connect(port_forward_, &PortForwardDialog::usageChanged, this, usage_changed);
+        connect(port_forward_, &QObject::destroyed, this, usage_changed);
     }
     port_forward_->refresh();
     if (port_forward_->isMinimized()) port_forward_->showNormal();
@@ -283,12 +428,10 @@ DeviceSession* DeviceSessions::acquire(const QString& device, const QString& nam
             if (!session->hasPortForwardWindow()) sessions_.erase(key);
             else if (session->active()) session->stop();
         }, Qt::QueuedConnection);
-    } else if (lan && !slot->active() && slot->driver()->handle()) {
-        auto code = QString::fromStdWString(lan->access_code).toUtf8();
-        p2p_stream_set_lan_code(slot->driver()->handle(), code.constData());
-        code.fill('\0');
+    } else if (lan) {
+        slot->updateConnectionCode(QString::fromStdWString(lan->access_code));
     } else if (machine) {
-        slot->updateMachineCode(machine->code);
+        slot->updateConnectionCode(machine->code);
     }
     return slot.get();
 }

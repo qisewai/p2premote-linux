@@ -96,6 +96,10 @@ clipboard.on_change(function(text)
         local id = copy.id
         copy = nil
         channel.send("text_result", id .. "\n" .. text)
+    elseif manual and not copy then
+        -- Menu copies and cuts also change the host clipboard. The browser
+        -- only needs to know where to paste, not what was copied.
+        channel.send("clipboard_changed", "")
     end
     publish(text)
 end)

@@ -13,6 +13,9 @@ extern "C" P2P_CORE_API int32_t p2p_service_enable_lan_browser(p2p_stream* strea
 extern "C" P2P_CORE_API uint16_t p2p_service_lan_browser_port(const p2p_stream* stream);
 extern "C" P2P_CORE_API const char* p2p_service_lan_browser_authority(const p2p_stream* stream);
 extern "C" P2P_CORE_API int32_t p2p_service_configure_lan_identity(p2p_stream* stream, int64_t expires_at);
+// The source can be called from the LAN admission thread and returns the number of bytes copied.
+using p2p_service_code_source = size_t (*)(void* context, char* code, size_t capacity, int64_t* expires_at);
+extern "C" P2P_CORE_API int32_t p2p_service_set_code_source(p2p_stream* stream, p2p_service_code_source source, void* context);
 extern "C" P2P_CORE_API int32_t p2p_service_set_lan_machine_number(p2p_stream* stream, const char* number);
 extern "C" P2P_CORE_API const char* p2p_service_machine_number(const p2p_stream* stream);
 extern "C" P2P_CORE_API int32_t p2p_service_attach_console_capture(p2p_stream* stream, const wchar_t** channel);

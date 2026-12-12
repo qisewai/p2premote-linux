@@ -865,13 +865,10 @@ QLabel#metricLabel {
     font-size: 12px;
     font-weight: 500;
 }
-QLabel#ipDisplay {
-    color: %TEXT%;
-    font-family: "Consolas", "Cascadia Mono", monospace;
-    font-size: 21px;
-    font-weight: 700;
-}
-QLabel#codeDisplay {
+QLineEdit#codeDisplay {
+    background: transparent;
+    border: 0;
+    padding: 0;
     color: %TEXT%;
     font-family: "Consolas", "Cascadia Mono", monospace;
     font-size: 20px;

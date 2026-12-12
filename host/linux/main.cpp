@@ -77,8 +77,6 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--disable-machine-service") {
         return ManageMachineHostService(false, ValidMachineHostConfig);
     }
-    if (argc == 2 && std::string_view(argv[1]) == "--enable-unattended") return SetUnattended(true);
-    if (argc == 2 && std::string_view(argv[1]) == "--disable-unattended") return SetUnattended(false);
     if (argc == 2 && std::string_view(argv[1]) == "--install-host-service") {
         return InstallHostServices(ValidCloudHostConfig);
     }
@@ -87,9 +85,6 @@ int main(int argc, char** argv) {
     }
     if (argc == 4 && std::string_view(argv[1]) == "--apply-update") {
         return ApplyLinuxSystemUpdate(argv[2], argv[3]);
-    }
-    if (argc == 3 && std::string_view(argv[1]) == "--apply-downloaded-update") {
-        return ApplyDownloadedLinuxUpdate(argv[2]);
     }
 
     HostConfig cfg;
