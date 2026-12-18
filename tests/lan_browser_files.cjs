@@ -11,6 +11,81 @@ const { chromium } = require("playwright");
 const web = path.resolve(__dirname, "../signaling/cmd/minirtcsignal/web");
 const token = "a".repeat(64);
 
+async function checkDesktopKeyboard(page, origin) {
+    await page.goto(origin + "/?account=1");
+    await page.evaluate(() => {
+        window.keysSent = [];
+        active = {sequence: 0, control: {
+            readyState: "open",
+            send(bytes) {
+                const packet = new DataView(bytes);
+                const kind = packet.getUint8(1);
+                if ([input.keyDown, input.keyUp, input.reset].includes(kind)) {
+                    keysSent.push([kind, packet.getUint16(2, true)]);
+                }
+            },
+        }};
+        Object.defineProperties(desktop, {videoWidth: {value: 1280}, videoHeight: {value: 720}});
+        desktopStage.hidden = false;
+        form.hidden = true;
+    });
+    const takeKeys = () => page.evaluate(() => keysSent.splice(0));
+    const clickDesktop = () => page.locator("#desktop").click();
+    await page.keyboard.press("a");
+    assert.deepEqual(await takeKeys(), [], "Body focus must not start keyboard control");
+    // Chromium can retain a local caret after the click and route a later
+    // composition back to it. Exercise the browser's IME path as well as key events.
+    await page.evaluate(() => {
+        const editor = document.createElement("textarea");
+        editor.id = "local-editor";
+        document.body.append(editor);
+        editor.focus();
+    });
+    await page.keyboard.insertText("本机");
+    await clickDesktop();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Input.imeSetComposition", {text: "ni", selectionStart: 2, selectionEnd: 2});
+    await cdp.detach();
+    assert.equal(await page.locator("#local-editor").inputValue(), "本机");
+    assert.equal(await page.evaluate(() => document.activeElement === desktopStage &&
+        desktopStage.tagName === "DIV" && !desktopStage.isContentEditable &&
+        document.querySelector("#paste-target").hidden), true);
+    for (const [shift, scan] of [["ShiftLeft", 0x2a], ["ShiftRight", 0x36]]) {
+        await page.keyboard.press(shift + "+Slash");
+        assert.deepEqual(await takeKeys(), [[5, scan], [5, 0x35], [6, 0x35], [6, scan]]);
+    }
+    const prevented = await page.evaluate(() => {
+        const fire = (type, code, repeat = false) => !desktopStage.dispatchEvent(new KeyboardEvent(type, {
+            bubbles: true, cancelable: true, code, key: "Process", keyCode: 229, isComposing: true, repeat,
+        }));
+        const results = [fire("keydown", "KeyA"), fire("keydown", "KeyA", true), fire("keyup", "KeyA")];
+        fire("keydown", "Unidentified");
+        desktopStage.dispatchEvent(new CompositionEvent("compositionend", {data: "测试", bubbles: true}));
+        return results;
+    });
+    assert.deepEqual(prevented, [true, true, true]);
+    assert.deepEqual(await takeKeys(), [[5, 0x1e], [5, 0x1e], [6, 0x1e]]);
+    await page.keyboard.down("ShiftRight");
+    await page.evaluate(() => desktopStage.blur());
+    await page.keyboard.up("ShiftRight");
+    assert.deepEqual(await takeKeys(), [[5, 0x36], [7, 0]]);
+    await page.keyboard.press("a");
+    assert.deepEqual(await takeKeys(), [[5, 0x1e], [6, 0x1e]], "Recover unclaimed focus only once");
+    await page.evaluate(() => {
+        sessionTools.hidden = false;
+        controlCenter.focus();
+    });
+    await page.keyboard.press("b");
+    await page.evaluate(() => controlCenter.blur());
+    await page.keyboard.press("c");
+    assert.deepEqual(await takeKeys(), [[7, 0]], "Toolbar keys leaked to the host");
+    await clickDesktop();
+    await page.evaluate(() => { active.viewOnly = true; });
+    await page.keyboard.press("a");
+    assert.deepEqual(await takeKeys(), [], "View-only input");
+    await page.evaluate(() => { active = undefined; });
+}
+
 async function checkRemotePaste(page, origin) {
     await page.goto(origin + "/?lan-service=1");
     await page.evaluate(() => {
@@ -29,13 +104,18 @@ async function checkRemotePaste(page, origin) {
                 if (type === "write_text") window.hostWrites.push(payload.slice(payload.indexOf("\n") + 1));
             },
         });
-        desktopInput.hidden = false;
-        desktopInput.focus();
-        const clipboard = new LanClipboard(channel, () => channel, desktopInput, key => window.shortcuts.push(key));
-        active = {clipboard};
+        desktopStage.hidden = false;
+        desktopStage.focus();
+        const clipboard = new LanClipboard(channel, () => channel, desktopStage, key => window.shortcuts.push(key));
+        window.resets = 0;
+        active = {clipboard, sequence: 0, control: {readyState: "open", send(bytes) {
+            if (new DataView(bytes).getUint8(1) === input.reset) ++window.resets;
+        }}};
         // Use the mocked readText path without touching the test machine's clipboard.
-        desktopInput.addEventListener("keydown", event => {
-            if (event.code === "KeyV" && event.ctrlKey) event.preventDefault();
+        desktopStage.addEventListener("keydown", event => {
+            if (event.code !== "KeyV" || !event.ctrlKey || event.defaultPrevented) return;
+            window.pasteFocus = document.activeElement.id;
+            event.preventDefault();
         });
         window.deliver = (type, value = "") => {
             const payload = clipboard.pending && type !== "clipboard_changed" ? clipboard.pending.id + "\n" + value : value;
@@ -54,16 +134,16 @@ async function checkRemotePaste(page, origin) {
     // Menu actions on the host only produce mouse input and a change notice.
     // A focus-triggered write can arrive on the plugin channel after the click.
     await page.evaluate(async () => {
-        desktopInput.blur();
-        desktopInput.focus();
+        desktopStage.blur();
+        desktopStage.focus();
         await new Promise(resolve => setTimeout(resolve, 0));
     });
     assert.deepEqual(await page.evaluate(() => hostWrites), [], "First click sent controller clipboard text");
     await page.evaluate(async () => {
         deliver("clipboard_changed");
-        desktopInput.blur();
+        desktopStage.blur();
         window.localText = "unrelated controller text";
-        desktopInput.focus();
+        desktopStage.focus();
         await new Promise(resolve => setTimeout(resolve, 0));
     });
     assert.deepEqual(await page.evaluate(() => hostWrites), [], "Refocusing overwrote a host menu copy");
@@ -90,13 +170,18 @@ async function checkRemotePaste(page, origin) {
     assert.deepEqual(await page.evaluate(() => shortcuts.slice(-2)), ["KeyC", "KeyV"],
         "A quick paste of non-text data must stay on the host");
     await page.evaluate(() => {
-        desktopInput.blur();
+        desktopStage.blur();
         window.localText = "new controller text";
-        desktopInput.focus();
+        desktopStage.focus();
     });
     const beforeAck = await page.evaluate(() => shortcuts.length);
+    const beforePasteResets = await page.evaluate(() => resets);
     await paste();
     await page.waitForFunction(() => active.clipboard.pending?.type === "write_text");
+    assert.equal(await page.evaluate(() => pasteFocus), "paste-target");
+    assert.equal(await page.evaluate(() => document.activeElement === desktopStage &&
+        active.clipboard.pasteTarget.hidden), true);
+    assert.equal(await page.evaluate(() => resets), beforePasteResets, "Paste released Ctrl prematurely");
     assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text"]);
     assert.equal(await page.evaluate(() => shortcuts.length), beforeAck);
     await page.evaluate(() => deliver("text_written"));
@@ -110,8 +195,8 @@ async function checkRemotePaste(page, origin) {
     assert.deepEqual(await page.evaluate(count => shortcuts.slice(count), beforeMenuCopy), ["KeyV"]);
     assert.equal(await page.evaluate(() => active.clipboard.localPaste === undefined), true);
     await page.evaluate(() => {
-        desktopInput.blur();
-        desktopInput.focus();
+        desktopStage.blur();
+        desktopStage.focus();
         active.clipboard.readPermission = {state: "granted"};
         navigator.clipboard.readText = () => new Promise(resolve => { window.finishRead = resolve; });
     });
@@ -135,10 +220,8 @@ async function checkRemotePaste(page, origin) {
     await page.evaluate(() => {
         navigator.clipboard.writeText = async text => { window.localText = text; };
         Object.defineProperties(desktop, {videoWidth: {value: 1280}, videoHeight: {value: 720}});
-        desktop.hidden = false;
         form.hidden = true;
-        active.control = {readyState: "open", send() {}};
-        desktopInput.focus();
+        desktopStage.focus();
         deliver("clipboard_changed");
     });
     assert.equal(await page.evaluate(() => !!active.clipboard.pending), false, "Unsolicited clipboard read");
@@ -150,14 +233,14 @@ async function checkRemotePaste(page, origin) {
     await menuCopy();
     await page.evaluate(() => deliver("text_result", "被控端菜单复制"));
     assert.equal(await page.evaluate(() => localText), "被控端菜单复制");
-    assert.equal(await page.evaluate(() => document.activeElement === desktopInput), true);
+    assert.equal(await page.evaluate(() => document.activeElement === desktopStage), true);
     await page.evaluate(() => deliver("clipboard_changed"));
     assert.equal(await page.evaluate(() => !!active.clipboard.pending), false, "A click can trigger only one read");
     await menuCopy();
     await page.evaluate(() => {
         const id = active.clipboard.pending.id;
-        desktopInput.blur();
-        desktopInput.focus();
+        desktopStage.blur();
+        desktopStage.focus();
         active.clipboard.receive(clipboardPacket("text_result", id + "\nstale remote text"));
     });
     assert.equal(await page.evaluate(() => localText), "被控端菜单复制", "A late response overwrote local text after blur");
@@ -180,6 +263,25 @@ async function checkRemotePaste(page, origin) {
     });
     assert.equal(await page.evaluate(() => localText), "input arrived first");
     assert.deepEqual(await page.evaluate(n => shortcuts.slice(n), copies), ["KeyC", "KeyC"]);
+    // Leaving during a native paste must cancel the outstanding read and keep
+    // subsequent keystrokes in the sidebar, even if the read finishes later.
+    await page.evaluate(() => {
+        desktopStage.blur();
+        desktopStage.focus();
+        window.finishRead = undefined;
+    });
+    await page.keyboard.down("Control");
+    await page.keyboard.down("v");
+    await page.waitForFunction(() => !!window.finishRead);
+    await page.locator("#file-clip-toggle").click();
+    await page.keyboard.up("v");
+    await page.keyboard.up("Control");
+    await page.locator("#clipboard-text").fill("本机");
+    await page.evaluate(() => window.finishRead("discard this paste"));
+    await page.keyboard.press("a");
+    assert.equal(await page.locator("#clipboard-text").inputValue(), "本机a");
+    assert.equal(await page.evaluate(() => active.clipboard.pasteTarget.hidden), true);
+    assert.deepEqual(await page.evaluate(() => hostWrites), ["new controller text", "sidebar text"]);
     await page.evaluate(() => active.clipboard.close());
 }
 
@@ -451,7 +553,7 @@ async function main() {
                 return {stream, repaint};
             };
             const old = makeSource("red"), next = makeSource("lime");
-            desktop.hidden = false;
+            desktopStage.hidden = false;
             desktop.srcObject = old.stream;
             await desktop.play();
             const video = {type: "inbound-rtp", kind: "video", transportId: "transport", framesReceived: 0};
@@ -538,6 +640,8 @@ async function main() {
         assert.deepEqual(sound, {blocked: true, enabled: true, muted: true, viewOnly: true, settings: [1, 0, 1, 0]});
         console.log("PASS blocked autoplay leaves video connected and the speaker switch retries and mutes audio");
         await checkConnectionCodeRetry(page, origin);
+        await checkDesktopKeyboard(page, origin);
+        console.log("PASS physical keys during IME composition, both Shift keys, focus recovery and view-only mode");
         await checkRemotePaste(page, origin);
         console.log("PASS host menu copy across focus changes, shortcuts, and explicit clipboard sends");
         console.log("PASS LAN browser transfers, media feedback, and LAN and account connection code retry");

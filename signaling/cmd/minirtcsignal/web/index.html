@@ -9,11 +9,13 @@
 </head>
 <body>
     <main id="workspace">
-        <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
-        <video id="desktop" aria-label="被控桌面" autoplay playsinline muted hidden></video>
+        <div id="desktop-stage" tabindex="0" aria-label="被控桌面" hidden>
+            <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
+            <video id="desktop" autoplay playsinline muted></video>
+            <textarea id="paste-target" tabindex="-1" aria-label="接收粘贴内容" autocomplete="off"
+                      autocapitalize="off" spellcheck="false" inputmode="none" hidden></textarea>
+        </div>
         <audio id="desktop-audio"></audio>
-        <textarea id="desktop-input" aria-label="远控键盘输入" autocomplete="off" spellcheck="false"
-                  autocapitalize="off" inputmode="none" hidden></textarea>
         <aside id="network" aria-label="连接信息" data-path="pending" hidden>
             <div class="network-primary">
                 <span class="network-badge"><span class="network-dot" aria-hidden="true"></span><span id="network-path">连接中</span></span>

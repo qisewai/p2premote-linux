@@ -11,7 +11,7 @@ const relayCard = document.querySelector("#relay-card");
 const relayBadge = document.querySelector("#relay-badge");
 const relayStart = document.querySelector("#relay-start");
 const relayStatus = document.querySelector("#relay-status");
-const desktopInput = document.querySelector("#desktop-input");
+const desktopStage = document.querySelector("#desktop-stage");
 const form = document.querySelector("#connect");
 const codeField = document.querySelector("#code");
 const start = document.querySelector("#start");
@@ -130,9 +130,15 @@ function sendInput(kind, value = 0, x = 0, y = 0) {
     channel.send(packet.buffer);
 }
 
+function resetDesktopInput() {
+    active?.pressedKeys?.clear();
+    active?.clipboard?.resetKeys();
+    sendInput(input.reset);
+}
+
 function stop(session, reason, retryingCode = false) {
     if (!session || active !== session) return;
-    sendInput(input.reset);
+    resetDesktopInput();
     session.fileClipboard?.close();
     session.fileClipboard = undefined;
     session.clipboard?.close();
@@ -159,14 +165,12 @@ function stop(session, reason, retryingCode = false) {
     soundCard.hidden = soundStatus.hidden = true;
     desktop.controls = false;
     desktop.style.removeProperty("cursor");
-    desktop.hidden = true;
+    desktopStage.hidden = true;
     network.hidden = true;
     network.dataset.path = "pending";
     networkPath.textContent = "连接中";
     networkVideo.textContent = "—";
     networkMetrics.textContent = "";
-    desktopInput.hidden = true;
-    desktopInput.value = "";
     sessionTools.hidden = true;
     sessionRole.hidden = true;
     delete qualityStatus.dataset.tone;
@@ -772,7 +776,7 @@ async function maybeCommitRelay(session) {
     renderRelayStatus(session, relay.mode === "relay" ? "中转链路已就绪，正在切换…" : "直连链路已就绪，正在切换…");
     clearTimeout(relay.timeout);
     relay.timeout = setTimeout(() => { if (session.relay === relay) abortRelay(session, false); }, 6000);
-    sendInput(input.reset);
+    resetDesktopInput();
     sendRelayMessage(session, "relay_commit", relay.id);
 }
 
@@ -840,6 +844,7 @@ function applyRelay(session, id) {
     session.relayID = id;
     session.peer = relay.peer;
     session.control = relay.control;
+    resetDesktopInput();
     session.remoteCandidates = relay.remoteCandidates;
     session.usingRelay = switchedToRelay;
     session.statsSample = undefined;
@@ -865,13 +870,13 @@ function applyRelay(session, id) {
 }
 
 function startDesktop(session) {
-    if (active !== session || !desktop.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
+    if (active !== session || !desktopStage.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
     session.mediaStarted = true;
     syncDesktopAudio(session);
     form.hidden = true;
-    desktop.hidden = false;
-    desktopInput.hidden = session.viewOnly;
+    desktopStage.tabIndex = session.viewOnly ? -1 : 0;
+    desktopStage.hidden = false;
     sessionRole.hidden = !session.viewOnly;
     network.dataset.path = "pending";
     networkPath.textContent = "连接中";
@@ -1228,7 +1233,7 @@ async function receiveSignal(session, message) {
 
 function bindClipboard(session, channel) {
     if (!serviceHosted || session.viewOnly || session.clipboard || typeof LanClipboard !== "function") return;
-    const clipboard = new LanClipboard(channel, () => session.control, desktopInput, (key, controlHeld) => {
+    const clipboard = new LanClipboard(channel, () => session.control, desktopStage, (key, controlHeld) => {
         if (active !== session || session.control?.readyState !== "open") return;
         if (!controlHeld) sendInput(input.keyDown, keys.ControlLeft);
         sendInput(input.keyDown, keys[key]);
@@ -1393,8 +1398,9 @@ function closeQualityPanel() {
     controlCenter.focus({preventScroll: true});
 }
 document.querySelector("#close-quality").addEventListener("click", closeQualityPanel);
-showConnectionInfo.addEventListener("change", () => { network.hidden = desktop.hidden || !showConnectionInfo.checked; });
+showConnectionInfo.addEventListener("change", () => { network.hidden = desktopStage.hidden || !showConnectionInfo.checked; });
 document.addEventListener("pointerdown", event => {
+    if (active && !desktopStage.contains(event.target)) active.keyboardActive = false;
     if (!qualityPanel.hidden && !sessionTools.contains(event.target)) setQualityPanelOpen(false);
 });
 sessionTools.addEventListener("keydown", event => {
@@ -1493,15 +1499,15 @@ function pointer(event, kind, value = 0) {
 
 desktop.addEventListener("pointermove", event => pointer(event, input.move));
 desktop.addEventListener("pointerdown", event => {
-    if (active?.viewOnly) return;
+    if (active?.viewOnly || desktop.controls) return;
     const button = [1, 3, 2][event.button];
     if (!button || !position(event, false)) return;
     active?.clipboard?.releasePendingCopy();
     active?.clipboard?.cancelPaste();
-    desktopInput.focus({ preventScroll: true });
+    event.preventDefault();
+    desktopStage.focus({ preventScroll: true });
     desktop.setPointerCapture(event.pointerId);
     pointer(event, input.press, button);
-    event.preventDefault();
 });
 desktop.addEventListener("pointerup", event => {
     const button = [1, 3, 2][event.button];
@@ -1516,20 +1522,56 @@ desktop.addEventListener("wheel", event => {
     event.preventDefault();
 }, { passive: false });
 desktop.addEventListener("contextmenu", event => event.preventDefault());
-desktop.addEventListener("pointercancel", () => sendInput(input.reset));
-desktopInput.addEventListener("blur", () => sendInput(input.reset));
-desktopInput.addEventListener("beforeinput", event => event.preventDefault());
-desktopInput.addEventListener("input", () => { desktopInput.value = ""; });
-window.addEventListener("blur", () => sendInput(input.reset));
-window.addEventListener("pagehide", () => { if (active) stop(active, "已断开。"); });
-document.addEventListener("visibilitychange", () => { if (document.hidden) sendInput(input.reset); });
-
-for (const [type, kind] of [["keydown", input.keyDown], ["keyup", input.keyUp]]) {
-    desktopInput.addEventListener(type, event => {
-        if (active?.clipboard?.handleKey(event)) return;
-        const scan = keys[event.code];
-        if (!scan) return;
-        sendInput(kind, scan);
-        event.preventDefault();
-    });
+desktop.addEventListener("pointercancel", resetDesktopInput);
+desktopStage.addEventListener("focus", () => {
+    // Chrome can otherwise resume composition at the previous local editor's caret.
+    document.getSelection()?.removeAllRanges();
+});
+desktopStage.addEventListener("focusout", event => {
+    // Native paste temporarily moves focus inside the stage while Ctrl is held.
+    if (!desktopStage.contains(event.relatedTarget)) resetDesktopInput();
+});
+document.addEventListener("focusin", event => {
+    if (active) active.keyboardActive = desktopStage.contains(event.target);
+});
+function leaveDesktop() {
+    if (active) active.keyboardActive = false;
+    resetDesktopInput();
 }
+window.addEventListener("blur", leaveDesktop);
+window.addEventListener("pagehide", () => { if (active) stop(active, "已断开。"); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) leaveDesktop(); });
+
+function desktopKey(event) {
+    const session = active;
+    if (event.defaultPrevented || session?.control?.readyState !== "open" || session.viewOnly ||
+        desktopStage.hidden || desktop.controls || document.hidden || !document.hasFocus()) return;
+
+    // Process/229 and composing events can still carry a valid physical code.
+    // Never forward the local IME's composed text as a second input.
+    const down = event.type === "keydown";
+    const scan = keys[event.code];
+    if (!scan) return;
+    if (event.target === document.body) {
+        // Only reclaim unowned focus after the user entered this session's stage.
+        if (!down || !session.keyboardActive || document.activeElement !== document.body ||
+            !qualityPanel.hidden || retryCodeDialog.open) return;
+        desktopStage.focus({preventScroll: true});
+    }
+    if (!desktopStage.contains(document.activeElement)) return;
+    if (session.clipboard?.handleKey(event)) return;
+    event.preventDefault();
+    const pressed = session.pressedKeys ??= new Set();
+    if (down) {
+        pressed.add(scan);
+    } else if (!pressed.delete(scan)) {
+        return;
+    }
+    sendInput(down ? input.keyDown : input.keyUp, scan);
+}
+
+desktopStage.addEventListener("keydown", desktopKey);
+desktopStage.addEventListener("keyup", desktopKey);
+window.addEventListener("keydown", event => {
+    if (event.target === document.body) desktopKey(event);
+});

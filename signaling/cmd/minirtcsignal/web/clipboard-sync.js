@@ -82,6 +82,7 @@ class LanClipboard {
         this.pluginChannel = channel;
         this.controlChannel = controlChannel;
         this.input = input;
+        this.pasteTarget = input.querySelector("#paste-target");
         this.sendShortcut = sendShortcut;
         this.controls = new Set();
         this.sequence = 0;
@@ -131,8 +132,10 @@ class LanClipboard {
         this.copyButton.addEventListener("click", () => this.copyLocal(this.text.value), options);
         this.text.addEventListener("input", () => this.updateButtons(), options);
         input.addEventListener("paste", event => {
-            if (!event.isTrusted || !(this.ready || this.fileClipboard?.ready)) return;
+            if (!event.isTrusted) return;
             event.preventDefault();
+            this.endPasteCapture();
+            if (!(this.ready || this.fileClipboard?.ready) || !this.desktopFocused()) return;
             const attempt = this.localPaste;
             if (attempt?.handled) return;
             const pastedFiles = extractClipboardFiles(event.clipboardData);
@@ -155,11 +158,6 @@ class LanClipboard {
             if (attempt) attempt.sawPasteEvent = true;
             if (text || !attempt?.reading) this.acceptLocalPaste(attempt, text);
         }, options);
-        // A focus click can itself be a host menu copy. Only send controller
-        // text on explicit paste or Send, never in reaction to focus or setup.
-        input.addEventListener("blur", () => this.resetKeys(), options);
-        window.addEventListener("blur", () => this.resetKeys(), options);
-        document.addEventListener("visibilitychange", () => { if (document.hidden) this.resetKeys(); }, options);
         if (window.isSecureContext && navigator.clipboard?.readText && navigator.permissions) {
             navigator.permissions.query({ name: "clipboard-read" }).then(permission => {
                 if (this.listeners.signal.aborted) return;
@@ -303,7 +301,7 @@ class LanClipboard {
     }
 
     desktopFocused() {
-        return !document.hidden && document.hasFocus() && document.activeElement === this.input;
+        return !document.hidden && document.hasFocus() && this.input.contains(document.activeElement);
     }
 
     remoteClipboardChanged() {
@@ -392,6 +390,7 @@ class LanClipboard {
     }
 
     finishLocalPaste(attempt) {
+        this.endPasteCapture();
         clearTimeout(this.pasteEventTimer);
         if (attempt) {
             attempt.handled = true;
@@ -478,12 +477,24 @@ class LanClipboard {
         return true;
     }
 
+    endPasteCapture() {
+        if (this.pasteTarget.hidden) return;
+        if (document.activeElement === this.pasteTarget) this.input.focus({preventScroll: true});
+        this.pasteTarget.hidden = true;
+        this.pasteTarget.value = "";
+    }
+
     beginLocalPaste() {
         this.pasteKey = true;
         clearTimeout(this.pasteEventTimer);
         const attempt = { reading: this.readPermission?.state === "granted" };
         this.localPaste = attempt;
+        // Only the browser's native paste needs an editable destination. Never
+        // leave the IME attached to it while waiting for a plugin response.
+        this.pasteTarget.hidden = false;
+        this.pasteTarget.focus({preventScroll: true});
         this.pasteEventTimer = setTimeout(() => {
+            this.endPasteCapture();
             this.localPaste = undefined;
             if (!attempt.handled) this.report("浏览器未收到粘贴内容。可在左侧剪贴板重试。", true);
         }, pasteInputTimeoutMs);
@@ -635,6 +646,7 @@ class LanClipboard {
     }
 
     handleKey(event) {
+        this.endPasteCapture();
         const down = event.type === "keydown";
         if (down) this.menuCopyUntil = 0;
         if (event.code === "ControlLeft" || event.code === "ControlRight") {
@@ -694,7 +706,7 @@ class LanClipboard {
     }
 
     flushPaste() {
-        if (this.pasteConfirmed && !this.pasteKey && document.activeElement === this.input && !document.hidden) {
+        if (this.pasteConfirmed && !this.pasteKey && this.desktopFocused()) {
             this.pasteConfirmed = false;
             this.sendShortcut("KeyV", this.controls.size > 0);
         }
@@ -723,7 +735,7 @@ class LanClipboard {
     async copyLocal(value, fromRemote = false) {
         const write = { fromRemote };
         this.localWrite = write;
-        const copied = (!fromRemote || document.activeElement === this.input) && await this.writeLocalText(value);
+        const copied = (!fromRemote || this.desktopFocused()) && await this.writeLocalText(value);
         if (this.localWrite !== write) return;
         this.localWrite = undefined;
         if (copied) {
@@ -761,6 +773,7 @@ class LanClipboard {
     }
 
     cancelPaste() {
+        this.endPasteCapture();
         clearTimeout(this.pasteEventTimer);
         this.localPaste = undefined;
         this.pasteConfirmed = false;

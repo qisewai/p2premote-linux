@@ -125,6 +125,12 @@ form button:enabled:hover { background: #b6d2ff; }
 #cancel-retry-code { color: var(--ink); background: var(--surface-hover); }
 #cancel-retry-code:hover { background: var(--rule); }
 
+#desktop-stage {
+    position: absolute;
+    inset: 0;
+    user-select: none;
+}
+
 #desktop, #relay-frame {
     position: absolute;
     inset: 0;
@@ -139,7 +145,7 @@ form button:enabled:hover { background: #b6d2ff; }
 #relay-frame { pointer-events: none; }
 #relay-frame:not([hidden]) + #desktop { background: transparent; }
 
-#desktop-input {
+#paste-target {
     position: absolute;
     inset: 0 auto auto 0;
     width: 1px;
