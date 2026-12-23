@@ -556,7 +556,7 @@ MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时�
 管理员可在信令服务器上运行以下脚本，把指定正式版的 Windows 和 Linux x64 安装包同步到本机。脚本使用 Bash、curl、flock 和 sha256sum，校验两个安装包后才切换版本。
 
 ```bash
-bash tools/p2prelease/Sync-ClientDownloads.sh 0.11.0 /opt/p2premote-signaling/downloads
+bash tools/p2prelease/Sync-ClientDownloads.sh 0.11.1 /opt/p2premote-signaling/downloads
 ```
 
 为信令服务设置环境变量 `P2PREMOTE_DOWNLOAD_DIR=/opt/p2premote-signaling/downloads`，让服务账号只读访问该目录并重启服务。登录公网网页后，「我的设备」下方会显示「下载客户端」。`/downloads/windows` 和 `/downloads/linux` 仅接受有效的网页登录会话，支持断点续传。退出登录或会话过期后，重新下载或续传需要再次登录。未配置目录或文件不齐时隐藏入口。以后发版时用新版本号再次运行脚本即可，无需重启服务。

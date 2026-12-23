@@ -2,6 +2,10 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.11.1
+
+- Fix a MiniRTC crash or hang when disconnecting during ICE negotiation. Stale signaling tasks no longer affect a replacement connection with the same peer ID.
+
 ## 0.11.0
 
 - Set video bitrate manually on Windows, Linux and the web. Choose 8, 14 or 30 Mbps or customize from 2 to 30 Mbps. Existing manual choices are preserved. Automatic settings now default to 14 Mbps.

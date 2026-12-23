@@ -606,7 +606,7 @@ int PeerConnection::Destroy() {
     pending_join_transmission_id_.reset();
     leave_ = true;
   }
-  ClearPeerConnections("destroy peer connection");
+  ClearPeerConnections("destroy peer connection", true);
   StopIceWorker();
   if (ws_transport_) {
     LOG_INFO("Close websocket");
@@ -734,13 +734,16 @@ std::shared_ptr<ConnectionInterface>
 PeerConnection::ReplaceOrCreatePeerConnection(const std::string& remote_user_id,
                                               const char* context,
                                               const ConnectionInfo& info) {
-  std::shared_ptr<ConnectionInterface> replaced;
   std::shared_ptr<ConnectionInterface> connection;
+  int init_result;
   {
     std::unique_lock lock(peer_connection_map_mutex_);
+    if (destroying_) return nullptr;
     auto it = peer_connection_map_.find(remote_user_id);
     if (it != peer_connection_map_.end()) {
-      replaced = it->second;
+      std::lock_guard<std::mutex> work_lock(ice_work_mutex_);
+      terminal_connection_cleanup_queue_.push(it->second);
+      ice_work_cv_.notify_one();
       peer_connection_map_.erase(it);
       LOG_WARN("[{}] Replace existing peer connection for user [{}] on {}",
                user_id_, remote_user_id, context);
@@ -748,14 +751,11 @@ PeerConnection::ReplaceOrCreatePeerConnection(const std::string& remote_user_id,
     connected_peers_.erase(remote_user_id);
 
     connection = CreateManagedPeerConnection(remote_user_id, info);
+    init_result = connection->Init();
     peer_connection_map_.emplace(remote_user_id, connection);
   }
 
-  if (replaced) {
-    replaced->ReleaseAllIceTransmission();
-  }
-
-  if (connection && connection->Init() != 0) {
+  if (init_result != 0) {
     if (RetirePeerConnection(remote_user_id, connection,
                              ConnectionStatus::Failed) &&
         on_connection_status_) {
@@ -768,14 +768,18 @@ PeerConnection::ReplaceOrCreatePeerConnection(const std::string& remote_user_id,
   return connection;
 }
 
-void PeerConnection::ClearPeerConnections(const char* reason) {
-  std::vector<std::pair<std::string, std::shared_ptr<ConnectionInterface>>>
-      connections;
+void PeerConnection::ClearPeerConnections(const char* reason, bool shutdown) {
+  std::vector<std::string> connections;
   {
     std::unique_lock lock(peer_connection_map_mutex_);
+    if (shutdown) destroying_ = true;
+    // ProcessIceWorkMsg may still be constructing the transport. Only its
+    // worker can release it, after the in-flight operation has returned.
+    std::lock_guard<std::mutex> work_lock(ice_work_mutex_);
     for (auto& [remote_user_id, connection] : peer_connection_map_) {
       if (connection) {
-        connections.emplace_back(remote_user_id, connection);
+        connections.push_back(remote_user_id);
+        terminal_connection_cleanup_queue_.push(std::move(connection));
       }
     }
     peer_connection_map_.clear();
@@ -787,14 +791,14 @@ void PeerConnection::ClearPeerConnections(const char* reason) {
     return;
   }
 
+  ice_work_cv_.notify_one();
   LOG_INFO("[{}] Clear [{}] peer connection(s), reason=[{}]", user_id_,
            connections.size(), reason);
-  for (auto& [remote_user_id, connection] : connections) {
+  for (const auto& remote_user_id : connections) {
     if (on_connection_status_) {
       on_connection_status_(ConnectionStatus::Closed, remote_user_id.data(),
                             remote_user_id.size(), user_data_);
     }
-    connection->ReleaseAllIceTransmission();
   }
 }
 
@@ -1449,7 +1453,7 @@ void PeerConnection::StartIceWorker() {
   ice_worker_ = std::thread([this]() {
     while (true) {
       std::shared_ptr<ConnectionInterface> connection_to_cleanup;
-      IceWorkMsg msg{};
+      PendingIceWork msg{};
       bool has_msg = false;
 
       std::unique_lock<std::mutex> lck(ice_work_mutex_);
@@ -1483,7 +1487,7 @@ void PeerConnection::StartIceWorker() {
     }
 
     std::lock_guard<std::mutex> lck(ice_work_mutex_);
-    std::queue<IceWorkMsg> empty_queue;
+    std::queue<PendingIceWork> empty_queue;
     std::swap(ice_work_msg_queue_, empty_queue);
   });
 }
@@ -1500,12 +1504,19 @@ void PeerConnection::StopIceWorker() {
 }
 
 void PeerConnection::PushIceWorkMsg(const IceWorkMsg& msg) {
+  std::shared_lock lock(peer_connection_map_mutex_);
+  auto it = peer_connection_map_.find(msg.remote_user_id);
+  if (destroying_ || it == peer_connection_map_.end()) return;
   std::lock_guard<std::mutex> lck(ice_work_mutex_);
-  ice_work_msg_queue_.push(msg);
+  ice_work_msg_queue_.push({msg, it->second});
   ice_work_cv_.notify_one();
 }
 
-void PeerConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
+void PeerConnection::ProcessIceWorkMsg(const PendingIceWork& work) {
+  const auto& msg = work.msg;
+  // A queued leave or candidate must never target a replacement with the same ID.
+  auto expected = work.connection.lock();
+  if (!expected) return;
   if (msg.remote_user_id.empty()) {
     return;
   }
@@ -1516,7 +1527,7 @@ void PeerConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
     {
       std::unique_lock lock(peer_connection_map_mutex_);
       auto it = peer_connection_map_.find(remote_user_id);
-      if (it != peer_connection_map_.end()) {
+      if (it != peer_connection_map_.end() && it->second == expected) {
         connection = it->second;
         peer_connection_map_.erase(it);
         connected_peers_.erase(remote_user_id);
@@ -1542,7 +1553,7 @@ void PeerConnection::ProcessIceWorkMsg(const IceWorkMsg& msg) {
     {
       std::shared_lock lock(peer_connection_map_mutex_);
       auto it = peer_connection_map_.find(msg.remote_user_id);
-      if (it != peer_connection_map_.end()) {
+      if (it != peer_connection_map_.end() && it->second == expected) {
         connection = it->second;
       }
     }

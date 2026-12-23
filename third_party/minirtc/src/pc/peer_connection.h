@@ -171,13 +171,17 @@ class PeerConnection {
   std::shared_ptr<ConnectionInterface> ReplaceOrCreatePeerConnection(
       const std::string& remote_user_id, const char* context,
       const ConnectionInfo& info);
-  void ClearPeerConnections(const char* reason);
+  void ClearPeerConnections(const char* reason, bool shutdown = false);
   void ReportSessions();
 
  private:
   void StartIceWorker();
   void StopIceWorker();
-  void ProcessIceWorkMsg(const IceWorkMsg& msg);
+  struct PendingIceWork {
+    IceWorkMsg msg;
+    std::weak_ptr<ConnectionInterface> connection;
+  };
+  void ProcessIceWorkMsg(const PendingIceWork& work);
   void PushIceWorkMsg(const IceWorkMsg& msg);
 
  private:
@@ -264,7 +268,7 @@ class PeerConnection {
  private:
   std::thread ice_worker_;
   std::atomic<bool> ice_worker_running_{true};
-  std::queue<IceWorkMsg> ice_work_msg_queue_;
+  std::queue<PendingIceWork> ice_work_msg_queue_;
   std::queue<std::shared_ptr<ConnectionInterface>>
       terminal_connection_cleanup_queue_;
   std::condition_variable ice_work_cv_;
@@ -282,6 +286,7 @@ class PeerConnection {
   std::unordered_map<std::string, std::shared_ptr<ConnectionInterface>>
       peer_connection_map_;
   std::shared_mutex peer_connection_map_mutex_;
+  bool destroying_ = false;  // Protected by peer_connection_map_mutex_.
   std::unordered_map<std::string, nlohmann::json> session_tickets_;
   std::unordered_set<std::string> connected_peers_;
 

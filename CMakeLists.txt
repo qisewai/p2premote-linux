@@ -204,6 +204,13 @@ target_compile_options(direct_signal_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_test(NAME direct_signal_test COMMAND direct_signal_test)
 set_tests_properties(direct_signal_test PROPERTIES TIMEOUT 15)
 
+add_executable(minirtc_teardown_test tools/minirtc_probe/teardown_test.cpp)
+target_compile_features(minirtc_teardown_test PRIVATE cxx_std_20)
+target_include_directories(minirtc_teardown_test PRIVATE "${P2PREMOTE_MINIRTC_DIR}" third_party/minirtc/include)
+target_compile_options(minirtc_teardown_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+add_test(NAME minirtc_teardown_test COMMAND minirtc_teardown_test "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll")
+set_tests_properties(minirtc_teardown_test PROPERTIES TIMEOUT 60 LABELS "loopback")
+
 add_executable(idle_scroll_test tools/minirtc_probe/idle_scroll_test.cpp)
 target_include_directories(idle_scroll_test PRIVATE core/src "${P2PREMOTE_MINIRTC_DIR}" third_party/minirtc/include)
 target_link_libraries(idle_scroll_test PRIVATE core windowsapp)
