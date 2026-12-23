@@ -275,6 +275,7 @@ struct WorkerSharedStatus {
     int lan_state{P2P_IDLE};
     std::uint16_t lan_browser_port{};
     std::string lan_access_code, lan_browser_authority, lan_device_id;
+    std::string tailscale_authority;
     std::int64_t lan_code_expires_at{};
     DWORD lan_client_pid{};
     bool lan_desktop_control{};
@@ -315,6 +316,7 @@ std::string FormatStatusJson(WorkerSharedStatus& shared, DWORD client_pid) {
     obj.SetNamedValue(L"lan_port", JsonValue::CreateNumberValue(shared.lan_port));
     obj.SetNamedValue(L"lan_browser_enabled", JsonValue::CreateBooleanValue(shared.lan_enabled));
     obj.SetNamedValue(L"lan_browser_port", JsonValue::CreateNumberValue(shared.lan_browser_port));
+    obj.SetNamedValue(L"tailscale_authority", JsonValue::CreateStringValue(winrt::to_hstring(shared.tailscale_authority)));
     obj.SetNamedValue(L"lan_browser_authority", JsonValue::CreateStringValue(winrt::to_hstring(shared.lan_browser_authority)));
     obj.SetNamedValue(L"lan_device_id", JsonValue::CreateStringValue(winrt::to_hstring(shared.lan_device_id)));
     if (shared.lan_client_pid == client_pid && client_pid) {
@@ -664,19 +666,27 @@ void RunLanHostLoop(const HostConfig& cfg, WorkerSharedStatus& shared, WorkerExi
             const std::lock_guard lock(shared.mutex);
             shared.lan_device_id = p2p_stream_lan_device_id(stream.get());
         }
-        const auto sync_machine_number = [&] {
+        const auto sync_lan_status = [&] {
+            std::string authority;
             std::wstring number;
             {
                 const std::lock_guard lock(shared.mutex);
+                shared.lan_browser_port = p2p_service_lan_browser_port(stream.get());
+                authority = shared.tailscale_authority;
                 if (shared.machine_enabled) number = shared.device_id;
             }
             p2p_service_set_lan_machine_number(stream.get(), winrt::to_string(number).c_str());
+            p2p_service_set_tailscale_authority(stream.get(), authority.c_str());
         };
-        sync_machine_number();
+        sync_lan_status();
         PumpHostStream(stream.get(), exit, cfg.monitor_index, [&](int state, const std::wstring& status, bool desktop_control) {
             SetLanWorkerStatus(shared, state, L"[系统服务] " + status, desktop_control, cfg.lan_port,
                 std::nullopt, p2p_service_lan_browser_port(stream.get()), p2p_service_lan_browser_authority(stream.get()));
-        }, sync_machine_number);
+        }, sync_lan_status);
+        {
+            const std::lock_guard lock(shared.mutex);
+            shared.tailscale_authority.clear();
+        }
         stream.reset();
         exit.Pending(1500);
     }
@@ -851,9 +861,15 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             if (TransferPipeBytes(pipe.get(), event.get(), true, reply.data(),
                     static_cast<DWORD>(reply.size()), size, deadline, stop_event) && size == reply.size()) {
                 // Disconnect discards unread data. Wait for the client to consume the response.
-                char received{};
-                TransferPipeBytes(pipe.get(), event.get(), false, &received, sizeof(received), size, deadline,
-                    stop_event);
+                char ack[261]{};
+                if (TransferPipeBytes(pipe.get(), event.get(), false, ack, sizeof(ack), size, deadline,
+                        stop_event) && size && ack[0] == 1 && client_pid) {
+                    const std::string_view name(ack + 1, size - 1);
+                    const std::lock_guard lock(shared.mutex);
+                    if (client_pid == shared.lan_client_pid && shared.lan_enabled) {
+                        shared.tailscale_authority = ValidServeAuthority(name) ? name : std::string_view{};
+                    }
+                }
             }
             DisconnectNamedPipe(pipe.get());
         }
@@ -923,6 +939,7 @@ int RunHostService(const std::filesystem::path& directory, HANDLE stop_event) {
             shared.lan_port = cfg->lan_port;
             shared.lan_browser_port = 0;
             shared.lan_browser_authority.clear();
+            shared.tailscale_authority.clear();
             shared.lan_client_pid = client.pid;
             SecureZeroMemory(shared.lan_access_code.data(), shared.lan_access_code.size());
             shared.lan_access_code = cfg->lan_access_code;

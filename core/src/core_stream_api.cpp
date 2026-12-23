@@ -589,6 +589,10 @@ const char* p2p_service_lan_browser_authority(const p2p_stream* stream) {
     return stream ? stream->session.LanBrowserAuthority() : "";
 }
 
+int32_t p2p_service_set_tailscale_authority(p2p_stream* stream, const char* authority) {
+    return Guard([&] { Required(stream).session.SetTailscaleAuthority(authority ? authority : ""); });
+}
+
 const char* p2p_service_machine_number(const p2p_stream* stream) {
     return stream ? stream->session.MachineNumber() : nullptr;
 }

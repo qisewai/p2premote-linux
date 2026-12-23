@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
     if (!server.listen(QHostAddress::LocalHost)) return 1;
     QWebSocketServer machine_signaling(QStringLiteral("Machine signaling test"), QWebSocketServer::NonSecureMode);
     bool received_unicode{}, removed{};
+    int forced_status = 0;
     const QByteArray device_id(24, 'd');
     QObject::connect(&server, &QTcpServer::newConnection, &server, [&] {
         auto* socket = server.nextPendingConnection();
@@ -115,6 +116,12 @@ int main(int argc, char** argv) {
             const auto request = socket->peek(socket->bytesAvailable());
             const auto end = request.indexOf("\r\n\r\n");
             if (end < 0) return;
+            if (forced_status) {
+                socket->write("HTTP/1.1 " + QByteArray::number(forced_status) +
+                    " Error\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}");
+                socket->disconnectFromHost();
+                return;
+            }
             if (request.startsWith("GET /signal/machine ")) {
                 QObject::disconnect(*handler);
                 machine_signaling.handleConnection(socket);
@@ -207,5 +214,13 @@ int main(int argc, char** argv) {
         "Tunnel C API null/idle stream checks failed");
     passed &= check(checkMachineConnection(machine_signaling, account.get(), url),
         "Machine viewer did not authenticate, prove the code, or reject premature media");
+    forced_status = 503;
+    passed &= check(p2p_account_refresh(account.get()) == P2P_OK && complete() == P2P_ACCOUNT_UNAVAILABLE &&
+        p2p_account_signed_in(account.get()), "Service outage cleared the login");
+    forced_status = 401;
+    passed &= check(p2p_account_refresh(account.get()) == P2P_OK && complete() == P2P_LOGIN_EXPIRED &&
+        !p2p_account_signed_in(account.get()), "Expired session remained signed in");
+    passed &= check(p2p_account_login_utf8(account.get(), url.constData(), "user", "password", 0, 0) == P2P_OK &&
+        complete() == P2P_ERROR, "Incorrect credentials must not trigger automatic retries");
     return passed ? 0 : 1;
 }

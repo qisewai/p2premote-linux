@@ -16,6 +16,19 @@ void RequestChecks() {
     HttpRequest page;
     Check(ParseHead("GET / HTTP/1.1\r\nHost: 127.0.0.1:27890\r\n\r\n", page), "LAN page");
     Check(!page.post && page.path == "/" && page.Header("host") == "127.0.0.1:27890", "GET headers");
+    HttpRequest proxy;
+    constexpr auto node = "desktop.example.ts.net:27890";
+    Check(ParseHead("GET /signal HTTP/1.1\r\nHost: desktop.example.ts.net:27890\r\n"
+        "X-Forwarded-Host: desktop.example.ts.net:27890\r\nX-Forwarded-Proto: https\r\n\r\n", proxy),
+        "Serve forwarding headers");
+    Check(IsServeRequest(proxy, node), "Serve matches the local name and port");
+    Check(!IsServeRequest(proxy, {}) && !IsServeRequest(proxy, "other.example.ts.net:27890") &&
+        !IsServeRequest(proxy, "desktop.example.ts.net:7443"), "reject untrusted routes");
+    proxy.headers["x-forwarded-host"] = "other.example.ts.net:27890";
+    Check(!IsServeRequest(proxy, node), "reject forwarded host mismatch");
+    proxy.headers["x-forwarded-host"] = node;
+    proxy.headers["x-forwarded-proto"] = "http";
+    Check(!IsServeRequest(proxy, node), "reject non-HTTPS proxy");
     HttpRequest upload;
     Check(ParseHead("POST /api/lan-file HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc", upload), "POST with prefetched data");
     Check(upload.post && upload.initial == "abc" && Length(upload.Header("content-length")) == 5, "POST byte framing");

@@ -2,6 +2,13 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.10.0
+
+- Connect over Tailscale virtual adapters and use the Windows host's Tailscale HTTPS address on port 27890.
+- Renew active account sessions and restore valid sessions after signaling service restarts. Retry saved desktop logins and recover web device lists after temporary outages.
+- Require a signed-in web session for Windows and Linux installer downloads, including resumed downloads.
+- Improve browser keyboard input and clipboard synchronization and use current connection codes for observers.
+
 ## 0.9.0
 
 - Refresh the web login page, searchable device list, remote toolbar, control center and clipboard panels. Switch between light and dark themes and use the controls on smaller screens.

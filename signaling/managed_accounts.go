@@ -49,6 +49,8 @@ type accountSession struct {
 	serviceDevice string
 	web           bool
 	bookStatusAt  time.Time
+	expires       time.Time
+	timer         *time.Timer
 }
 
 type installationSession struct {
@@ -85,7 +87,7 @@ func openManagedService(path string, localAccounts bool) (*managedService, error
 		return nil, err
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{accountsBucket, devicesBucket, machineKeysBucket, machineNumbersBucket, addressBooksBucket, savedDevicesBucket} {
+		for _, name := range [][]byte{sessionsBucket, accountsBucket, devicesBucket, machineKeysBucket, machineNumbersBucket, addressBooksBucket, savedDevicesBucket} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -107,13 +109,17 @@ func openManagedService(path string, localAccounts bool) (*managedService, error
 		passwordWorkers: make(chan struct{}, 4), machineAttempts: make(map[netip.Addr]int),
 	}
 	m.signals = &hub{managed: m, deviceHosts: make(map[string]*room)}
+	if err := m.restoreSessions(); err != nil {
+		m.close()
+		return nil, err
+	}
 	return m, nil
 }
 
 func (m *managedService) close() {
 	m.mu.Lock()
 	for _, session := range m.sessions {
-		session.cancel()
+		m.detachSessionLocked(session)
 	}
 	m.mu.Unlock()
 	_ = m.db.Close()
@@ -141,59 +147,12 @@ func tokenDigest(token string) string {
 	return base64.RawURLEncoding.EncodeToString(hash[:])
 }
 
-func (m *managedService) issueSession(req accountRequest, web bool) (string, *accountSession, error) {
-	token, err := makeToken(32)
-	if err != nil {
-		return "", nil, err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), accountSessionLifetime)
-	s := &accountSession{ctx: ctx, cancel: cancel, digest: tokenDigest(token), account: req.Name,
-		installation: tokenDigest(req.InstallationID), deviceName: req.DeviceName, platform: req.Platform,
-		serviceDevice: req.ServiceDevice, web: web}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, old := range m.sessions {
-		if old.ctx.Err() != nil {
-			m.removeSessionLocked(old)
-		}
-	}
-	key := s.key()
-	if old := m.byInstallation[key]; old != nil {
-		m.removeSessionLocked(old)
-	}
-	m.sessions[s.digest] = s
-	m.byInstallation[key] = s
-	return token, s, nil
-}
-
-func (m *managedService) removeSessionLocked(s *accountSession) {
-	s.cancel()
-	delete(m.sessions, s.digest)
-	if key := s.key(); m.byInstallation[key] == s {
-		delete(m.byInstallation, key)
-	}
-}
-
-func (m *managedService) sessionByDigest(digest string) *accountSession {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	s := m.sessions[digest]
-	if s == nil || s.ctx.Err() != nil {
-		return nil
-	}
-	return s
-}
-
 func (m *managedService) authenticate(r *http.Request) *accountSession {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || len(token) != 43 {
 		return nil
 	}
-	s := m.sessionByDigest(tokenDigest(token))
-	if s == nil || s.web {
-		return nil
-	}
-	return s
+	return m.authenticatedSession(token, false)
 }
 
 func (m *managedService) authenticateAccount(req accountRequest, register bool) error {
@@ -373,13 +332,17 @@ func (m *managedService) login(w http.ResponseWriter, r *http.Request, register,
 		accountError(w, http.StatusForbidden, errDeviceRemoved.Error())
 		return
 	}
-	token, s, err := m.issueSession(req, web)
+	var previous *accountSession
+	if web {
+		previous = m.authenticateWeb(r)
+	}
+	token, s, err := m.issueSessionReplacing(req, web, previous)
 	if err != nil {
 		accountError(w, http.StatusInternalServerError, "无法创建登录会话")
 		return
 	}
 	if web {
-		m.setWebSession(w, r, token)
+		webSessionHeader(w, token, 0)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -559,10 +522,9 @@ func (m *managedService) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/v2/register", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, true, false) })
 	mux.HandleFunc("POST /api/v2/login", func(w http.ResponseWriter, r *http.Request) { m.login(w, r, false, false) })
 	mux.HandleFunc("POST /api/v2/logout", func(w http.ResponseWriter, r *http.Request) {
-		if s := m.authenticate(r); s != nil {
-			m.mu.Lock()
-			m.removeSessionLocked(s)
-			m.mu.Unlock()
+		if err := m.revokeSession(m.authenticate(r)); err != nil {
+			accountError(w, http.StatusServiceUnavailable, "无法退出账号，请重试")
+			return
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -585,7 +547,7 @@ func (m *managedService) routes() *http.ServeMux {
 			accountError(w, http.StatusGone, "公网接收已改用机器号，请选择「机器号连接」")
 		})
 		m.registerWebAccountRoutes(mux)
-		registerAccountWeb(mux)
+		m.registerAccountWeb(mux)
 	}
 	return mux
 }

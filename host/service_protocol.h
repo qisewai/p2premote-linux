@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace p2premote::service {
 
@@ -55,7 +56,25 @@ inline bool SystemOwnedObject(HANDLE handle) {
     return trusted;
 }
 
-inline std::optional<std::string> ReadServiceStatus(DWORD timeout_ms) {
+// Only the registered desktop client may report its transient Serve route.
+// The acknowledgement contains no commands, paths, or connection credentials.
+constexpr bool ValidServeAuthority(std::string_view authority) {
+    constexpr std::string_view suffix = ".ts.net:27890";
+    if (!authority.ends_with(suffix) || authority.size() > 259) return false;
+    auto labels = authority.substr(0, authority.size() - suffix.size());
+    if (labels.empty() || labels.ends_with('.')) return false;
+    while (!labels.empty()) {
+        const auto dot = labels.find('.');
+        const auto label = labels.substr(0, dot);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' ||
+            label.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string_view::npos) return false;
+        if (dot == std::string_view::npos) break;
+        labels.remove_prefix(dot + 1);
+    }
+    return true;
+}
+
+inline std::optional<std::string> ReadServiceStatus(DWORD timeout_ms, std::string_view serve_authority = {}) {
     const auto deadline = GetTickCount64() + timeout_ms;
     if (!WaitNamedPipeW(kPipeName, timeout_ms)) return std::nullopt;
     const HANDLE opened = CreateFileW(kPipeName, kPipeClientAccess | READ_CONTROL, 0, nullptr, OPEN_EXISTING,
@@ -73,8 +92,9 @@ inline std::optional<std::string> ReadServiceStatus(DWORD timeout_ms) {
             && TransferPipeBytes(pipe.get(), event.get(), false, buffer, sizeof(buffer), size, deadline) && size) {
         response.append(buffer, size);
         if (const auto end = response.find('\n'); end != std::string::npos) {
-            char received = 1;
-            TransferPipeBytes(pipe.get(), event.get(), true, &received, sizeof(received), size, deadline);
+            std::string ack(1, '\1');
+            if (ValidServeAuthority(serve_authority)) ack.append(serve_authority);
+            TransferPipeBytes(pipe.get(), event.get(), true, ack.data(), static_cast<DWORD>(ack.size()), size, deadline);
             response.resize(end);
             return response;
         }

@@ -14,30 +14,13 @@ func (m *managedService) authenticateWeb(r *http.Request) *accountSession {
 	if err != nil || !validID(cookie.Value, 32) {
 		return nil
 	}
-	s := m.sessionByDigest(tokenDigest(cookie.Value))
-	if s == nil || !s.web {
-		return nil
-	}
-	return s
+	return m.authenticatedSession(cookie.Value, true)
 }
 
 func webSessionHeader(w http.ResponseWriter, token string, maxAge int) {
 	w.Header().Set("Cache-Control", "no-store")
 	http.SetCookie(w, &http.Cookie{Name: webSessionCookie, Value: token, Path: "/", MaxAge: maxAge,
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode})
-}
-
-func (m *managedService) setWebSession(w http.ResponseWriter, r *http.Request, token string) {
-	m.endWebSession(r)
-	webSessionHeader(w, token, 0)
-}
-
-func (m *managedService) endWebSession(r *http.Request) {
-	if s := m.authenticateWeb(r); s != nil {
-		m.mu.Lock()
-		m.removeSessionLocked(s)
-		m.mu.Unlock()
-	}
 }
 
 func sameWebOrigin(r *http.Request) bool {
@@ -92,7 +75,10 @@ func (m *managedService) registerWebAccountRoutes(mux *http.ServeMux) {
 			accountError(w, http.StatusForbidden, "无效的网页退出请求")
 			return
 		}
-		m.endWebSession(r)
+		if err := m.revokeSession(m.authenticateWeb(r)); err != nil {
+			accountError(w, http.StatusServiceUnavailable, "无法退出账号，请重试")
+			return
+		}
 		webSessionHeader(w, "", -1)
 		w.WriteHeader(http.StatusNoContent)
 	})

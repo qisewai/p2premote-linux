@@ -28,6 +28,7 @@ enum p2p_result {
     P2P_OK = 0,
     P2P_ERROR = -1,
     P2P_LOGIN_EXPIRED = -2,
+    P2P_ACCOUNT_UNAVAILABLE = -3, /* Transient failure. Retry reads or saved logins only. */
     P2P_PENDING = 1
 };
 

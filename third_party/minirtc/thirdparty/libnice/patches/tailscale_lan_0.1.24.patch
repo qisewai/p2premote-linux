@@ -1,0 +1,46 @@
+diff --git a/agent/agent.c b/agent/agent.c
+--- a/agent/agent.c
++++ b/agent/agent.c
+@@ -3787,6 +3787,30 @@ nice_agent_gather_candidates (
+     GList *addresses = nice_interfaces_get_local_ips (FALSE);
+     GList *item;
+ 
++#if defined(G_OS_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
++    /* Host-only ICE needs a socket on the tunnel even when virtual
++     * interfaces are excluded from normal STUN/TURN gathering. */
++    if (!agent->force_relay && !agent->stun_server_ip && !agent->stun_servers) {
++      GSList *component;
++      for (component = stream->components; component; component = component->next) {
++        if (((NiceComponent *) component->data)->turn_servers)
++          break;
++      }
++      if (!component) {
++#ifdef G_OS_WIN32
++        gchar name[] = "Tailscale";
++#else
++        gchar name[] = "tailscale0";
++#endif
++        gchar *ip = nice_interfaces_get_ip_for_interface (name);
++        if (ip && !g_list_find_custom (addresses, ip, (GCompareFunc) g_strcmp0))
++          addresses = g_list_append (addresses, ip);
++        else
++          g_free (ip);
++      }
++    }
++#endif
++
+     for (item = addresses; item; item = g_list_next (item)) {
+       const gchar *addr_string = item->data;
+       NiceAddress *addr = nice_address_new ();
+diff --git a/agent/interfaces.c b/agent/interfaces.c
+--- a/agent/interfaces.c
++++ b/agent/interfaces.c
+@@ -876,8 +876,6 @@ nice_interfaces_get_ip_for_interface (gchar *interface_name)
+     /* Found the adapter */
+     if (status == 0)
+       break;
+-
+-    nice_debug ("Rejecting interface '%s' != '%s'", name, interface_name);
+   }
+ 
+   if (!a) {

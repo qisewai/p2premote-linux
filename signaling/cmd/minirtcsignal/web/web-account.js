@@ -8,6 +8,7 @@
     const refresh = byId("web-refresh");
     const password = byId("web-password");
     const devicesPanel = byId("web-devices");
+    const downloads = byId("web-downloads");
     const list = byId("web-device-list");
     const empty = byId("web-device-empty");
     const status = byId("status");
@@ -29,6 +30,10 @@
     let connecting = false;
     let saving = Promise.resolve();
     let target;
+    let sessionTimer;
+    let retryDelay = 3000;
+    let retryDevices = false;
+    let checking = false;
 
     byId("web-help").addEventListener("click", () => guide.showModal());
     guide.querySelector("button").addEventListener("click", () => guide.close());
@@ -88,6 +93,7 @@
     async function request(path, method = "GET", body) {
         const response = await fetch(`/api/v2/web/${path}`, {
             method,
+            signal: AbortSignal.timeout(15000),
             headers: body === undefined ? undefined : { "Content-Type": "application/json" },
             body: body === undefined ? undefined : JSON.stringify(body),
         });
@@ -117,6 +123,8 @@
     }
 
     function showLogin() {
+        clearTimeout(sessionTimer);
+        retryDevices = false;
         secret?.fill(0);
         secret = undefined;
         username = "";
@@ -128,6 +136,8 @@
         identity.parentElement.hidden = true;
         try { sessionStorage.removeItem(storageKey); } catch {}
         list.replaceChildren();
+        downloads.hidden = true;
+        downloads.replaceChildren();
         devicesPanel.hidden = true;
         login.hidden = false;
     }
@@ -140,6 +150,21 @@
         window.dispatchEvent(new CustomEvent("web-device-connect", {detail: {
             device: device.number, code: device.code, save, saveOnCodeRetry,
         }}));
+    }
+
+    async function loadDownloads() {
+        const session = secret;
+        try {
+            const response = await fetch("/api/v2/web/downloads", {redirect: "error"});
+            const html = response.ok ? await response.text() : "";
+            if (session !== secret || devicesPanel.hidden) return;
+            if (response.status === 401) return showLogin();
+            // The fragment is rendered by the account server's HTML template.
+            downloads.innerHTML = html;
+            downloads.hidden = !html;
+        } catch {
+            // An optional download server failure must not block remote control.
+        }
     }
 
     function showDevices(devices) {
@@ -162,6 +187,7 @@
         identity.parentElement.hidden = false;
         login.hidden = true;
         devicesPanel.hidden = false;
+        loadDownloads();
     }
 
     async function deriveKey(salt) {
@@ -201,9 +227,15 @@
         setControls();
         try {
             showDevices((await readBook()).devices);
+            retryDevices = false;
+            scheduleCheck();
         } catch (error) {
             if (error.status === 401) showLogin();
-            else if (secret && devicesPanel.hidden) showDevices([]);
+            else if (secret) {
+                if (devicesPanel.hidden) showDevices([]);
+                retryDevices = temporaryFailure(error);
+                scheduleCheck(retryDevices);
+            }
             reportError(error);
         } finally {
             running = false;
@@ -239,6 +271,7 @@
     login.addEventListener("submit", async event => {
         event.preventDefault();
         if (running) return;
+        clearTimeout(sessionTimer);
         const user = byId("web-user").value.trim().toLowerCase();
         const value = password.value;
         password.value = "";
@@ -303,23 +336,61 @@
         if (secret) await loadDevices();
         setControls();
     });
-    (async () => {
-        running = true;
-        setControls();
-        try {
-            const stored = JSON.parse(sessionStorage.getItem(storageKey));
-            if (!stored) return;
-            const session = await request("session");
-            if (session.username !== stored.username) return showLogin();
-            secret = decode(stored.secret);
-            username = stored.username;
-            if (secret.length !== 32) return showLogin();
-            await loadDevices();
-        } catch {
-            showLogin();
-        } finally {
-            running = false;
+    function temporaryFailure(error) {
+        return error instanceof TypeError || error.name === "TimeoutError" ||
+            error.status === 408 || error.status === 429 || error.status >= 500;
+    }
+
+    function scheduleCheck(retry = false) {
+        clearTimeout(sessionTimer);
+        sessionTimer = setTimeout(checkSession, retry ? retryDelay : 5 * 60 * 1000);
+        retryDelay = retry ? Math.min(60000, retryDelay * 2) : 3000;
+    }
+
+    // Only the HttpOnly cookie authenticates a request. The tab-local key
+    // unlocks the device list after the server confirms the same account.
+    async function checkSession() {
+        if (checking) return;
+        if (running) return scheduleCheck(true);
+        const current = secret;
+        let stored;
+        if (!current) {
+            try {
+                stored = JSON.parse(sessionStorage.getItem(storageKey));
+                if (!stored) return;
+            } catch { return showLogin(); }
+            running = true;
             setControls();
         }
-    })();
+        checking = true;
+        try {
+            const session = await request("session");
+            if (current !== secret) return;
+            if (session.username !== (current ? username : stored.username)) return showLogin();
+            if (!current) {
+                secret = decode(stored.secret);
+                username = stored.username;
+                if (secret.length !== 32) return showLogin();
+            }
+            if (!current || (retryDevices && !connecting && !running)) {
+                status.textContent = "";
+                await loadDevices();
+            } else {
+                scheduleCheck();
+            }
+        } catch (error) {
+            if (current !== secret) return;
+            if (!temporaryFailure(error)) return showLogin();
+            if (!current) status.textContent = "账号服务暂不可用，正在自动重试…";
+            scheduleCheck(true);
+        } finally {
+            checking = false;
+            if (!current) {
+                running = false;
+                setControls();
+            }
+        }
+    }
+    window.addEventListener("online", checkSession);
+    checkSession();
 })();

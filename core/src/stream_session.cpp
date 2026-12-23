@@ -620,6 +620,11 @@ const char* StreamSession::LanBrowserAuthority() const noexcept {
     return server ? server->BrowserAuthority() : "";
 }
 
+void StreamSession::SetTailscaleAuthority(std::string_view authority) {
+    auto* server = impl_->active ? dynamic_cast<DirectSignalServer*>(impl_->active->signal.get()) : nullptr;
+    if (server) server->SetTailscaleAuthority(authority);
+}
+
 const wchar_t* StreamSession::AttachConsoleCapture() {
     auto* active = impl_->active.get();
     if (!active || !active->console_capture || impl_->state != StreamState::streaming ||

@@ -41,6 +41,13 @@ struct HttpRequest {
     }
 };
 
+// The caller supplies a proxy authority only for loopback connections while
+// our own foreground Tailscale Serve route is active.
+inline bool IsServeRequest(const HttpRequest& request, std::string_view expected) {
+    return !expected.empty() && request.Header("host") == expected &&
+        request.Header("x-forwarded-host") == expected && request.Header("x-forwarded-proto") == "https";
+}
+
 inline std::string LowerAscii(std::string_view text) {
     std::string lower(text);
     for (auto& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));

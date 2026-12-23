@@ -98,8 +98,8 @@
                             </form>
                         </section>
                         <p id="status" role="status"></p>
-                        {{with .}}
-                        <section class="client-downloads" aria-labelledby="download-title">
+                        <section id="web-downloads" class="client-downloads" aria-labelledby="download-title" hidden></section>
+                        {{define "downloads"}}
                             <h2 id="download-title">下载客户端 <span>v{{.}} · x64</span></h2>
                             <div class="client-links">
                                 <a href="/downloads/windows" download title="下载 Windows x64 安装程序 (.exe)">
@@ -117,7 +117,6 @@
                                     Linux<svg aria-hidden="true"><use href="#i-download"/></svg>
                                 </a>
                             </div>
-                        </section>
                         {{end}}
                     </div>
                 </div>

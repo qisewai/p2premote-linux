@@ -4,6 +4,9 @@
 #include "lan_browser_file_rules.h"
 #include "lan_socket_io.h"
 #include "lan_web_assets.h"
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <shlobj.h>
 
 #include <array>
 #include <string_view>
@@ -17,6 +20,38 @@ constexpr std::size_t max_message_size = 128 * 1024;
 using lan_files::HttpRequest;
 using lan_files::LowerAscii;
 using lan_files::Trim;
+
+// A local program can also connect to loopback. Only tailscaled may supply
+// the peer address used by the connection-code throttling logic.
+bool FromTailscale(SOCKET socket) {
+    sockaddr_in local{}, peer{};
+    int size = sizeof(local);
+    if (getsockname(socket, reinterpret_cast<sockaddr*>(&local), &size) ||
+        getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &size)) return false;
+    ULONG bytes{};
+    if (GetExtendedTcpTable(nullptr, &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+        != ERROR_INSUFFICIENT_BUFFER) return false;
+    std::vector<BYTE> buffer(bytes);
+    auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buffer.data());
+    if (GetExtendedTcpTable(table, &bytes, FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0)) return false;
+    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+        const auto& row = table->table[i];
+        if (row.dwLocalAddr != peer.sin_addr.s_addr || row.dwLocalPort != peer.sin_port ||
+            row.dwRemoteAddr != local.sin_addr.s_addr || row.dwRemotePort != local.sin_port) continue;
+        const winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, row.dwOwningPid)};
+        DWORD session{};
+        wchar_t image[MAX_PATH]{};
+        DWORD length = MAX_PATH;
+        if (!process || !ProcessIdToSessionId(row.dwOwningPid, &session) || session != 0 ||
+            !QueryFullProcessImageNameW(process.get(), 0, image, &length)) return false;
+        PWSTR root{};
+        if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &root))) return false;
+        const std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> folder(root, CoTaskMemFree);
+        const auto expected = std::wstring(root) + L"\\Tailscale\\tailscaled.exe";
+        return _wcsicmp(image, expected.c_str()) == 0;
+    }
+    return false;
+}
 
 int Read(SOCKET socket, LanTlsSocket* tls, char* bytes, int size) {
     if (tls) return tls->Read(bytes, size);
@@ -75,7 +110,8 @@ std::string_view Asset(const unsigned char (&bytes)[Size]) {
 } // namespace
 
 std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::string_view authority,
-    std::stop_token stop, bool connection_approval, const LanTlsContext* tls_context, LanBrowserFiles* files) {
+    std::stop_token stop, bool connection_approval, const LanTlsContext* tls_context, LanBrowserFiles* files,
+    std::string_view proxy_authority, std::string& peer_ip) {
     auto connection = std::unique_ptr<LanBrowserSocket>(new LanBrowserSocket(socket));
     if (tls_context) {
         connection->tls_ = std::make_unique<LanTlsSocket>(*tls_context, socket);
@@ -83,7 +119,19 @@ std::unique_ptr<LanBrowserSocket> LanBrowserSocket::Serve(SOCKET socket, std::st
     }
     const auto tls = connection->tls_.get();
     HttpRequest request;
-    if (!ReadRequest(socket, tls, request, stop) || request.Header("host") != authority) return {};
+    if (!ReadRequest(socket, tls, request, stop)) return {};
+    if (tls && lan_files::IsServeRequest(request, proxy_authority)) {
+        if (!FromTailscale(socket)) return {};
+        // Keep code-attempt limits per tailnet peer instead of locking out the whole proxy.
+        const std::string source(request.Header("x-forwarded-for"));
+        IN6_ADDR address{};
+        if (InetPtonA(AF_INET, source.c_str(), &address) != 1 && InetPtonA(AF_INET6, source.c_str(), &address) != 1)
+            return {};
+        peer_ip = source;
+        authority = proxy_authority;
+    } else if (request.Header("host") != authority || request.headers.contains("x-forwarded-host")) {
+        return {};
+    }
     if (request.path == lan_files::route) {
         const auto origin = request.Header("origin");
         if (!tls || !files) Reply(socket, tls, "404 Not Found", "text/plain", {}, authority);

@@ -1,6 +1,7 @@
 #include "direct_signal.h"
 #include "machine_observers.h"
 #include "stream_events.h"
+#include "../../host/service_protocol.h"
 
 #include <p2premote/lan_trust.h>
 #include <p2premote/lan_device.h>
@@ -21,6 +22,12 @@ using namespace p2premote;
 namespace {
 
 using winrt::Windows::Data::Json::JsonObject;
+
+static_assert(service::ValidServeAuthority("desktop.example.ts.net:27890"));
+static_assert(!service::ValidServeAuthority("desktop.example.ts.net:7443"));
+static_assert(!service::ValidServeAuthority("desktop.example.ts.net.attacker.org:27890"));
+static_assert(!service::ValidServeAuthority("desktop.example.ts.net:27890\r\nHost: other.ts.net:27890"));
+static_assert(!service::ValidServeAuthority("desktop..ts.net:27890"));
 
 bool Check(bool cond, const char* msg) {
     if (!cond) {

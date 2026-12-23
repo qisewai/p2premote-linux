@@ -20,7 +20,8 @@ class LanBrowserFiles;
 class LanBrowserSocket final {
 public:
     static std::unique_ptr<LanBrowserSocket> Serve(SOCKET socket, std::string_view authority,
-        std::stop_token stop, bool connection_approval = false, const LanTlsContext* tls = nullptr, LanBrowserFiles* files = nullptr);
+        std::stop_token stop, bool connection_approval, const LanTlsContext* tls, LanBrowserFiles* files,
+        std::string_view proxy_authority, std::string& peer_ip);
     ~LanBrowserSocket();
     bool Send(const winrt::Windows::Data::Json::JsonObject& message);
     bool ReadAuth(winrt::Windows::Data::Json::JsonObject& message, std::stop_token stop);

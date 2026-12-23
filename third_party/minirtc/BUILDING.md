@@ -6,6 +6,12 @@
 
 `P2PRemoteMiniRtcApi` 提供基础表 v5。
 
+## Tailscale 局域网连接
+
+修改 `thirdparty/libnice/` 后，需要用下方脚本重新构建 MiniRTC，再构建客户端和被控服务。仅重新编译主项目会继续使用已有的媒体库。
+
+未配置 STUN 或 TURN 的局域网会话会补充默认 Tailscale 网卡的 IPv4 候选（Windows 为 `Tailscale`，Linux 为 `tailscale0`）。无需打开全部虚拟网卡的候选收集。验证时，让两台无法通过物理局域网互访的设备通过 Tailscale 连接，检查浏览器 WebRTC 统计里选中的远端地址是否为被控端的 Tailscale IP，并确认视频解码帧数持续增加。
+
 ## Windows x64
 
 使用 VS 2022 x64 Developer PowerShell、Windows SDK、CMake 和 Xmake 3.1.1。在此目录运行下列命令，默认把 DLL、头文件和许可文件写入 `out/minirtc/`。

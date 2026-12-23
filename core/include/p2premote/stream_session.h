@@ -101,6 +101,7 @@ public:
     void EnableLanBrowser(bool enabled, std::filesystem::path certificate_dir = {});
     std::uint16_t LanBrowserPort() const noexcept;
     const char* LanBrowserAuthority() const noexcept;
+    void SetTailscaleAuthority(std::string_view authority);
     const char* MachineNumber() const noexcept;
     const char* LanDeviceId() const noexcept;
     const char* LanDeviceName() const noexcept;

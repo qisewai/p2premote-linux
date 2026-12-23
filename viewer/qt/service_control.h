@@ -29,6 +29,8 @@ struct HostServiceInfo {
     QString foreground_lease;
     QString status;
     QString lan_status;
+    QString tailscale_authority;
+    quint16 lan_browser_port{};
     QString lan_access_code;
     qint64 connection_code_expires_at{};
     bool enabled{};
@@ -78,7 +80,7 @@ public:
 
 #if defined(Q_OS_WIN)
     // The Windows SCM and foreground worker have separate status and command paths.
-    static HostServiceInfo queryWorker(HostServiceInfo info);
+    static HostServiceInfo queryWorker(HostServiceInfo info, const QString& serve_authority);
     static bool configureSync(HostConfigUpdate update, bool enabled, const HostServiceConfig& config, QString* error);
 #endif
 };

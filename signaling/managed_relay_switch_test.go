@@ -9,7 +9,7 @@ import (
 
 func TestManagedWebReferencesVersionedViewer(t *testing.T) {
 	mux := http.NewServeMux()
-	registerAccountWeb(mux)
+	new(managedService).registerAccountWeb(mux)
 	page := httptest.NewRecorder()
 	mux.ServeHTTP(page, httptest.NewRequest(http.MethodGet, "/", nil))
 	asset := "/viewer-" + machineViewerVersion + ".js"

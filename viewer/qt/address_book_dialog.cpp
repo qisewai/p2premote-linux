@@ -365,7 +365,7 @@ void AddressBookDialog::write(QJsonArray entries) {
 void AddressBookDialog::refreshStatuses() {
     QJsonArray numbers;
     for (const auto& value : entries_) numbers.append(value.toObject().value("number"));
-    if (!numbers.isEmpty()) request(Pending::status, P2P_BOOK_STATUS, {{"numbers", numbers}});
+    request(Pending::status, P2P_BOOK_STATUS, {{"numbers", numbers}});
 }
 
 void AddressBookDialog::render() {

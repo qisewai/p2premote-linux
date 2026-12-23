@@ -2,6 +2,7 @@
 #include <p2premote/lan_trust.h>
 #include <p2premote/lan_trust_client.h>
 #include <p2premote/machine_auth.h>
+#include <p2premote/session_policy.h>
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -25,6 +26,19 @@ using namespace p2premote;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 constexpr auto loopback = "127.0.0.1";
+
+constexpr std::uint32_t tunnel_ip = 0x64400001; // 100.64.0.1
+constexpr std::uint32_t tunnel_peer = 0x647ffffe; // 100.127.255.254
+constexpr std::uint32_t host_mask = 0xffffffff;
+static_assert(IsLanBrowserIpv4(tunnel_ip));
+static_assert(IsLanPeerIpv4(tunnel_ip, tunnel_peer, host_mask, true));
+static_assert(!IsLanPeerIpv4(tunnel_ip, tunnel_peer, host_mask, false));
+static_assert(!IsLanPeerIpv4(tunnel_ip, 0x643fffff, host_mask, true));
+static_assert(!IsLanPeerIpv4(tunnel_ip, 0x64800000, host_mask, true));
+static_assert(!IsLanPeerIpv4(0xc0a80001, tunnel_ip, host_mask, true));
+static_assert(IsLanPeerIpv4(0xc0a80001, 0xc0a80002, 0xffffff00, false));
+static_assert(!IsLanPeerIpv4(0xc0a80001, 0xc0a80102, 0xffffff00, false));
+static_assert(!IsLanPeerIpv4(tunnel_ip, tunnel_peer, 0, true));
 
 #if defined(_WIN32)
 using SocketId = SOCKET;

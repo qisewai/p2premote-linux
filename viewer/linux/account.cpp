@@ -258,6 +258,14 @@ int32_t p2p_account_poll_events(p2p_account* account) {
         setCoreError(QStringLiteral("登录已失效，请重新登录"));
         return P2P_LOGIN_EXPIRED;
     }
+    if (response == 408 || response == 429 || response >= 500 ||
+        (!response && (network_error == QNetworkReply::ConnectionRefusedError ||
+            network_error == QNetworkReply::RemoteHostClosedError || network_error == QNetworkReply::HostNotFoundError ||
+            network_error == QNetworkReply::TimeoutError || network_error == QNetworkReply::TemporaryNetworkFailureError ||
+            network_error == QNetworkReply::NetworkSessionFailedError))) {
+        setCoreError(QStringLiteral("账号服务暂不可用"));
+        return P2P_ACCOUNT_UNAVAILABLE;
+    }
     if (network_error != QNetworkReply::NoError || response < 200 || response >= 300 || account->invalid_body) {
         const auto message = json.value("error").toString();
         return badRequest(message.isEmpty() ? QStringLiteral("账号服务请求失败 · %1").arg(error_text) : message);

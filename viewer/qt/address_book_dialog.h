@@ -34,6 +34,7 @@ public:
     ~AddressBookDialog() override;
     void complete(const QByteArray& response, const QString& error);
     bool unlocked() const { return !key_.isEmpty(); }
+    bool empty() const { return entries_.isEmpty(); }
     bool busy() const { return pending_ != Pending::none; }
     QString statusText() const;
     QVector<Entry> entries() const;

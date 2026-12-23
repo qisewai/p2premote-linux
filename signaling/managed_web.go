@@ -49,10 +49,33 @@ func clientVersion(dir string) string {
 	return version
 }
 
-func registerClientDownloads(mux *http.ServeMux, dir string) {
+func (m *managedService) registerClientDownloads(mux *http.ServeMux, dir string, page *template.Template) {
+	// Check the web session before looking up the release, including for HEAD,
+	// conditional requests and byte ranges handled by ServeContent.
+	authorized := func(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if m.authenticateWeb(r) == nil {
+				accountError(w, http.StatusUnauthorized, "请先登录后再下载客户端")
+				return
+			}
+			next(w, r, clientVersion(dir))
+		}
+	}
+	mux.HandleFunc("GET /api/v2/web/downloads", authorized(func(w http.ResponseWriter, _ *http.Request, version string) {
+		if version == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_ = page.ExecuteTemplate(w, "downloads", version)
+	}))
+	if dir == "" {
+		return
+	}
 	for platform, suffix := range clientInstallers {
-		mux.HandleFunc("GET /downloads/"+platform, func(w http.ResponseWriter, r *http.Request) {
-			version := clientVersion(dir)
+		mux.HandleFunc("GET /downloads/"+platform, authorized(func(w http.ResponseWriter, r *http.Request, version string) {
 			if version == "" {
 				http.NotFound(w, r)
 				return
@@ -66,19 +89,13 @@ func registerClientDownloads(mux *http.ServeMux, dir string) {
 			defer f.Close()
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Cache-Control", "no-cache")
 			w.Header().Set("ETag", `"`+name+`"`)
 			http.ServeContent(w, r, name, time.Time{}, f)
-		})
+		}))
 	}
 }
 
-func registerAccountWeb(mux *http.ServeMux) {
-	downloadDir := os.Getenv("P2PREMOTE_DOWNLOAD_DIR")
-	if downloadDir != "" {
-		registerClientDownloads(mux, downloadDir)
-	}
+func (m *managedService) registerAccountWeb(mux *http.ServeMux) {
 	index, _ := machineWeb.ReadFile(machineWebDir + "index.html")
 	form, _ := machineWeb.ReadFile("web_account.html")
 	viewerURL := "/viewer-" + machineViewerVersion + ".js"
@@ -108,9 +125,10 @@ func registerAccountWeb(mux *http.ServeMux) {
 	}
 	home := template.Must(template.New("home").Parse(page))
 	template.Must(home.ParseFS(machineWeb, "web_landscape.svg"))
+	m.registerClientDownloads(mux, os.Getenv("P2PREMOTE_DOWNLOAD_DIR"), home)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, _ *http.Request) {
 		headers(w, "text/html; charset=utf-8")
-		_ = home.Execute(w, clientVersion(downloadDir))
+		_ = home.Execute(w, nil)
 	})
 	viewer := serve("text/javascript; charset=utf-8", string(machineViewerJS))
 	mux.HandleFunc("GET "+viewerURL, viewer)

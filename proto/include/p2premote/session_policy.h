@@ -92,9 +92,20 @@ struct LanBrowserNetwork {
     std::uint32_t mask;
 };
 
+inline constexpr LanBrowserNetwork shared_ipv4_space{0x64400000, 0xffc00000}; // 100.64.0.0/10
+
+// Host byte order. Tailscale assigns individual /32 addresses, not an on-link subnet.
+constexpr bool IsLanPeerIpv4(std::uint32_t local, std::uint32_t peer, std::uint32_t mask,
+    bool tailscale_interface) noexcept {
+    if (mask && (local & mask) == (peer & mask)) return true;
+    return tailscale_interface && mask == 0xffffffffu &&
+        (local & shared_ipv4_space.mask) == shared_ipv4_space.prefix &&
+        (peer & shared_ipv4_space.mask) == shared_ipv4_space.prefix;
+}
+
 inline constexpr LanBrowserNetwork lan_browser_networks[] = {
     {0x0a000000, 0xff000000}, // 10.0.0.0/8
-    {0x64400000, 0xffc00000}, // 100.64.0.0/10
+    shared_ipv4_space,
     {0x7f000000, 0xff000000}, // 127.0.0.0/8
     {0xa9fe0000, 0xffff0000}, // 169.254.0.0/16
     {0xac100000, 0xfff00000}, // 172.16.0.0/12

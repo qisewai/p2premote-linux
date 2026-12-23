@@ -424,6 +424,8 @@ AccountWindow::AccountWindow(LaunchOptions options)
     connect(&account_event_, &QTimer::timeout, this, &AccountWindow::completeRequest);
     refresh_.setInterval(3000);
     connect(&refresh_, &QTimer::timeout, this, &AccountWindow::refresh);
+    login_retry_.setSingleShot(true);
+    connect(&login_retry_, &QTimer::timeout, this, [this] { signIn(false, true); });
 
     status_clear_timer_.setSingleShot(true);
     status_clear_timer_.setInterval(5000);
@@ -474,7 +476,7 @@ AccountWindow::AccountWindow(LaunchOptions options)
     updateControls();
     if (QSettings().value(QStringLiteral("autoLogin"), true).toBool() && remember_->isChecked() &&
         !user_->text().isEmpty() && !password_->text().isEmpty()) {
-        QTimer::singleShot(0, this, [this] { signIn(false); });
+        login_retry_.start(0);
     }
 }
 
@@ -838,6 +840,19 @@ QWidget* AccountWindow::makeLocalPage(QWidget* parent) {
     local_code_edit_btn_->setFocusPolicy(Qt::NoFocus);
     connect(local_code_edit_btn_, &QPushButton::clicked, this, &AccountWindow::configureLanCode);
     code_header->addWidget(local_code_edit_btn_);
+#if defined(Q_OS_WIN)
+    tailscale_copy_ = new QPushButton(QStringLiteral("复制 Tailscale 链接"), code_tile);
+    tailscale_copy_->setObjectName(QStringLiteral("miniGhostBtn"));
+    tailscale_copy_->setFocusPolicy(Qt::NoFocus);
+    tailscale_copy_->hide();
+    connect(tailscale_copy_, &QPushButton::clicked, this, [this] {
+        if (service_info_.tailscale_authority.isEmpty()) return;
+        const auto url = QStringLiteral("https://") + service_info_.tailscale_authority + '/';
+        QApplication::clipboard()->setText(url);
+        setStatus(QStringLiteral("已复制 Tailscale 网页地址，连接时仍需输入连接码。"));
+    });
+    code_header->addWidget(tailscale_copy_);
+#endif
     lan_vbox->addWidget(code_tile);
 
     auto* machine_div = new QFrame(host_active_area_);
@@ -1453,6 +1468,7 @@ void AccountWindow::setHostServiceError(const QString& text, bool persistent) {
 
 void AccountWindow::showLoginPopup() {
     if (!login_popup_ || !account_btn_) return;
+    login_retry_.stop();
     if (login_popup_status_ && request_ == Request::none) login_popup_status_->hide();
     login_popup_->adjustSize();
     const QPoint bottom_right = account_btn_->mapToGlobal(QPoint(account_btn_->width(), account_btn_->height() + 4));
@@ -1661,6 +1677,13 @@ void AccountWindow::updateLocalPage() {
 
     if (host_div_) host_div_->setVisible(host_enabled);
     if (host_active_area_) host_active_area_->setVisible(host_enabled);
+#if defined(Q_OS_WIN)
+    if (tailscale_copy_) {
+        const auto& authority = service_info_.tailscale_authority;
+        tailscale_copy_->setVisible(service_lan_active && !authority.isEmpty());
+        tailscale_copy_->setToolTip(authority.isEmpty() ? QString{} : QStringLiteral("https://") + authority + '/');
+    }
+#endif
 
     if (local_code_value_) {
         const auto code = localConnectionCode();
@@ -3256,12 +3279,24 @@ void AccountWindow::loadCredentials() {
     }
 }
 
-void AccountWindow::signIn(bool create) {
+void AccountWindow::signIn(bool create, bool automatic) {
     if (request_ != Request::none || p2p_account_signed_in(account_.get())) return;
-    pending_.emplace(server_->text().trimmed(), user_->text(), password_->text().toStdWString(), remember_->isChecked());
+    login_retry_.stop();
+    const auto server = server_->text().trimmed();
+    if (automatic) {
+        if (create || !remember_->isChecked() || !QSettings().value(QStringLiteral("autoLogin"), true).toBool()) return;
+        auto saved = SecretStore::readAccount(server);
+        if (!saved || saved->user != user_->text()) return;
+        pending_.emplace(server, saved->user, saved->password, true);
+    } else {
+        last_recovery_.invalidate();
+        retry_delay_ms_ = 3000;
+        pending_.emplace(server, user_->text(), password_->text().toStdWString(), remember_->isChecked());
+    }
+    automatic_login_ = automatic;
     const auto endpoint = pending_->server.toUtf8();
     const auto user = pending_->user.toUtf8();
-    auto secret = password_->text().toUtf8();
+    auto secret = QString::fromStdWString(pending_->password).toUtf8();
     const auto result = p2p_account_login_utf8(account_.get(), endpoint.constData(), user.constData(), secret.constData(),
         create, options_.relay_only);
     SecretStore::eraseTemporary(secret);
@@ -3296,7 +3331,14 @@ void AccountWindow::refresh() {
 #endif
     if (request_ != Request::none || !p2p_account_signed_in(account_.get())) return;
     if (p2p_account_address_book_enabled(account_.get())) {
-        if (address_book_ && address_book_->unlocked() && !address_book_->busy() && ++book_refresh_ticks_ >= 3) {
+        if (!address_book_ || address_book_->busy()) return;
+        if (retry_book_load_ && !address_book_->unlocked()) {
+            retry_book_load_ = false;
+            address_book_->load();
+            return;
+        }
+        // Even an empty address book needs an occasional authenticated request.
+        if (address_book_->unlocked() && ++book_refresh_ticks_ >= (address_book_->empty() ? 100 : 3)) {
             book_refresh_ticks_ = 0;
             address_book_->refreshStatuses();
         }
@@ -3384,6 +3426,7 @@ void AccountWindow::completeRequest() {
     const auto request = std::exchange(request_, Request::none);
     if (request == Request::address_book && result != P2P_LOGIN_EXPIRED) {
         if (address_book_) {
+            retry_book_load_ = result == P2P_ACCOUNT_UNAVAILABLE && !address_book_->unlocked();
             address_book_->complete(QByteArray(p2p_account_address_book_result(account_.get())),
                 result == P2P_OK ? QString{} : QString::fromUtf8(p2p_last_error_utf8()));
         }
@@ -3392,7 +3435,9 @@ void AccountWindow::completeRequest() {
     }
     if (result == P2P_OK) {
         if (request == Request::login) {
-            const bool saved = pending_->remember && SecretStore::saveAccount(*pending_);
+            retry_delay_ms_ = 3000;
+            retry_book_load_ = false;
+            const bool saved = pending_->remember && (automatic_login_ || SecretStore::saveAccount(*pending_));
             QSettings settings;
             settings.setValue(QStringLiteral("lastServer"), pending_->server);
             settings.setValue(QStringLiteral("autoLogin"), saved);
@@ -3401,7 +3446,7 @@ void AccountWindow::completeRequest() {
             } else {
                 setStatus(QString{});
             }
-            active_credentials_.emplace(pending_->server, pending_->user, pending_->password, pending_->remember);
+            active_credentials_.emplace(pending_->server, pending_->user, pending_->password, saved);
             pending_.reset();
             if (login_popup_status_) login_popup_status_->hide();
             if (login_popup_) login_popup_->hide();
@@ -3449,7 +3494,20 @@ void AccountWindow::completeRequest() {
         }
     } else {
         const auto error = QString::fromUtf8(p2p_last_error_utf8());
+        if (request == Request::login && automatic_login_ && result == P2P_ACCOUNT_UNAVAILABLE &&
+            !login_popup_->isVisible()) {
+            pending_.reset();
+            setStatus(QStringLiteral("账号服务暂不可用，将自动重试。"));
+            login_retry_.start(retry_delay_ms_);
+            retry_delay_ms_ = std::min(60000, retry_delay_ms_ * 2);
+            updateControls();
+            return;
+        }
         if (result == P2P_LOGIN_EXPIRED) {
+            // Avoid two copies of the same installation repeatedly replacing each other's session.
+            const bool recover = active_credentials_ && active_credentials_->remember &&
+                active_credentials_->server == server_->text().trimmed() && active_credentials_->user == user_->text() &&
+                (!last_recovery_.isValid() || last_recovery_.elapsed() >= 60000);
             delete address_book_.data();
 #if defined(Q_OS_LINUX)
             stopVirtualDesktopCloud();
@@ -3460,9 +3518,14 @@ void AccountWindow::completeRequest() {
                 syncCloudHostIfEnabled(false);
             }
             active_credentials_.reset();
+            add_device_after_refresh_ = false;
             if (!selected_.isLan()) selected_ = {};
             last_cloud_sig_.clear();
             fillDevices();
+            if (recover) {
+                last_recovery_.start();
+                login_retry_.start(0);
+            }
         }
         pending_.reset();
         if (request == Request::login && login_popup_ && login_popup_->isVisible() && login_popup_status_) {
@@ -3481,6 +3544,7 @@ void AccountWindow::completeRequest() {
 
 void AccountWindow::signOut() {
     if (!p2p_account_signed_in(account_.get())) return;
+    login_retry_.stop();
 #if defined(Q_OS_LINUX)
     if (service_operation_pending_) return;
 #endif
@@ -3729,6 +3793,7 @@ void AccountWindow::refreshScreens() {
 
 void AccountWindow::refreshServiceStatus() {
     auto status = HostServiceAdapter::query().value_or(HostServiceInfo{});
+    if (!status.running) tailscale_.setBackendPort(0);
     if (status.running != service_info_.running || status.installed != service_info_.installed) {
         ++service_status_generation_;
         service_status_age_.invalidate();
@@ -3738,8 +3803,8 @@ void AccountWindow::refreshServiceStatus() {
     if (!status.running || service_status_pending_) return;
     service_status_pending_ = true;
     const auto generation = service_status_generation_;
-    service_status_thread_ = std::jthread([this, generation, status = std::move(status)]() mutable {
-        auto info = HostServiceAdapter::queryWorker(std::move(status));
+    service_status_thread_ = std::jthread([this, generation, status = std::move(status), authority = tailscale_.authority()]() mutable {
+        auto info = HostServiceAdapter::queryWorker(std::move(status), authority);
         QMetaObject::invokeMethod(this, [this, generation, info = std::move(info)]() mutable {
             service_status_pending_ = false;
             if (generation != service_status_generation_) return;
@@ -3748,8 +3813,12 @@ void AccountWindow::refreshServiceStatus() {
             } else if (service_status_age_.isValid() && !service_status_age_.hasExpired(service_status_grace_ms)) {
                 return;
             }
+            tailscale_.setBackendPort(info.lan_enabled && !info.needs_upgrade && !info.lan_access_code.isEmpty()
+                ? info.lan_browser_port : 0);
+            if (info.tailscale_authority != tailscale_.authority()) info.tailscale_authority.clear();
             const bool status_changed = service_info_.status != info.status
                 || service_info_.lan_status != info.lan_status
+                || service_info_.tailscale_authority != info.tailscale_authority
                 || service_info_.cloud_enabled != info.cloud_enabled
                 || service_info_.lan_enabled != info.lan_enabled
                 || service_info_.state != info.state

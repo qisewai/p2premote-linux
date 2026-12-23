@@ -48,6 +48,7 @@ public:
     void EndSession() noexcept override { end_session_.store(true); }
     std::uint16_t BrowserPort() const noexcept { return browser_port_.load(); }
     const char* BrowserAuthority() const noexcept { return BrowserPort() ? browser_authority_.c_str() : ""; }
+    void SetTailscaleAuthority(std::string_view authority);
     void ReplacePeerEvents(std::shared_ptr<StreamEvents> events);
     void SetMachineNumber(std::string_view number);
 
@@ -66,6 +67,7 @@ private:
     std::atomic_bool end_session_{};
     std::atomic_uint16_t browser_port_{};
     std::string browser_authority_;
+    std::string tailscale_authority_;
     std::jthread worker_;
 };
 

@@ -311,6 +311,7 @@ struct LocalIpv4Info {
     std::uint32_t ip_be{};
     std::uint32_t broadcast_be{};
     std::uint32_t mask_be{};
+    ULONG tailscale_index{};
 };
 
 std::vector<LocalIpv4Info> EnumerateLocalIpv4() {
@@ -328,6 +329,8 @@ std::vector<LocalIpv4Info> EnumerateLocalIpv4() {
     for (const auto* adapter = reinterpret_cast<const IP_ADAPTER_ADDRESSES*>(buffer.data());
          adapter; adapter = adapter->Next) {
         if (adapter->OperStatus != IfOperStatusUp || adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        const bool tailscale = adapter->IfType == IF_TYPE_PROP_VIRTUAL && adapter->Description &&
+            std::wstring_view(adapter->Description).starts_with(L"Tailscale Tunnel");
         for (const auto* unicast = adapter->FirstUnicastAddress; unicast; unicast = unicast->Next) {
             if (!unicast->Address.lpSockaddr || unicast->Address.lpSockaddr->sa_family != AF_INET) continue;
             const auto* sin = reinterpret_cast<const sockaddr_in*>(unicast->Address.lpSockaddr);
@@ -340,7 +343,8 @@ std::vector<LocalIpv4Info> EnumerateLocalIpv4() {
             const std::uint32_t mask_host = unicast->OnLinkPrefixLength == 0 ? 0u
                 : (unicast->OnLinkPrefixLength >= 32 ? 0xffffffffu : (~0u << (32 - unicast->OnLinkPrefixLength)));
             const std::uint32_t bcast_host = ip_host | ~mask_host;
-            result.push_back({text, sin->sin_addr.s_addr, htonl(bcast_host), htonl(mask_host)});
+            result.push_back({text, sin->sin_addr.s_addr, htonl(bcast_host), htonl(mask_host),
+                tailscale ? adapter->IfIndex : 0});
         }
     }
     return result;
@@ -358,7 +362,7 @@ void SendUdpBroadcasts(SOCKET udp, std::uint16_t port, std::string_view payload,
     };
     send_to_addr(INADDR_BROADCAST);
     for (const auto& info : EnumerateLocalIpv4()) {
-        if (info.broadcast_be && info.broadcast_be != INADDR_BROADCAST) {
+        if (info.broadcast_be && info.broadcast_be != INADDR_BROADCAST && info.broadcast_be != info.ip_be) {
             send_to_addr(info.broadcast_be);
         }
     }
@@ -380,7 +384,11 @@ bool SameLan(const sockaddr_in& local, const sockaddr_in& peer) {
     const auto remote = peer.sin_addr.s_addr;
     if ((ntohl(ip) >> 24) == 127) return (ntohl(remote) >> 24) == 127;
     for (const auto& adapter : EnumerateLocalIpv4()) {
-        if (adapter.ip_be == ip && adapter.mask_be && (ip & adapter.mask_be) == (remote & adapter.mask_be)) return true;
+        if (adapter.ip_be != ip) continue;
+        DWORD route{};
+        const bool via_tailscale = adapter.tailscale_index && GetBestInterface(remote, &route) == NO_ERROR &&
+            route == adapter.tailscale_index;
+        if (IsLanPeerIpv4(ntohl(ip), ntohl(remote), ntohl(adapter.mask_be), via_tailscale)) return true;
     }
     return false;
 }
@@ -427,6 +435,11 @@ void DirectSignalServer::ReplacePeerEvents(std::shared_ptr<StreamEvents> events)
     const std::lock_guard lock(mutex_);
     pending_.clear();
     next_events_ = std::move(events);
+}
+
+void DirectSignalServer::SetTailscaleAuthority(std::string_view authority) {
+    const std::lock_guard lock(mutex_);
+    tailscale_authority_ = authority;
 }
 
 void DirectSignalServer::SetMachineNumber(std::string_view number) {
@@ -804,8 +817,13 @@ void DirectSignalServer::Run(std::stop_token stop, std::wstring bind_address, st
             peer_ip = std::move(peer_ip), output = std::move(output)](std::stop_token cancel) mutable {
             try {
                 const WinrtApartment apartment;
+                std::string proxy;
+                if (peer_ip == "127.0.0.1" && authority.starts_with("127.0.0.1:")) {
+                    const std::lock_guard lock(mutex_);
+                    proxy = tailscale_authority_;
+                }
                 auto browser = LanBrowserSocket::Serve(incoming.Get(), authority, cancel, static_cast<bool>(trust),
-                    browser_tls ? &*browser_tls : nullptr, &browser_files);
+                    browser_tls ? &*browser_tls : nullptr, &browser_files, proxy, peer_ip);
                 if (browser) {
                     output.set_value({std::move(incoming), std::move(browser), std::move(peer_ip)});
                     return;

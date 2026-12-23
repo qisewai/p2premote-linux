@@ -197,7 +197,7 @@ void SendUdpBroadcasts(int udp, std::uint16_t port, std::string_view payload) no
         for (const auto* ifa = ifas; ifa; ifa = ifa->ifa_next) {
             if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
             if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
-            if (ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+            if ((ifa->ifa_flags & IFF_BROADCAST) && ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
                 const auto bcast = reinterpret_cast<const sockaddr_in*>(ifa->ifa_broadaddr)->sin_addr.s_addr;
                 if (bcast && bcast != htonl(INADDR_BROADCAST)) send_to(bcast);
             }
@@ -226,7 +226,10 @@ bool SameLan(int socket, const sockaddr_in& peer) {
             !(item->ifa_flags & IFF_UP)) continue;
         const auto ip = reinterpret_cast<const sockaddr_in*>(item->ifa_addr)->sin_addr.s_addr;
         const auto mask = reinterpret_cast<const sockaddr_in*>(item->ifa_netmask)->sin_addr.s_addr;
-        if (ip == local_ip && mask && (ip & mask) == (peer_ip & mask)) return true;
+        if (ip != local_ip) continue;
+        const bool tailscale = (item->ifa_flags & IFF_POINTOPOINT) && item->ifa_name &&
+            std::string_view(item->ifa_name) == "tailscale0";
+        if (IsLanPeerIpv4(ntohl(ip), ntohl(peer_ip), ntohl(mask), tailscale)) return true;
     }
     return false;
 }

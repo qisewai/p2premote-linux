@@ -89,8 +89,8 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     return info;
 }
 
-HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
-    if (const auto reply = ReadServiceStatus(250)) {
+HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info, const QString& serve_authority) {
+    if (const auto reply = ReadServiceStatus(250, serve_authority.toStdString())) {
         const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(*reply));
         if (doc.isObject()) {
             const auto obj = doc.object();
@@ -124,6 +124,10 @@ HostServiceInfo HostServiceAdapter::queryWorker(HostServiceInfo info) {
             info.monitor_index = obj.value(QStringLiteral("monitor_index")).toInt();
             info.status = obj.value(QStringLiteral("status")).toString();
             info.lan_status = obj.value(QStringLiteral("lan_status")).toString();
+            info.tailscale_authority = obj.value(QStringLiteral("tailscale_authority")).toString();
+            const auto browser_port = obj.value(QStringLiteral("lan_browser_port")).toInt();
+            if (browser_port > 0 && browser_port <= 65535)
+                info.lan_browser_port = static_cast<quint16>(browser_port);
         }
     }
     return info;

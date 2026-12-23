@@ -109,6 +109,9 @@ int32_t p2premote::abi::ReportException() noexcept {
         } catch (const LoginExpired& error) {
             SetError(winrt::to_hstring(error.what()).c_str());
             return P2P_LOGIN_EXPIRED;
+        } catch (const AccountUnavailable& error) {
+            SetError(winrt::to_hstring(error.what()).c_str());
+            return P2P_ACCOUNT_UNAVAILABLE;
         } catch (const winrt::hresult_error& error) {
             SetError(error.message().c_str());
         } catch (const std::exception& error) {

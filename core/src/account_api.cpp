@@ -4,6 +4,7 @@
 #include <p2premote/core_api.h>
 
 #include <windows.h>
+#include <wininet.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -83,9 +84,20 @@ auto AwaitAccount(const Operation& operation, std::stop_token stop) {
     });
     if (operation.wait_for(std::chrono::seconds(8)) == AsyncStatus::Started) {
         operation.Cancel();
-        throw std::runtime_error("账号服务请求超时");
+        throw AccountUnavailable("账号服务请求超时");
     }
-    return operation.GetResults();
+    try {
+        return operation.GetResults();
+    } catch (const winrt::hresult_error& e) {
+        const auto code = e.code().value;
+        if (code == HRESULT_FROM_WIN32(ERROR_INTERNET_TIMEOUT) || code == HRESULT_FROM_WIN32(ERROR_INTERNET_NAME_NOT_RESOLVED) ||
+            code == HRESULT_FROM_WIN32(ERROR_INTERNET_CANNOT_CONNECT) || code == HRESULT_FROM_WIN32(ERROR_INTERNET_CONNECTION_ABORTED) ||
+            code == HRESULT_FROM_WIN32(ERROR_INTERNET_CONNECTION_RESET) || code == HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) ||
+            code == HRESULT_FROM_WIN32(ERROR_INTERNET_DISCONNECTED)) {
+            throw AccountUnavailable("无法连接账号服务");
+        }
+        throw;
+    }
 }
 
 winrt::hstring AccountRequest(std::stop_token stop, const std::wstring& endpoint, const HttpMethod& method,
@@ -115,6 +127,9 @@ winrt::hstring AccountRequest(std::stop_token stop, const std::wstring& endpoint
         ? winrt::hstring{} : AwaitAccount(response.Content().ReadAsStringAsync(), stop);
     if (!token.empty() && status == static_cast<long>(HttpStatusCode::Unauthorized)) {
         throw LoginExpired("登录已失效，请重新登录");
+    }
+    if (status == 408 || status == 429 || status >= 500) {
+        throw AccountUnavailable("账号服务暂不可用");
     }
     if (status < 200 || status >= 300) {
         JsonObject error{nullptr};

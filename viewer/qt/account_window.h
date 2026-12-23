@@ -3,6 +3,9 @@
 #include "credentials.h"
 #include "remote_window.h"
 #include "service_control.h"
+#if defined(Q_OS_WIN)
+#include "tailscale_serve.h"
+#endif
 
 #include <QElapsedTimer>
 #include <QPointer>
@@ -84,7 +87,7 @@ private:
     void showLoginPopup();
     void showAccountMenu();
     void loadCredentials();
-    void signIn(bool create);
+    void signIn(bool create, bool automatic = false);
     void completeRequest();
     void refresh();
     void addLocalDevice();
@@ -165,12 +168,20 @@ private:
     QPushButton* account_btn_{};
     QTimer account_event_;
     QTimer refresh_;
+    QTimer login_retry_;
+    QElapsedTimer last_recovery_;
+    int retry_delay_ms_{3000};
+    bool automatic_login_{};
+    bool retry_book_load_{};
     QTimer status_clear_timer_;
     Request request_{Request::none};
     bool add_device_after_refresh_{};
     std::optional<Credentials> pending_;
     std::optional<Credentials> active_credentials_;
     HostServiceInfo service_info_;
+#if defined(Q_OS_WIN)
+    TailscaleServe tailscale_;
+#endif
     QTimer service_refresh_;
     QElapsedTimer service_status_age_;
     std::jthread service_status_thread_;
@@ -218,6 +229,9 @@ private:
     QLineEdit* local_code_value_{};
     QLabel* local_code_sub_{};
     QPushButton *local_code_copy_btn_{}, *local_code_edit_btn_{};
+#if defined(Q_OS_WIN)
+    QPushButton* tailscale_copy_{};
+#endif
     QFrame* local_host_card_{};
     QFrame* host_div_{};
     ToggleSwitch* host_enable_switch_{};
