@@ -412,9 +412,7 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     const auto config = fixture.root / "config";
     fixture.RemoveOnExit(config);
     fixture.RemoveOnExit(config / "keyboard-sync.viewer.json");
-    fixture.RemoveOnExit(config / "adaptive-quality.viewer.json");
     fixture.CopyPlugin(root / "keyboard-sync");
-    fixture.CopyPlugin(root / "adaptive-quality");
 
     std::atomic_bool keyboard_hello{}, keyboard_sent{}, keyboard_toggled{};
     PluginHost viewer(false, [&](std::string_view bytes) {
@@ -439,8 +437,8 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     viewer.UpdateLockState(true, false);
     viewer.SetConnected(true);
     std::vector<PluginMenuItem> menu;
-    Check(wait(3s, [&] { menu = viewer.Menu(); return menu.size() == 2; }), "Built-in office plugins did not load");
-    Check(menu[0].checked == false && menu[1].checked == false, "Office policies should default to off");
+    Check(wait(3s, [&] { menu = viewer.Menu(); return menu.size() == 1; }), "Built-in office plugins did not load");
+    Check(menu[0].checked == false, "Keyboard sync should default to off");
     for (const auto& item : menu) viewer.Invoke(item.id);
     Check(wait(2s, [&] { return keyboard_hello.load(); }) && !keyboard_sent.load() && !viewer.CapturesLockKeys(),
         "Peer support was not negotiated first");
@@ -451,22 +449,6 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     Check(wait(250ms, [&] { return keyboard_toggled.load(); }),
         "Lock-key change was not pushed immediately without waiting for the poll timer");
 
-    const auto has_bitrate = [&](VideoBitratePreset bitrate) {
-        for (const auto& action : viewer.TakeActions()) {
-            if (action.kind == PluginAction::Kind::bitrate && action.bitrate == bitrate) return true;
-        }
-        return false;
-    };
-    Check(wait(4s, [&] { return has_bitrate(VideoBitratePreset::economy); }), "Policy did not reduce bitrate on a weak route");
-    viewer.UpdateMetrics({IcePath::host, 5, 0.001, {}});
-    Check(wait(9s, [&] { return has_bitrate(VideoBitratePreset::detail); }), "Policy did not recover bitrate on a clear LAN");
-    viewer.UpdateMetrics({IcePath::relay, 150, 0.0, {}});
-    Check(!wait(3500ms, [&] {
-        for (const auto& action : viewer.TakeActions()) {
-            if (action.kind == PluginAction::Kind::bitrate) return true;
-        }
-        return false;
-    }), "Policy reduced bitrate after a route or RTT change without loss");
     viewer.Stop();
     Check(!viewer.CapturesLockKeys(), "Lock keys were still intercepted after disconnect");
 }

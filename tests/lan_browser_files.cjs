@@ -480,13 +480,13 @@ async function main() {
         await page.goto(origin + "/?account=1");
         await page.evaluate(() => {
             let timestamp = 0;
-            window.rateFeedback = [];
+            window.mediaRequests = [];
             Object.defineProperty(desktop, "videoWidth", {value: 1280});
             active = {
-                browserFeedbackEnabled: true,
+                mediaFps: new Set([60]), mediaSequence: 0,
                 control: {readyState: "open", bufferedAmount: 0, send(bytes) {
                     const packet = new DataView(bytes);
-                    if (packet.getUint8(0) === 5 && packet.getUint8(1) === 7) rateFeedback.push(packet.getUint16(12, true));
+                    if (packet.getUint8(0) === 5) mediaRequests.push([packet.getUint8(1), packet.getUint32(8, true)]);
                 }},
                 socket: {readyState: WebSocket.CLOSED, close() {}},
                 peer: {close() {}, getStats() {
@@ -498,9 +498,10 @@ async function main() {
                 }},
             };
             startDesktop(active);
+            requestMediaSettings(active, defaultQuality);
         });
-        await page.waitForFunction(() => window.rateFeedback.length >= 2);
-        assert.deepEqual(await page.evaluate(() => window.rateFeedback.slice(0, 2)), [65535, 65535]);
+        assert.equal(await page.locator('[data-mode="automatic"]').count(), 0);
+        assert.deepEqual(await page.evaluate(() => window.mediaRequests), [[2, 14000000]]);
         await page.locator("#disconnect").click();
         assert.equal(await page.evaluate(() => active === undefined), true);
         const handoff = await page.evaluate(() => {
@@ -644,7 +645,7 @@ async function main() {
         console.log("PASS physical keys during IME composition, both Shift keys, focus recovery and view-only mode");
         await checkRemotePaste(page, origin);
         console.log("PASS host menu copy across focus changes, shortcuts, and explicit clipboard sends");
-        console.log("PASS LAN browser transfers, media feedback, and LAN and account connection code retry");
+        console.log("PASS LAN browser transfers, manual bitrate, and LAN and account connection code retry");
         console.log("PASS closing the old control channel waits for the relay commit result");
         console.log("PASS a repeated click leaves the relay switch pending");
         console.log("PASS the relay commits only after the player presents pixels from the new source");

@@ -153,7 +153,7 @@ add_custom_target(p2premote_minirtc_runtime
     VERBATIM)
 
 set(plugin_assets)
-set(P2PREMOTE_BUILTIN_PLUGINS clipboard-sync file-clipboard shortcut-macros keyboard-sync adaptive-quality file-transfer port-forward connection-status)
+set(P2PREMOTE_BUILTIN_PLUGINS clipboard-sync file-clipboard shortcut-macros keyboard-sync file-transfer port-forward connection-status)
 foreach(plugin IN LISTS P2PREMOTE_BUILTIN_PLUGINS)
     set(plugin_dir "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${plugin}")
     set(plugin_output "$<TARGET_FILE_DIR:p2premote_core>/plugins/${plugin}")

@@ -160,7 +160,6 @@ void readSettingsEntries(const QJsonObject& manifest, PluginSettingSpec& spec) {
 
 QString videoBitrateLabel(VideoBitrateMode mode) {
     switch (mode) {
-    case VideoBitrateMode::automatic: return QStringLiteral("自动");
     case VideoBitrateMode::original: return QStringLiteral("原画 30 Mbps");
     case VideoBitrateMode::ultra: return QStringLiteral("超清 14 Mbps");
     case VideoBitrateMode::high: return QStringLiteral("高清 8 Mbps");
@@ -174,7 +173,6 @@ int videoBitrateMbps(VideoBitrateMode mode, int custom_mbps) {
     case VideoBitrateMode::high: return 8;
     case VideoBitrateMode::ultra: return 14;
     case VideoBitrateMode::custom: return std::clamp(custom_mbps, 2, 30);
-    case VideoBitrateMode::automatic:
     case VideoBitrateMode::original: return 30;
     }
     return 30;
@@ -215,7 +213,9 @@ void AppSettings::reload() {
     const auto mode_key = QStringLiteral("stream/defaultBitrateMode");
     if (s.contains(mode_key)) {
         next.default_bitrate_mode = static_cast<VideoBitrateMode>(
-            std::clamp(s.value(mode_key).toInt(), 0, static_cast<int>(VideoBitrateMode::custom)));
+            s.value(mode_key).toInt());
+        if (next.default_bitrate_mode < VideoBitrateMode::original || next.default_bitrate_mode > VideoBitrateMode::custom)
+            next.default_bitrate_mode = VideoBitrateMode::ultra;
         next.custom_bitrate_mbps = std::clamp(s.value(QStringLiteral("stream/customBitrateMbps"), 14).toInt(), 2, 30);
     } else {
         const auto previous = s.value(QStringLiteral("stream/defaultBitrate"), 1).toInt();

@@ -25,7 +25,6 @@ QString pluginSource(const QString& id) {
         {QStringLiteral("file-clipboard"), QStringLiteral("文件剪贴板")},
         {QStringLiteral("file-transfer"), QStringLiteral("文件传输")},
         {QStringLiteral("keyboard-sync"), QStringLiteral("键盘同步")},
-        {QStringLiteral("adaptive-quality"), QStringLiteral("智能画质")},
         {QStringLiteral("shortcut-macros"), QStringLiteral("快捷输入")},
     };
     return names.value(id, id);

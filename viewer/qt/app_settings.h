@@ -11,10 +11,10 @@
 #include <QVector>
 #include <optional>
 
-enum class VideoBitrateMode { automatic, original, ultra, high, custom };
+enum class VideoBitrateMode { original = 1, ultra, high, custom };
 
 inline constexpr VideoBitrateMode video_bitrate_modes[]{
-    VideoBitrateMode::automatic, VideoBitrateMode::original, VideoBitrateMode::ultra,
+    VideoBitrateMode::original, VideoBitrateMode::ultra,
     VideoBitrateMode::high, VideoBitrateMode::custom
 };
 
@@ -38,7 +38,7 @@ struct AppSettingsData {
     QString update_mirror_url;
 
     // Stream & Audio defaults
-    VideoBitrateMode default_bitrate_mode{VideoBitrateMode::automatic};
+    VideoBitrateMode default_bitrate_mode{VideoBitrateMode::ultra};
     int custom_bitrate_mbps{14};
     int default_fps{60};
     bool show_diagnostics{true};

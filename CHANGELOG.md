@@ -2,6 +2,10 @@
 
 All notable changes to P2P Remote are documented in this file.
 
+## 0.11.0
+
+- Set video bitrate manually on Windows, Linux and the web. Choose 8, 14 or 30 Mbps or customize from 2 to 30 Mbps. Existing manual choices are preserved. Automatic settings now default to 14 Mbps.
+
 ## 0.10.0
 
 - Connect over Tailscale virtual adapters and use the Windows host's Tailscale HTTPS address on port 27890.

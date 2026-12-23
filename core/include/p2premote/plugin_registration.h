@@ -18,6 +18,8 @@ inline std::filesystem::path PluginRegistrationFile(const std::filesystem::path&
 }
 
 inline PluginRegistration ReadPluginRegistration(const std::filesystem::path& root, std::string_view id) {
+    // In-place upgrades may leave the retired bitrate controller on disk.
+    if (id == "adaptive-quality") return PluginRegistration::removed;
     if (id == retired_stopwatch_plugin || id == retired_remote_terminal_plugin || id == retired_agent_plugin) {
         return PluginRegistration::removed;
     }

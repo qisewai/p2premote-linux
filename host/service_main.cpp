@@ -1117,7 +1117,7 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
 // ============================================================================
 
 constexpr const wchar_t* runtime_files[]{L"p2premote_service.exe", L"p2premote_core.dll", L"p2premote_minirtc.dll"};
-constexpr const wchar_t* service_plugins[]{L"clipboard-sync", L"shortcut-macros", L"keyboard-sync", L"adaptive-quality",
+constexpr const wchar_t* service_plugins[]{L"clipboard-sync", L"shortcut-macros", L"keyboard-sync",
     L"port-forward", L"file-transfer", L"file-clipboard"};
 
 bool RemoveRuntime(const std::filesystem::path& directory) {

@@ -70,13 +70,12 @@ const cursorMaxDimension = 128;
 // The desktop media protocol in proto/input_protocol.cpp uses little-endian fields.
 const mediaVersion = 5;
 const mediaKind = {
-    capabilities: 1, request: 2, reply: 3, browserRateSupport: 4,
-    automaticRequest: 5, automaticReply: 6, browserFeedback: 7, browserVideoTarget: 8,
+    capabilities: 1, request: 2, reply: 3,
 };
 const maxDimension = 4096;
 const maxPixels = 4096 * 2160;
-const bitratePresets = { automatic: 30, original: 30, ultra: 14, high: 8 };
-const defaultQuality = { mode: "automatic", mbps: 14, fps: 60, color: 1 };
+const bitratePresets = { original: 30, ultra: 14, high: 8 };
+const defaultQuality = { mode: "ultra", mbps: 14, fps: 60, color: 1 };
 
 // The native input protocol uses Windows set-1 scan codes.
 const keys = {
@@ -404,11 +403,10 @@ function requestMediaSettings(session, desired) {
     if (session.control?.readyState !== "open" || session.mediaPending ||
         !session.mediaFps?.has(desired.fps) || desired.color !== 1) return;
     const bitrate = 1_000_000 * (desired.mode === "custom" ? desired.mbps : bitratePresets[desired.mode]);
-    const automatic = desired.mode === "automatic" && session.browserRateSupport;
     const sequence = ++session.mediaSequence;
     const packet = new DataView(new ArrayBuffer(12));
     packet.setUint8(0, mediaVersion);
-    packet.setUint8(1, automatic ? mediaKind.automaticRequest : mediaKind.request);
+    packet.setUint8(1, mediaKind.request);
     packet.setUint8(2, desired.fps);
     packet.setUint8(3, desired.color);
     packet.setUint32(4, sequence, true);
@@ -420,7 +418,7 @@ function requestMediaSettings(session, desired) {
         qualityStatus.textContent = "未收到确认";
         renderMediaSettings(session);
     }, 3500);
-    session.mediaPending = { desired, bitrate, sequence, timer, automatic };
+    session.mediaPending = { desired, bitrate, sequence, timer };
     delete qualityStatus.dataset.tone;
     qualityStatus.textContent = "应用中…";
     renderMediaSettings(session);
@@ -432,15 +430,6 @@ function receiveMediaSettings(session, buffer) {
     const packet = new DataView(buffer);
     if (packet.getUint8(0) !== mediaVersion) return;
     const kind = packet.getUint8(1);
-    if (kind === mediaKind.browserRateSupport && buffer.byteLength === 8) {
-        session.browserRateSupport = true;
-        return;
-    }
-    if (kind === mediaKind.browserVideoTarget && buffer.byteLength === 16 && !packet.getUint16(2, true)) {
-        const bitrate = packet.getUint32(4, true);
-        if (bitrate > 0 && bitrate <= 30_000_000) session.browserVideoTarget = bitrate;
-        return;
-    }
     if (kind === mediaKind.capabilities) {
         const count = packet.getUint8(2);
         const width = packet.getUint16(4, true);
@@ -467,7 +456,7 @@ function receiveMediaSettings(session, buffer) {
         return;
     }
     const pending = session.mediaPending;
-    if (!pending || kind !== (pending.automatic ? mediaKind.automaticReply : mediaKind.reply) ||
+    if (!pending || kind !== mediaKind.reply ||
         buffer.byteLength !== 12 ||
         packet.getUint32(4, true) !== pending.sequence) return;
     const bitrate = packet.getUint32(8, true);
@@ -477,11 +466,8 @@ function receiveMediaSettings(session, buffer) {
     session.mediaPending = undefined;
     if (bitrate) {
         session.mediaApplied = { ...pending.desired, bitrate };
-        session.browserFeedbackEnabled = Boolean(pending.automatic);
-        session.browserFeedbackSample = undefined;
-        session.browserReportedRtt = undefined;
         delete qualityStatus.dataset.tone;
-        const bitrateLabel = pending.automatic ? "自动" : `${bitrate / 1_000_000}M`;
+        const bitrateLabel = `${bitrate / 1_000_000}M`;
         qualityStatus.textContent = `${bitrateLabel} · ${pending.desired.fps} FPS`;
     } else {
         qualityStatus.dataset.tone = "warn";
@@ -848,9 +834,6 @@ function applyRelay(session, id) {
     session.remoteCandidates = relay.remoteCandidates;
     session.usingRelay = switchedToRelay;
     session.statsSample = undefined;
-    session.browserFeedbackSample = undefined;
-    session.browserVideoTarget = undefined;
-    session.browserReportedRtt = undefined;
     clearTimeout(session.mediaPending?.timer);
     session.mediaPending = undefined;
     session.fileClipboard?.close();
@@ -983,65 +966,11 @@ function updateConnectionInfo(session, stats) {
     if (networkMetrics.textContent !== metricsSummary) networkMetrics.textContent = metricsSummary;
 }
 
-function sendBrowserFeedback(session, stats) {
-    const channel = session.control;
-    if (!session.browserFeedbackEnabled || session.viewOnly || channel?.readyState !== "open") return;
-    const reports = [...stats.values()];
-    const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
-    if (!video) return;
-    const pair = stats.get(stats.get(video.transportId)?.selectedCandidatePairId) ??
-        stats.get(reports.find(report => report.selectedCandidatePairId)?.selectedCandidatePairId);
-    const previous = session.browserFeedbackSample;
-    if (previous && video.timestamp <= previous.video.timestamp) return;
-    // A partial getStats snapshot may omit the ICE pair while RTP counters
-    // continue to advance. Keep the last known route identity in that case.
-    const route = pair?.id ?? previous?.route;
-    session.browserFeedbackSample = { video, route };
-    const pathChanged = previous?.route && route && previous.route !== route;
-    if (pathChanged) {
-        session.browserPathGeneration = ((session.browserPathGeneration ?? 0) + 1) % 256;
-    }
-    if (!previous || previous.video.id !== video.id || pathChanged ||
-        channel.bufferedAmount > 2048) return;
-    const duration = video.timestamp - previous.video.timestamp;
-    if (duration < 100 || duration > 1600) return;
-    const bytes = reportDelta(video, previous.video, "bytesReceived");
-    if (!(bytes >= 0)) return;
-    const packets = reportDelta(video, previous.video, "packetsReceived");
-    const lost = Math.max(0, reportDelta(video, previous.video, "packetsLost"));
-    const retransmitted = reportDelta(video, previous.video, "retransmittedBytesReceived");
-    const emitted = reportDelta(video, previous.video, "jitterBufferEmittedCount");
-    const delay = reportDelta(video, previous.video, "jitterBufferDelay");
-    const metric = value => Number.isFinite(value) && value >= 0 ? Math.min(65534, Math.round(value)) : 65535;
-    const feedback = new DataView(new ArrayBuffer(20));
-    feedback.setUint8(0, mediaVersion);
-    feedback.setUint8(1, mediaKind.browserFeedback);
-    session.browserFeedbackSequence = (session.browserFeedbackSequence ?? 0) + 1;
-    feedback.setUint32(4, session.browserFeedbackSequence, true);
-    const delivered = retransmitted > 0 ? Math.max(0, bytes - retransmitted) : bytes;
-    feedback.setUint32(8, Math.min(100_000_000, Math.round(delivered * 8000 / duration)), true);
-    // getStats can return the same ICE RTT for several consecutive polls.
-    const rttMeasurement = pair?.responsesReceived ?? pair?.totalRoundTripTime ?? pair?.currentRoundTripTime;
-    const reported = session.browserReportedRtt;
-    const freshRtt = Number.isFinite(rttMeasurement) && Number.isFinite(pair?.currentRoundTripTime) &&
-        (reported?.route !== route || reported?.measurement !== rttMeasurement);
-    if (freshRtt) session.browserReportedRtt = { route, measurement: rttMeasurement };
-    feedback.setUint16(12, metric(freshRtt ? pair.currentRoundTripTime * 1000 : NaN), true);
-    feedback.setUint16(14, metric(emitted > 0 ? delay * 1000 / emitted : NaN), true);
-    feedback.setUint16(16, packets >= 0 && packets + lost >= 24 ? metric(lost * 1000 / (packets + lost)) : 65535, true);
-    feedback.setUint8(18, session.browserPathGeneration ?? 0);
-    const localType = stats.get(pair?.localCandidateId)?.candidateType;
-    const remoteType = stats.get(pair?.remoteCandidateId)?.candidateType;
-    feedback.setUint8(19, localType === "relay" || remoteType === "relay" ? 2 : localType && remoteType ? 1 : 0);
-    channel.send(feedback.buffer);
-}
-
 async function refreshStats(session) {
     try {
         const peer = session.peer;
         const stats = await peer.getStats();
         if (active === session && session.peer === peer) {
-            sendBrowserFeedback(session, stats);
             if (!session.statsSample || performance.now() - session.statsSample.now >= 950) {
                 updateConnectionInfo(session, stats);
             }
@@ -1059,7 +988,7 @@ async function refreshStats(session) {
         // Statistics can be temporarily unavailable during ICE path changes.
     } finally {
         if (active === session) {
-            session.stats = setTimeout(() => refreshStats(session), session.browserFeedbackEnabled ? 300 : 1000);
+            session.stats = setTimeout(() => refreshStats(session), 1000);
         }
     }
 }

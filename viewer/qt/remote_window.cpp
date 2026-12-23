@@ -796,8 +796,7 @@ private:
     }
 
     void pushMediaSettings() {
-        if (auto* stream = handle()) driver_->update(p2p_stream_set_media_v2(stream, bitrateLimit(), frame_rate_, color_,
-            bitrate_mode_ == VideoBitrateMode::automatic));
+        if (auto* stream = handle()) driver_->update(p2p_stream_set_media_v2(stream, bitrateLimit(), frame_rate_, color_, false));
     }
 
     void onSnapshot(const p2p_stream_snapshot_v2& snapshot) {
@@ -833,8 +832,8 @@ private:
     double seconds_{};
     uint32_t width_{}, height_{};
     bool has_plugin_menu_{};
-    VideoBitrateMode bitrate_mode_{VideoBitrateMode::automatic};
-    VideoBitrateMode applied_bitrate_mode_{VideoBitrateMode::automatic};
+    VideoBitrateMode bitrate_mode_{VideoBitrateMode::ultra};
+    VideoBitrateMode applied_bitrate_mode_{VideoBitrateMode::ultra};
     int custom_bitrate_mbps_{14};
     int frame_rate_{60};
     p2p_video_color color_{P2P_COLOR_STANDARD};
@@ -1407,10 +1406,6 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
             action->setEnabled(supported != 0);
             const bool selected = state.applied_bitrate_bps && guarded && guarded->appliedBitrateMode() == mode;
             action->setChecked(selected);
-            if (mode == VideoBitrateMode::automatic) {
-                action->setText(selected ? QStringLiteral("自动 · %1 Mbps").arg(state.applied_bitrate_bps / 1'000'000)
-                    : videoBitrateLabel(mode));
-            }
         }
         frame_rates[0]->setEnabled((state.colors_at_30_fps & current_color) != 0);
         frame_rates[1]->setEnabled((state.colors_at_60_fps & current_color) != 0);

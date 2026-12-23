@@ -220,6 +220,5 @@ p2p.overlay.clear("clock") -- 省略参数时清除本插件的所有 slot
 2. **Phase 2（UI + 输入扩展）**
    - `shortcut-macros` 提供远端切换窗口、任务管理器、锁屏和文本模板。
    - `keyboard-sync` 可从主控向被控同步 Caps Lock、Num Lock 和当前输入法的开关状态。
-   - `adaptive-quality` 根据线路、RTT 和丢包选择码率档位，保留手动画质选择和当前分辨率。
 3. **Phase 3（文件传输 + 图片剪贴板）**
    - 接入 `p2p.fs` 与分片传输，落地拖拽传文件与截图同步插件。
