@@ -21,13 +21,11 @@ enum class DeviceAction { desktop, file_transfer, port_forward };
 class DeviceSession final : public QObject {
     Q_OBJECT
 public:
-    DeviceSession(const QString& device, QString name, p2p_account* account, const LanConnectOptions* lan,
-        const MachineConnectOptions* machine, const LaunchOptions& options, QWidget* owner);
+    DeviceSession(QString name, const LanConnectOptions& lan, const LaunchOptions& options, QWidget* owner);
     ~DeviceSession() override;
 
     const QString name;
     const QString& error() const { return error_; }
-    const bool account_bound;
     StreamDriver* driver() const { return driver_.get(); }
     bool active() const;
     bool stopping() const { return stopping_; }
@@ -65,8 +63,6 @@ private:
     std::unique_ptr<PluginDialogManager> dialogs_;
     QPointer<PortForwardDialog> port_forward_;
     QPointer<FramelessDialog> code_dialog_;
-    enum class CodeKind { none, lan, machine };
-    const CodeKind code_kind_;
     QString connection_code_;
     std::function<void(const QString&)> save_on_connection_;
     int state_{P2P_IDLE};
@@ -83,22 +79,14 @@ class DeviceSessions final : public QObject {
     Q_OBJECT
 public:
     explicit DeviceSessions(QWidget* owner);
-    DeviceSession* cloud(p2p_account* account, const QString& id, const QString& name, const LaunchOptions& options);
     DeviceSession* local(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options);
-    DeviceSession* machine(p2p_account* account, const MachineConnectOptions& machine, const LaunchOptions& options,
-        const QString& name = {});
-    bool activeCloud(const QString& id) const;
-    bool activeMachine(const QString& server, const QString& number) const;
     bool busy() const;
-    void clearCloud();
     void clear();
 
 signals:
     void toolError(const QString& message);
 
 private:
-    DeviceSession* acquire(const QString& device, const QString& name, p2p_account* account,
-        const LanConnectOptions* lan, const MachineConnectOptions* machine, const LaunchOptions& options);
     QWidget* owner_;
     std::map<QString, std::unique_ptr<DeviceSession>> sessions_;
 };

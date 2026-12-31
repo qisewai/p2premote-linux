@@ -64,12 +64,6 @@ struct p2p_stream {
     QWidget* video{};
     ViewerSession session;
     std::optional<Lan> lan;
-    std::optional<CloudConnection> machine;
-    const p2p_account* account{};
-    QString device;
-    std::string stun;
-    bool stun_only{};
-    bool diagnostics{};
     bool started{};
     int last_video_state{P2P_IDLE};
     int quality{P2P_1080P}, bitrate{P2P_AUTOMATIC};
@@ -100,21 +94,6 @@ QString fromWide(const wchar_t* text) { return text ? QString::fromWCharArray(te
 } // namespace
 
 namespace {
-
-p2p_stream* createCloud(const p2p_account* account, int32_t host, const QString& device, QWidget* video,
-    const char* stun, bool stun_only, bool diagnostics) {
-    if (host || device.isEmpty() || !cloudConnection(account)) {
-        fail(QStringLiteral("请登录后选择远程设备"));
-        return nullptr;
-    }
-    auto stream = std::make_unique<p2p_stream>(video);
-    stream->account = account;
-    stream->device = device;
-    if (stun) stream->stun = stun;
-    stream->stun_only = stun_only;
-    stream->diagnostics = diagnostics;
-    return stream.release();
-}
 
 p2p_stream* createLan(int32_t host, QWidget* video, const QString& address, const QString& code, quint16 port) {
     if (host || address.isEmpty()) {
@@ -156,18 +135,6 @@ int32_t closeStream(p2p_stream* stream, const QString& reason) {
 
 } // namespace
 
-p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host, const char* device,
-    const p2p_render_target_v2* target, const p2p_connection_options_v2* options) {
-    QWidget* video{};
-    if (!resolveVideoParent(target, video)) return nullptr;
-    if (device && !QByteArrayView(device).isValidUtf8()) {
-        fail(QStringLiteral("输入必须使用有效的 UTF-8"));
-        return nullptr;
-    }
-    return bindFullscreen(createCloud(account, host, QString::fromUtf8(device), video, options ? options->stun_url : nullptr,
-        options && options->stun_only, options && options->diagnostics), target);
-}
-
 p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target, const p2p_lan_options_v2* options) {
     QWidget* video{};
     if (!resolveVideoParent(target, video)) return nullptr;
@@ -191,53 +158,6 @@ p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* t
 const char* p2p_stream_lan_pairing_code(const p2p_stream* stream) {
     if (!stream || stream->session.lanPairingCode().empty()) return nullptr;
     return stream->session.lanPairingCode().c_str();
-}
-
-p2p_stream* p2p_stream_create_machine_v1(int32_t, const p2p_render_target_v2*,
-    const p2p_machine_options_v1*, const p2p_connection_options_v2*) {
-    fail(QStringLiteral("请先登录公网服务的账号"));
-    return nullptr;
-}
-
-p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
-    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options) {
-    QWidget* video{};
-    if (!resolveVideoParent(target, video)) return nullptr;
-    if (!machine || !video) {
-        fail(QStringLiteral("请选择机器号和视频窗口"));
-        return nullptr;
-    }
-    const std::string_view number = machine->machine_number ? machine->machine_number : "";
-    const std::string_view code = machine->access_code ? machine->access_code : "";
-    const auto url = machineSignalUrl(QUrl(QString::fromUtf8(machine->server), QUrl::StrictMode));
-    const auto* login = cloudConnection(account);
-    auto accountOrigin = login ? login->signal_url : QUrl{};
-    accountOrigin.setScheme(accountOrigin.scheme() == "wss" ? "https" : "http");
-    accountOrigin.setPath("/");
-    if (!login || machineSignalUrl(accountOrigin) != url) {
-        fail(QStringLiteral("请先登录该公网服务的账号"));
-        return nullptr;
-    }
-    if (!ValidMachineNumber(number) || !ValidMachineCode(code) || url.isEmpty()) {
-        fail(QStringLiteral("请输入 HTTPS 服务地址、九位机器号和 8 至 64 位连接码"));
-        return nullptr;
-    }
-    if (machine->relay_only && options && options->stun_only) {
-        fail(QStringLiteral("强制中继不能同时启用仅 STUN"));
-        return nullptr;
-    }
-    auto stream = std::make_unique<p2p_stream>(video);
-    stream->device = QString::fromUtf8(machine->machine_number);
-    auto& connection = stream->machine.emplace();
-    connection.signal_url = url;
-    connection.token = login->token;
-    connection.machine_code = code;
-    connection.relay_only = machine->relay_only != 0;
-    if (options) {
-        if (options->stun_url) connection.stun_override = options->stun_url;
-        connection.stun_only = options->stun_only != 0;
-    }
-    return bindFullscreen(stream.release(), target);
 }
 
 int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified) {
@@ -265,14 +185,6 @@ int32_t p2p_stream_start(p2p_stream* stream, void*, uint32_t) {
     if (stream->lan) {
         const auto& target = *stream->lan;
         stream->session.open(target.host, target.port, target.code, target.expected_id);
-    } else if (stream->machine) {
-        stream->session.openCloud(*stream->machine, stream->device, false);
-    } else {
-        const auto* connection = cloudConnection(stream->account);
-        if (!connection) return fail(QStringLiteral("登录已失效，请重新登录"));
-        auto options = tuneCloudIce(*connection, stream->stun, stream->stun_only);
-        if (!options) return fail(QStringLiteral("云端会话缺少可用的 STUN 或 TURN 配置"));
-        stream->session.openCloud(std::move(*options), stream->device, stream->diagnostics);
     }
     return P2P_OK;
 }
@@ -305,17 +217,6 @@ const char* p2p_stream_lan_device_id(const p2p_stream* stream) {
 
 const char* p2p_stream_lan_device_name(const p2p_stream* stream) {
     return stream ? stream->session.lanDeviceName().c_str() : "";
-}
-
-int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code) {
-    const std::string_view code = access_code ? access_code : "";
-    if (!stream || !stream->machine || stream->session.isOpen() || !ValidMachineCode(code)) {
-        return fail(QStringLiteral("只能更新已断开的机器号连接的连接码"));
-    }
-    auto& previous = stream->machine->machine_code;
-    OPENSSL_cleanse(previous.data(), previous.size());
-    previous.assign(code);
-    return P2P_OK;
 }
 
 int32_t p2p_stream_stop_v2(p2p_stream* stream, const char* reason) {

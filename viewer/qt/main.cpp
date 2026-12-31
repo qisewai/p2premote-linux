@@ -39,12 +39,9 @@ int main(int argc, char* argv[]) {
     parser.setApplicationDescription(QStringLiteral("P2P Remote Qt 客户端"));
     parser.addHelpOption();
     parser.addVersionOption();
-    const QCommandLineOption stun(QStringLiteral("stun"), QStringLiteral("覆盖 STUN 地址"), QStringLiteral("stun:主机:端口"));
-    const QCommandLineOption stun_only(QStringLiteral("stun-only"), QStringLiteral("仅使用直连"));
-    const QCommandLineOption relay_only(QStringLiteral("relay-only"), QStringLiteral("仅使用 TURN 中继"));
     const QCommandLineOption lan_connect(QStringLiteral("lan-connect"), QStringLiteral("局域网直连目标 IP[:端口]"), QStringLiteral("地址"));
     const QCommandLineOption lan_code(QStringLiteral("lan-code"), QStringLiteral("连接独立桌面或测试主机时使用的验证码"), QStringLiteral("被控码"));
-    parser.addOptions({stun, stun_only, relay_only, lan_connect, lan_code});
+    parser.addOptions({lan_connect, lan_code});
     QCommandLineOption after_update(QStringLiteral("after-update"));
     after_update.setFlags(QCommandLineOption::HiddenFromHelp);
     parser.addOption(after_update);
@@ -58,14 +55,6 @@ int main(int argc, char* argv[]) {
     parser.addOptions({ice, latency, lan_host, lan_port, elevated_restart});
 #endif
     parser.process(app);
-
-    const auto ice_server = parser.value(stun);
-    if ((parser.isSet(stun) && !ice_server.startsWith(QStringLiteral("stun:"))) ||
-        (parser.isSet(stun_only) && parser.isSet(relay_only))) {
-        QMessageBox::critical(nullptr, QStringLiteral("P2P Remote"), QStringLiteral(
-            "STUN 地址须以 stun: 开头，--stun-only 和 --relay-only 不能同时使用。"));
-        return 1;
-    }
 
     SingleInstance instance;
 #if defined(Q_OS_WIN)
@@ -100,9 +89,6 @@ int main(int argc, char* argv[]) {
     });
 
     LaunchOptions options;
-    options.stun = ice_server.toStdString();
-    options.stun_only = parser.isSet(stun_only);
-    options.relay_only = parser.isSet(relay_only);
 #if defined(Q_OS_WIN)
     options.ice_trace = parser.value(ice).toStdWString();
     options.latency_trace = parser.value(latency).toStdWString();

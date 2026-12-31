@@ -50,7 +50,6 @@ private:
 
     QScrollArea* buildAppearancePage(bool font_page);
     QScrollArea* buildWindowPage();
-    QScrollArea* buildAccountPage();
     QScrollArea* buildUpdatePage();
     QScrollArea* buildPicturePage();
     QScrollArea* buildAudioPage();
@@ -87,9 +86,6 @@ private:
 
     // General controls
     QCheckBox* close_to_tray_{};
-    QCheckBox* auto_receive_{};
-    QLineEdit* default_server_{};
-    QString initial_server_;
 
     // Update controls
     UpdateClient* updater_{};

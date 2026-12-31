@@ -124,18 +124,11 @@ target_compile_definitions(core PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMI
 target_compile_options(core PRIVATE /W4 /permissive- /utf-8)
 target_link_libraries(core PUBLIC input_protocol PRIVATE p2premote_lan_trust plugin_host plugin_protocol tunnel_protocol d3d11 dxgi d3dcompiler dxguid crypt32 ole32 avrt mmdevapi ws2_32 iphlpapi bcrypt websocket windowsapp advapi32 userenv wtsapi32 shell32)
 
-add_library(account_service STATIC core/src/account_api.cpp)
-target_include_directories(account_service PRIVATE core/include)
-target_compile_features(account_service PRIVATE cxx_std_20)
-target_compile_definitions(account_service PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_compile_options(account_service PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(account_service PRIVATE advapi32 windowsapp)
-
-add_library(p2premote_core SHARED core/src/core_account_api.cpp core/src/core_stream_api.cpp)
+add_library(p2premote_core SHARED core/src/core_error.cpp core/src/core_stream_api.cpp)
 target_include_directories(p2premote_core INTERFACE core/include)
 target_compile_definitions(p2premote_core PRIVATE P2PREMOTE_CORE_EXPORTS)
 target_compile_options(p2premote_core PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(p2premote_core PRIVATE core account_service comctl32)
+target_link_libraries(p2premote_core PRIVATE core comctl32)
 
 add_executable(p2premote_service WIN32 host/service_main.cpp host/desktop_client.cpp)
 target_compile_features(p2premote_service PRIVATE cxx_std_20)

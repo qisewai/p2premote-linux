@@ -16,51 +16,7 @@ static void fullscreen_requested(void* context) {
 
 int main(void) {
     if (!check(p2p_core_abi_version() == P2P_CORE_ABI_VERSION, "ABI version mismatch")) return 1;
-    if (!check(p2p_default_server_utf8()[0] != 0, "Missing default server")) return 1;
-
-    p2p_account* account = p2p_account_create();
-    if (!check(account != NULL, "Account allocation failed")) return 1;
-    p2p_device_v2 device = {0};
-    int passed = check(!p2p_account_signed_in(account), "Unexpected initial login")
-        && check(!p2p_account_device_id_v2(account) && !p2p_account_installation_id_v2(account) &&
-            p2p_account_device_v2(account, 0, &device) == P2P_ERROR &&
-            p2p_account_remove_device_v2(account, "\xc0\xaf") == P2P_ERROR, "Invalid v2 device access accepted")
-        && check(p2p_account_add_local_device(account) == P2P_ERROR, "Unauthenticated enrollment accepted")
-        && check(p2p_account_remove_device_v2(account, "device") == P2P_ERROR, "Unauthenticated removal accepted")
-        && check(p2p_account_service_login_v2(account, L"http://127.0.0.1", L"test", L"test", NULL, NULL, 0)
-            == P2P_ERROR, "Unbound service login accepted")
-        && check(p2p_stream_create_v2(account, 1, NULL, NULL, NULL) == NULL, "Unauthenticated stream accepted")
-        && check(p2p_account_refresh(account) == P2P_ERROR, "Unauthenticated refresh accepted")
-        && check(p2p_account_login_utf8(account, "", "test", "test", 0, 0) == P2P_ERROR, "Missing server accepted")
-        && check(p2p_last_error_utf8()[0] != 0, "No error from invalid login")
-        && check(p2p_account_poll_events(account) == P2P_PENDING, "Unexpected initial request completion")
-        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK, "Could not submit worker request")
-        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_ERROR, "Overlapping login accepted")
-        && check(WaitForSingleObject(p2p_account_event(account), 5000) == WAIT_OBJECT_0, "No worker event")
-        && check(p2p_account_poll_events(account) == P2P_ERROR, "Invalid origin accepted")
-        && check(p2p_last_error_utf8()[0] != 0, "Missing worker error")
-        && check(WaitForSingleObject(p2p_account_event(account), 0) == WAIT_TIMEOUT, "Completion event did not reset")
-        && check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK, "Could not resubmit worker request");
-
-    p2p_account_cancel(account);
-    passed &= check(p2p_account_poll_events(account) == P2P_PENDING, "Cancelled result was published");
-    passed &= check(p2p_account_login_utf8(account, "https://localhost", "\xC0\xAF", "test", 0, 0) == P2P_ERROR,
-            "Malformed UTF-8 login accepted")
-        && check(p2p_last_error_utf8()[0] != 0, "Missing UTF-8 error")
-        && check(p2p_account_poll_events(account) == P2P_PENDING, "Malformed login produced a completion");
-    if (check(p2p_account_login_utf8(account, "file:///test", "test", "test", 0, 0) == P2P_OK,
-            "Could not submit UTF-8 worker request")) {
-        int32_t event = P2P_PENDING;
-        const ULONGLONG deadline = GetTickCount64() + 5000;
-        do {
-            Sleep(1);
-            event = p2p_account_poll_events(account);
-        } while (event == P2P_PENDING && GetTickCount64() < deadline);
-        passed &= check(event == P2P_ERROR && p2p_account_poll_events(account) == P2P_PENDING,
-            "Portable poll did not consume exactly one completion");
-    } else {
-        passed = 0;
-    }
+    int passed = 1;
     {
         p2p_ui_command ui_cmd = {0};
         p2p_stream_notice_v1 notice = {0};
@@ -116,6 +72,5 @@ int main(void) {
         }
         if (parent) DestroyWindow(parent);
     }
-    p2p_account_destroy(account);
     return passed ? 0 : 1;
 }

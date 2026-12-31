@@ -16,11 +16,10 @@
 extern "C" {
 #endif
 
-#define P2P_CORE_ABI_VERSION 12u
+#define P2P_CORE_ABI_VERSION 13u
 #define P2P_LAN_DEFAULT_PORT 27887u
 #define P2P_LAN_DISCOVERY_PORT 27888u
 
-typedef struct p2p_account p2p_account;
 typedef struct p2p_stream p2p_stream;
 typedef struct p2p_lan_scanner p2p_lan_scanner;
 
@@ -98,22 +97,6 @@ typedef struct p2p_stream_media_state_v1 {
  * Input pointers need only remain valid for the call. Returned pointers are borrowed.
  */
 P2P_CORE_API uint32_t p2p_core_abi_version(void);
-
-P2P_CORE_API p2p_account* p2p_account_create(void);
-P2P_CORE_API void p2p_account_destroy(p2p_account* account);
-/* The account event is a manual-reset HANDLE, valid until account destruction. */
-P2P_CORE_API void* p2p_account_event(const p2p_account* account);
-/* A Windows receive service binds to an already registered installation. */
-P2P_CORE_API int32_t p2p_account_service_login_v2(p2p_account* account, const wchar_t* server,
-    const wchar_t* user, const wchar_t* password, const wchar_t* installation_id, const wchar_t* device_id,
-    int32_t relay_only);
-P2P_CORE_API int32_t p2p_account_refresh(p2p_account* account);
-P2P_CORE_API int32_t p2p_account_add_local_device(p2p_account* account);
-P2P_CORE_API int32_t p2p_account_logout(p2p_account* account);
-P2P_CORE_API void p2p_account_cancel(p2p_account* account);
-/* Login and device registration are independent. An unregistered installation has no device ID. */
-P2P_CORE_API int32_t p2p_account_signed_in(const p2p_account* account);
-P2P_CORE_API size_t p2p_account_device_count(const p2p_account* account);
 
 P2P_CORE_API p2p_lan_scanner* p2p_lan_scanner_create(void);
 P2P_CORE_API void p2p_lan_scanner_destroy(p2p_lan_scanner* scanner);
@@ -215,12 +198,6 @@ typedef struct p2p_render_target_v2 {
     void* context;
 } p2p_render_target_v2;
 
-typedef struct p2p_connection_options_v2 {
-    const char* ice_trace_directory;
-    const char* latency_trace_directory;
-    const char* stun_url;
-    int32_t stun_only, auto_control, diagnostics;
-} p2p_connection_options_v2;
 
 typedef struct p2p_lan_options_v2 {
     const char* host_address;
@@ -230,18 +207,6 @@ typedef struct p2p_lan_options_v2 {
     const char* ice_trace_directory;
     const char* latency_trace_directory;
 } p2p_lan_options_v2;
-
-typedef struct p2p_machine_options_v1 {
-    const char* server; /* HTTPS origin. */
-    const char* machine_number; /* Viewer only. */
-    const char* access_code;
-    int32_t relay_only;
-    int64_t code_expires_at; /* Host only, Unix seconds. Zero selects a fixed code. */
-} p2p_machine_options_v1;
-
-typedef struct p2p_device_v2 {
-    const char *id, *name, *platform, *state;
-} p2p_device_v2;
 
 typedef struct p2p_stream_snapshot_v2 {
     const char* status;
@@ -270,39 +235,14 @@ typedef struct p2p_stream_events_v2 {
 /* These calls use UTF-8 strings and run on the handle owner thread.
  * Snapshot strings remain valid until the next v2 snapshot on the same stream. */
 P2P_CORE_API const char* p2p_last_error_utf8(void);
-P2P_CORE_API const char* p2p_default_server_utf8(void);
-P2P_CORE_API int32_t p2p_account_login_utf8(p2p_account* account, const char* server, const char* user,
-    const char* password, int32_t create, int32_t relay_only);
-/* Borrowed UTF-8 results. Each ID is valid until the same getter is called
- * again on this account or the account changes. Device fields are valid until
- * the next device_v2 read on this account or an account change. */
-P2P_CORE_API const char* p2p_account_device_id_v2(const p2p_account* account);
-P2P_CORE_API const char* p2p_account_installation_id_v2(const p2p_account* account);
-P2P_CORE_API int32_t p2p_account_device_v2(const p2p_account* account, size_t index, p2p_device_v2* device);
-P2P_CORE_API int32_t p2p_account_remove_device_v2(p2p_account* account, const char* device_id);
-/* P2P_PENDING means there was no completed account operation to consume. */
-P2P_CORE_API int32_t p2p_account_poll_events(p2p_account* account);
-enum p2p_address_book_operation { P2P_BOOK_LOAD, P2P_BOOK_SAVE, P2P_BOOK_STATUS, P2P_BOOK_LOAD_LEGACY };
-P2P_CORE_API int32_t p2p_account_address_book_enabled(const p2p_account* account);
-P2P_CORE_API int32_t p2p_account_address_book_request(p2p_account* account, uint32_t operation, const char* json);
-/* Borrowed UTF-8 result after the account event is consumed. */
-P2P_CORE_API const char* p2p_account_address_book_result(const p2p_account* account);
-P2P_CORE_API p2p_stream* p2p_stream_create_v2(const p2p_account* account, int32_t host,
-    const char* remote_device, const p2p_render_target_v2* target, const p2p_connection_options_v2* options);
 P2P_CORE_API p2p_stream* p2p_stream_create_lan_v2(int32_t host, const p2p_render_target_v2* target,
     const p2p_lan_options_v2* options);
-P2P_CORE_API p2p_stream* p2p_stream_create_machine_v1(int32_t host, const p2p_render_target_v2* target,
-    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
-P2P_CORE_API p2p_stream* p2p_stream_create_machine_viewer(const p2p_account* account, const p2p_render_target_v2* target,
-    const p2p_machine_options_v1* machine, const p2p_connection_options_v2* options);
-/* Update the code before retrying a stopped machine viewer. Call on the stream's owning thread. */
 /* The destination holds nine digits and a terminating null byte. */
 P2P_CORE_API int32_t p2p_lan_device_number(const char* id, char number[10]);
 P2P_CORE_API int32_t p2p_stream_set_lan_code(p2p_stream* stream, const char* access_code);
 P2P_CORE_API int32_t p2p_stream_expect_lan_device(p2p_stream* stream, const char* id);
 P2P_CORE_API const char* p2p_stream_lan_device_id(const p2p_stream* stream);
 P2P_CORE_API const char* p2p_stream_lan_device_name(const p2p_stream* stream);
-P2P_CORE_API int32_t p2p_stream_set_machine_code(p2p_stream* stream, const char* access_code);
 /* Borrowed code for the UI thread. Null when no host verification is pending. */
 P2P_CORE_API const char* p2p_stream_lan_pairing_code(const p2p_stream* stream);
 P2P_CORE_API int32_t p2p_stream_confirm_lan_host(p2p_stream* stream, int32_t verified);

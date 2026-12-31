@@ -3,7 +3,6 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network)
 add_executable(p2premote_qt WIN32
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
-    viewer/qt/address_book_dialog.cpp
     viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp

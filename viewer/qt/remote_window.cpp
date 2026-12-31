@@ -542,8 +542,6 @@ public:
     bool canExport() const { return !active() && seconds_ > 0; }
     int customBitrateMbps() const { return custom_bitrate_mbps_; }
     VideoBitrateMode appliedBitrateMode() const { return applied_bitrate_mode_; }
-    int relayState() const { return p2p_stream_relay_state(handle()); }
-    void toggleRelay() { if (auto* stream = handle()) driver_->update(p2p_stream_toggle_relay(stream)); }
     p2p_stream_media_state_v1 mediaState() {
         p2p_stream_media_state_v1 state{};
         if (auto* stream = handle()) p2p_stream_read_media(stream, &state);
@@ -1008,12 +1006,6 @@ void RemoteWindow::showSession(DeviceSession* connection) {
     if (!tab->active()) tab->start();
 }
 
-void RemoteWindow::closeCloudTabs() {
-    for (int i = static_cast<int>(sessions_.size()) - 1; i >= 0; --i) {
-        if (sessions_[i]->connection()->account_bound) closeTab(i);
-    }
-}
-
 void RemoteWindow::closeEvent(QCloseEvent* event) {
     QWidget::closeEvent(event);
     if (!event->isAccepted()) return;
@@ -1396,9 +1388,7 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
         });
     }
 
-    auto* relay = menu.addAction(QStringLiteral("启动中转"));
-    connect(relay, &QAction::triggered, &menu, [guarded] { if (guarded) guarded->toggleRelay(); });
-    const auto refresh = [guarded, bitrates, frame_rates, colors, relay] {
+    const auto refresh = [guarded, bitrates, frame_rates, colors] {
         const auto state = guarded ? guarded->mediaState() : p2p_stream_media_state_v1{};
         const auto supported = state.colors_at_30_fps | state.colors_at_60_fps;
         const auto current_color = state.applied_color ? 1u << (state.applied_color - 1) : 1u;
@@ -1416,11 +1406,6 @@ void RemoteWindow::populateDisplayMenu(QMenu& menu, RemoteSessionTab* session) {
             colors[i]->setEnabled(((state.applied_fps ? current_colors : supported) & (1u << i)) != 0);
             colors[i]->setChecked(state.applied_color == P2P_COLOR_STANDARD + i);
         }
-        const auto route = guarded ? guarded->relayState() : P2P_RELAY_UNAVAILABLE;
-        relay->setVisible(route != P2P_RELAY_UNAVAILABLE);
-        relay->setEnabled(route != P2P_RELAY_SWITCHING);
-        relay->setText(route == P2P_RELAY_SWITCHING ? QStringLiteral("正在切换…")
-            : route == P2P_RELAY_ACTIVE ? QStringLiteral("停止中转") : QStringLiteral("启动中转"));
     };
     refresh();
     auto* refresh_timer = new QTimer(&menu);

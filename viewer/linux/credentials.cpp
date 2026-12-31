@@ -38,26 +38,6 @@ bool clear(const QByteArray& key) {
 
 } // namespace
 
-Credentials::~Credentials() { OPENSSL_cleanse(password.data(), password.size() * sizeof(wchar_t)); }
-
-std::optional<Credentials> SecretStore::readAccount(const QString& server) {
-    const auto secret = lookup("account:" + server.toUtf8());
-    if (!secret) return {};
-    const auto value = QString::fromUtf8(secret.get());
-    const auto separator = value.indexOf(u'\n');
-    if (separator < 1) return {};
-    return Credentials{server, value.left(separator), value.mid(separator + 1).toStdWString(), true};
-}
-
-bool SecretStore::saveAccount(const Credentials& credentials) {
-    auto secret = credentials.user.toUtf8() + '\n' + QString::fromStdWString(credentials.password).toUtf8();
-    const auto saved = store("account:" + credentials.server.toUtf8(), secret);
-    OPENSSL_cleanse(secret.data(), secret.size());
-    return saved;
-}
-
-bool SecretStore::deleteAccount(const QString& server) { return clear("account:" + server.toUtf8()); }
-
 QString SecretStore::readLan(const QString& key) {
     const auto secret = lookup("lan:" + key.toUtf8());
     return secret ? QString::fromUtf8(secret.get()) : QString{};

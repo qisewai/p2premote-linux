@@ -32,12 +32,10 @@ QString pluginSource(const QString& id) {
 
 } // namespace
 
-DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* account, const LanConnectOptions* address,
-    const MachineConnectOptions* machine, const LaunchOptions& options, QWidget* owner)
-    : name(std::move(title)), account_bound(!address), owner_(owner),
+DeviceSession::DeviceSession(QString title, const LanConnectOptions& address, const LaunchOptions& options, QWidget* owner)
+    : name(std::move(title)), owner_(owner),
       container_(std::make_unique<QWidget>()),
-      code_kind_(address ? CodeKind::lan : machine ? CodeKind::machine : CodeKind::none),
-      connection_code_(address ? QString::fromStdWString(address->access_code) : machine ? machine->code : QString{}) {
+      connection_code_(QString::fromStdWString(address.access_code)) {
 #if defined(Q_OS_WIN)
     container_->setAttribute(Qt::WA_NativeWindow);
 #endif
@@ -46,9 +44,7 @@ DeviceSession::DeviceSession(const QString& device, QString title, p2p_account* 
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(surface_->widget());
     const auto target = surface_->target();
-    if (address) driver_ = std::make_unique<StreamDriver>(*address, target, options, container_.get(), this);
-    else if (machine) driver_ = std::make_unique<StreamDriver>(account, *machine, target, options, this);
-    else driver_ = std::make_unique<StreamDriver>(account, false, device, target, options, this);
+    driver_ = std::make_unique<StreamDriver>(address, target, options, container_.get(), this);
     if (!driver_->handle()) {
         error_ = QString::fromUtf8(p2p_last_error_utf8());
         EventLog::instance().append(EventLevel::error, name, QStringLiteral("连接会话"), error_);
@@ -148,12 +144,10 @@ void DeviceSession::start() {
 }
 
 bool DeviceSession::updateConnectionCode(const QString& code) {
-    if (active() || retrying_code_ || !driver_->handle() || code_kind_ == CodeKind::none) return false;
+    if (active() || retrying_code_ || !driver_->handle()) return false;
     if (code == connection_code_) return true;
     auto utf8 = code.toUtf8();
-    const auto result = code_kind_ == CodeKind::lan
-        ? p2p_stream_set_lan_code(driver_->handle(), utf8.constData())
-        : p2p_stream_set_machine_code(driver_->handle(), utf8.constData());
+    const auto result = p2p_stream_set_lan_code(driver_->handle(), utf8.constData());
     utf8.fill('\0');
     if (result == P2P_OK) connection_code_ = code;
     return result == P2P_OK;
@@ -167,10 +161,7 @@ void DeviceSession::saveOnConnection(std::function<void(const QString&)> save) {
 
 bool DeviceSession::canRetryCode(const QString& status) const {
     if (stopping_ || driver_failed_ || connection_code_.isEmpty()) return false;
-    if (code_kind_ == CodeKind::machine) {
-        return status == QStringLiteral("机器号或验证码不正确，或设备暂不可连接");
-    }
-    return code_kind_ == CodeKind::lan &&
+    return
         (status == QStringLiteral("被控码错误") || status == QStringLiteral("连接验证码错误") ||
          status == QStringLiteral("连接码错误") || status == QStringLiteral("本机连接码已过期"));
 }
@@ -211,13 +202,10 @@ void DeviceSession::showConnectionCodeDialog(const QString& reason) {
     const auto submit = [this, dialog, code, validation] {
         const auto text = code->text();
         auto utf8 = text.toUtf8();
-        const bool valid = code_kind_ == CodeKind::lan
-            ? p2premote::ValidLanAccessCode(std::string_view(utf8.constData(), utf8.size()))
-            : p2premote::ValidMachineCode(std::string_view(utf8.constData(), utf8.size()));
+        const bool valid = p2premote::ValidLanAccessCode(std::string_view(utf8.constData(), utf8.size()));
         utf8.fill('\0');
         if (!valid) {
-            validation->setText(code_kind_ == CodeKind::lan
-                ? QStringLiteral("请输入 6 至 64 位连接码。") : QStringLiteral("请输入 8 至 64 位连接码。"));
+            validation->setText(QStringLiteral("请输入 6 至 64 位连接码。"));
             validation->show();
             code->setFocus();
             return;
@@ -397,27 +385,12 @@ void DeviceSession::openPortForward() {
 
 DeviceSessions::DeviceSessions(QWidget* owner) : owner_(owner) {}
 
-DeviceSession* DeviceSessions::cloud(p2p_account* account, const QString& id, const QString& name,
-    const LaunchOptions& options) {
-    return acquire(id, name, account, nullptr, nullptr, options);
-}
-
 DeviceSession* DeviceSessions::local(const LanConnectOptions& lan, const QString& name, const LaunchOptions& options) {
     const auto endpoint = QStringLiteral("%1:%2").arg(QString::fromStdWString(lan.host)).arg(lan.port);
-    return acquire(endpoint + u'/' + lan.expected_id, name.isEmpty() ? endpoint : name, nullptr, &lan, nullptr, options);
-}
-
-DeviceSession* DeviceSessions::machine(p2p_account* account, const MachineConnectOptions& machine,
-    const LaunchOptions& options, const QString& name) {
-    return acquire(machine.server + u'/' + machine.number, name.isEmpty() ? machine.number : name, account, nullptr, &machine, options);
-}
-
-DeviceSession* DeviceSessions::acquire(const QString& device, const QString& name, p2p_account* account,
-    const LanConnectOptions* lan, const MachineConnectOptions* machine, const LaunchOptions& options) {
-    const auto key = (lan ? QStringLiteral("lan:") : machine ? QStringLiteral("machine:") : QStringLiteral("cloud:")) + device;
+    const auto key = endpoint + u'/' + lan.expected_id;
     auto& slot = sessions_[key];
     if (!slot) {
-        slot = std::make_unique<DeviceSession>(device, name, account, lan, machine, options, owner_);
+        slot = std::make_unique<DeviceSession>(name.isEmpty() ? endpoint : name, lan, options, owner_);
         auto* session = slot.get();
         connect(session, &DeviceSession::toolError, this, [this, name = session->name](const QString& error) {
             emit toolError(QStringLiteral("%1 · %2").arg(name, error));
@@ -427,24 +400,13 @@ DeviceSession* DeviceSessions::acquire(const QString& device, const QString& nam
             if (!session->hasPortForwardWindow()) sessions_.erase(key);
             else if (session->active()) session->stop();
         }, Qt::QueuedConnection);
-    } else if (lan) {
-        slot->updateConnectionCode(QString::fromStdWString(lan->access_code));
-    } else if (machine) {
-        slot->updateConnectionCode(machine->code);
+    } else {
+        slot->updateConnectionCode(QString::fromStdWString(lan.access_code));
     }
     return slot.get();
 }
 
-bool DeviceSessions::activeCloud(const QString& id) const {
-    const auto it = sessions_.find(QStringLiteral("cloud:") + id);
-    return it != sessions_.end() && it->second->active();
-}
-bool DeviceSessions::activeMachine(const QString& server, const QString& number) const {
-    const auto it = sessions_.find(QStringLiteral("machine:") + server + u'/' + number);
-    return it != sessions_.end() && it->second->active();
-}
 bool DeviceSessions::busy() const {
     return std::ranges::any_of(sessions_, [](const auto& entry) { return entry.second->needsConnection(); });
 }
-void DeviceSessions::clearCloud() { std::erase_if(sessions_, [](const auto& item) { return item.second->account_bound; }); }
 void DeviceSessions::clear() { sessions_.clear(); }

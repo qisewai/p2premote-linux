@@ -29,8 +29,6 @@ struct AppSettingsData {
 
     // General
     bool close_to_tray{true};
-    bool auto_receive_on_login{true};
-    QString default_server;
 
     // Updates
     bool auto_check_updates{true};
@@ -101,7 +99,7 @@ public:
 
     const AppSettingsData& data() const noexcept { return data_; }
     void reload();
-    void save(const AppSettingsData& next, bool update_server = false);
+    void save(const AppSettingsData& next);
 
     static QString pluginsDirectory();
     static QString pluginConfigDirectory();

@@ -31,7 +31,6 @@ public:
     ~RemoteWindow() override;
 
     void showSession(DeviceSession* session);
-    void closeCloudTabs();
 
 signals:
     void addTabRequested();

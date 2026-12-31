@@ -196,7 +196,6 @@ void verifyPortForwardPlugin(const QString& overlay_source) {
 void runDialogChecks(const QString& overlay_source) {
     QCoreApplication::setOrganizationName(QStringLiteral("P2PRemoteTest"));
     QCoreApplication::setApplicationName(QStringLiteral("SettingsDialogTest"));
-    QSettings().setValue(QStringLiteral("lastServer"), QStringLiteral("https://old.invalid"));
     QSettings().setValue(QStringLiteral("stream/defaultBitrate"), 2);
     const auto destination = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("plugins/connection-status"));
     CHECK(QDir().mkpath(destination));
@@ -340,17 +339,13 @@ void runDialogChecks(const QString& overlay_source) {
     clickButton(*plugin, QStringLiteral("配置"));
     CHECK(control<QPlainTextEdit>(*stack->currentWidget(), QStringLiteral("模板内容")) == text);
 
-    tree->setCurrentItem(findItem(findItem(root, QStringLiteral("常规")), QStringLiteral("账号服务")));
-    auto* server = stack->currentWidget()->findChild<QLineEdit*>();
-    CHECK(server && server->text() == QStringLiteral("https://old.invalid"));
-    server->clear();
+    CHECK(tree->findItems(QStringLiteral("账号服务"), Qt::MatchRecursive).isEmpty());
     int saves = 0;
     QObject::connect(&AppSettings::instance(), &AppSettings::pluginConfigChanged, &dialog, [&](const QString& id) {
         if (id == QStringLiteral("templates")) ++saves;
     });
     clickButton(dialog, QStringLiteral("保存设置"));
     CHECK(dialog.result() == QDialog::Accepted && saves == 1);
-    CHECK(!QSettings().contains(QStringLiteral("lastServer")));
     const auto saved = AppSettings::loadPluginConfig(QStringLiteral("templates"));
     CHECK(saved.value(QStringLiteral("active")).toBool());
     CHECK(saved.value(QStringLiteral("text")).toString() == QStringLiteral("第一行\n第二行"));
@@ -375,11 +370,8 @@ void runDialogChecks(const QString& overlay_source) {
     CHECK(page && page->verticalScrollBar()->value() > 0);
     CHECK(AppSettings::loadPluginConfig(QStringLiteral("templates")) == saved);
     text->setPlainText(saved.value(QStringLiteral("text")).toString());
-    // The login flow may update lastServer while the settings editor is open.
-    QSettings().setValue(QStringLiteral("lastServer"), QStringLiteral("https://recent.invalid"));
     clickButton(failed_save, QStringLiteral("保存设置"));
     CHECK(failed_save.result() == QDialog::Accepted);
-    CHECK(QSettings().value(QStringLiteral("lastServer")).toString() == QStringLiteral("https://recent.invalid"));
 
     SettingsDialog reset;
     clickButton(reset, QStringLiteral("恢复默认"));

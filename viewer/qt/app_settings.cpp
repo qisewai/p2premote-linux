@@ -203,8 +203,6 @@ void AppSettings::reload() {
     next.font_size = std::clamp(s.value(QStringLiteral("ui/fontSize"), 14).toInt(), 12, 18);
 
     next.close_to_tray = s.value(QStringLiteral("general/closeToTray"), true).toBool();
-    next.auto_receive_on_login = s.value(QStringLiteral("general/autoReceiveOnLogin"), true).toBool();
-    next.default_server = s.value(QStringLiteral("lastServer"), QString{}).toString();
 
     next.auto_check_updates = s.value(QStringLiteral("updater/autoCheck"), true).toBool();
     next.auto_download_updates = s.value(QStringLiteral("updater/autoDownload"), true).toBool();
@@ -232,20 +230,13 @@ void AppSettings::reload() {
     data_ = std::move(next);
 }
 
-void AppSettings::save(const AppSettingsData& next, bool update_server) {
+void AppSettings::save(const AppSettingsData& next) {
     QSettings s;
     s.setValue(QStringLiteral("ui/theme"), next.theme);
     s.setValue(QStringLiteral("ui/accent"), next.accent);
     s.setValue(QStringLiteral("ui/fontSize"), next.font_size);
 
     s.setValue(QStringLiteral("general/closeToTray"), next.close_to_tray);
-    s.setValue(QStringLiteral("general/autoReceiveOnLogin"), next.auto_receive_on_login);
-    const auto server_key = QStringLiteral("lastServer");
-    if (update_server) {
-        const auto server = next.default_server.trimmed();
-        if (server.isEmpty()) s.remove(server_key);
-        else s.setValue(server_key, server);
-    }
     s.setValue(QStringLiteral("updater/autoCheck"), next.auto_check_updates);
     s.setValue(QStringLiteral("updater/autoDownload"), next.auto_download_updates);
     s.setValue(QStringLiteral("updater/mirrorUrl"), next.update_mirror_url.trimmed());
@@ -260,7 +251,6 @@ void AppSettings::save(const AppSettingsData& next, bool update_server) {
     s.sync();
 
     auto saved = next;
-    saved.default_server = s.value(server_key).toString();
     if (data_ != saved) {
         data_ = std::move(saved);
         emit changed(data_);

@@ -12,7 +12,7 @@ const web = path.resolve(__dirname, "../signaling/cmd/minirtcsignal/web");
 const token = "a".repeat(64);
 
 async function checkDesktopKeyboard(page, origin) {
-    await page.goto(origin + "/?account=1");
+    await page.goto(origin + "/?lan-service=1");
     await page.evaluate(() => {
         window.keysSent = [];
         active = {sequence: 0, control: {
@@ -286,60 +286,12 @@ async function checkRemotePaste(page, origin) {
 }
 
 async function checkConnectionCodeRetry(page, origin) {
-    const unavailable = "机器号或验证码不正确，或设备暂不可连接";
-    const attempts = [];
-    await page.routeWebSocket(/\/signal\/web$/, socket => {
-        socket.onMessage(message => {
-            const event = JSON.parse(message);
-            if (event.type !== "join_machine_browser") return;
-            attempts.push(event.payload);
-            if (attempts.length < 3) socket.send(JSON.stringify({type: "error", payload: unavailable}));
-        });
-    });
-    await page.goto(origin + "/?account=1");
-    await page.evaluate(() => {
-        window.savedDevices = [];
-        window.endedConnections = 0;
-        window.addEventListener("web-device-saved", event => window.savedDevices.push(event.detail));
-        window.addEventListener("web-device-ended", () => ++window.endedConnections);
-        window.dispatchEvent(new CustomEvent("web-device-connect", {detail: {
-            device: "123456789", code: "old-code",
-            saveOnCodeRetry: {replaceOnly: true},
-        }}));
-    });
-
     const prompt = page.getByRole("dialog", {name: "重新输入连接码"});
-    const code = prompt.getByLabel("被控端当前的连接码");
-    const reconnect = prompt.getByRole("button", {name: "重新连接"});
-    await prompt.getByText(unavailable).waitFor();
-    await code.fill("short");
-    await reconnect.click();
-    await prompt.getByRole("alert").waitFor();
-    assert.deepEqual(attempts, ["123456789"]);
-    await code.fill("wrong-code");
-    await reconnect.click();
-    await prompt.getByText(unavailable).waitFor();
-    assert.equal(await code.inputValue(), "");
-    assert.equal(await page.evaluate(() => window.endedConnections), 0);
-    assert.deepEqual(await page.evaluate(() => window.savedDevices), []);
-    await code.fill("current-code");
-    await code.press("Enter");
-    await prompt.waitFor({state: "hidden"});
-    await page.waitForFunction(() => active?.code === "current-code" && active.socket.readyState === WebSocket.OPEN);
-    await page.evaluate(() => {
-        Object.defineProperty(desktop, "videoWidth", {value: 1280});
-        active.control = {readyState: "open", send() {}};
-        startDesktop(active);
-    });
-    assert.deepEqual(attempts, ["123456789", "123456789", "123456789"]);
-    assert.deepEqual(await page.evaluate(() => window.savedDevices), [
-        {number: "123456789", code: "current-code", replaceOnly: true},
-    ]);
-
     await page.routeWebSocket(/\/signal$/, socket => {
         socket.send(JSON.stringify({type: "error", payload: "本机连接码已过期"}));
     });
     await page.goto(origin + "/?lan-service=1");
+    assert.equal(await page.locator("#relay-card").count(), 0);
     await page.locator("#code").fill("expired-code");
     await page.locator("#start").click();
     await prompt.getByText("本机连接码已过期").waitFor();
@@ -386,9 +338,6 @@ async function main() {
         if (!names[url.pathname]) return response.writeHead(404).end();
         const [name, contentType] = names[url.pathname];
         let body = fs.readFileSync(path.join(web, name), "utf8");
-        if (url.searchParams.has("account") && name === "index.html") {
-            body = body.replace("</head>", '<meta name="p2premote-account" content="1"></head>');
-        }
         if (url.searchParams.has("lan-service") && name === "index.html") {
             body = body.replace('<script src="/viewer.js"',
                 '<script src="/lan-auth.js" defer></script><script src="/clipboard-sync.js" defer></script><script src="/viewer.js"');
@@ -421,7 +370,7 @@ async function main() {
             active = {
                 socket: {readyState: WebSocket.CLOSED, close() {}},
                 peer: {close() {}},
-                hostProof: "test-proof", authorizedIce: true, mediaStarted: true,
+                hostProof: "test-proof", mediaStarted: true,
             };
             await receiveSignal(active, {type: "accepted", payload: "control", hmac: "test-proof", file_token: grant});
             sessionTools.hidden = false;
@@ -472,12 +421,12 @@ async function main() {
         assert.equal(await page.evaluate(() => active === undefined), true);
         finishUpload();
 
-        for (const address of [plainOrigin, origin + "/?account=1"]) {
+        for (const address of [plainOrigin]) {
             await page.goto(address);
             await authorize();
             assert.equal(await page.locator("#lan-file-controls").isHidden(), true);
         }
-        await page.goto(origin + "/?account=1");
+        await page.goto(origin + "/?lan-service=1");
         await page.evaluate(() => {
             let timestamp = 0;
             window.mediaRequests = [];
@@ -504,111 +453,6 @@ async function main() {
         assert.deepEqual(await page.evaluate(() => window.mediaRequests), [[2, 14000000]]);
         await page.locator("#disconnect").click();
         assert.equal(await page.evaluate(() => active === undefined), true);
-        const handoff = await page.evaluate(() => {
-            const control = {};
-            const peer = {close() {}};
-            const relay = {committing: true, peer: {close() {}}};
-            const session = {
-                peer, control, relay,
-                socket: {readyState: WebSocket.CLOSED, close() {}},
-            };
-            active = session;
-            bindControl(session, control, peer);
-            control.onclose();
-            const waitingForConfirmation = active === session && session.relay === relay;
-            if (waitingForConfirmation) abortRelay(session, false);
-            return {waitingForConfirmation, stoppedAfterAbort: active === undefined};
-        });
-        assert.deepEqual(handoff, {waitingForConfirmation: true, stoppedAfterAbort: true});
-        const relayClick = await page.evaluate(() => {
-            const requests = [];
-            const session = {
-                canRelay: true, mediaStarted: true,
-                peer: {close() {}},
-                socket: {readyState: WebSocket.OPEN, close() {}, send(message) {
-                    requests.push(JSON.parse(message).type);
-                }},
-            };
-            active = session;
-            renderRelayStatus(session);
-            relayStart.click();
-            if (session.relay) session.relay.id = "a".repeat(22);
-            relayStart.dispatchEvent(new MouseEvent("click", {bubbles: true}));
-            const result = {keptPending: Boolean(session.relay), disabled: relayStart.disabled, requests: [...requests]};
-            stop(session);
-            return result;
-        });
-        assert.deepEqual(relayClick, {keptPending: true, disabled: true, requests: ["relay_start"]});
-        await page.goto(origin + "/?account=1");
-        const mediaGate = await page.evaluate(async () => {
-            const requests = [];
-            const makeSource = color => {
-                const canvas = document.createElement("canvas");
-                canvas.width = canvas.height = 16;
-                const context = canvas.getContext("2d");
-                const stream = canvas.captureStream(30);
-                const repaint = setInterval(() => {
-                    context.fillStyle = color;
-                    context.fillRect(0, 0, 16, 16);
-                }, 40);
-                return {stream, repaint};
-            };
-            const old = makeSource("red"), next = makeSource("lime");
-            desktopStage.hidden = false;
-            desktop.srcObject = old.stream;
-            await desktop.play();
-            const video = {type: "inbound-rtp", kind: "video", transportId: "transport", framesReceived: 0};
-            const stats = new Map([
-                ["video", video],
-                ["transport", {selectedCandidatePairId: "pair"}],
-                ["pair", {localCandidateId: "local", remoteCandidateId: "remote"}],
-                ["local", {candidateType: "relay"}],
-                ["remote", {candidateType: "srflx"}],
-            ]);
-            const relay = {
-                id: "a".repeat(22), mode: "relay", videoTrack: next.stream.getVideoTracks()[0],
-                control: {readyState: "open", send() {}},
-                peer: {getStats: async () => stats, close() {}},
-            };
-            const session = {
-                canRelay: true, mediaStarted: true, relay, peer: {close() {}},
-                socket: {readyState: WebSocket.OPEN, close() {}, send(message) {
-                    requests.push(JSON.parse(message).type);
-                }},
-            };
-            active = session;
-            await maybeCommitRelay(session);
-            const beforeVideo = requests.length;
-            const frameCallback = desktop.requestVideoFrameCallback.bind(desktop);
-            let present;
-            desktop.requestVideoFrameCallback = callback => frameCallback((...args) => {
-                present = () => callback(...args);
-            });
-            video.framesReceived = 1;
-            await maybeCommitRelay(session);
-            const beforePreview = requests.length;
-            await new Promise(resolve => setTimeout(resolve, 3000));
-            await maybeCommitRelay(session);
-            const previewStillPending = session.relay === relay && !relay.committing && requests.length === 0;
-            delete desktop.requestVideoFrameCallback;
-            present();
-            await maybeCommitRelay(session);
-            await maybeCommitRelay(session);
-            applyRelay(session, relay.id);
-            const output = document.createElement("canvas").getContext("2d");
-            output.drawImage(desktop, 0, 0);
-            const [red, green] = output.getImageData(0, 0, 1, 1).data;
-            const result = {beforeVideo, beforePreview, previewStillPending, requests: [...requests],
-                presentedNewVideo: green > 200 && red < 40, overlayHidden: relayFrame.hidden};
-            stop(session);
-            for (const source of [old, next]) {
-                clearInterval(source.repaint);
-                source.stream.getTracks().forEach(track => track.stop());
-            }
-            return result;
-        });
-        assert.deepEqual(mediaGate, {beforeVideo: 0, beforePreview: 0, previewStillPending: true, requests: ["relay_commit"],
-            presentedNewVideo: true, overlayHidden: true});
         const sound = await page.evaluate(async () => {
             const context = new AudioContext();
             const audioTrack = context.createMediaStreamDestination().stream.getAudioTracks()[0];
@@ -645,10 +489,7 @@ async function main() {
         console.log("PASS physical keys during IME composition, both Shift keys, focus recovery and view-only mode");
         await checkRemotePaste(page, origin);
         console.log("PASS host menu copy across focus changes, shortcuts, and explicit clipboard sends");
-        console.log("PASS LAN browser transfers, manual bitrate, and LAN and account connection code retry");
-        console.log("PASS closing the old control channel waits for the relay commit result");
-        console.log("PASS a repeated click leaves the relay switch pending");
-        console.log("PASS the relay commits only after the player presents pixels from the new source");
+        console.log("PASS LAN browser transfers, manual bitrate, and LAN connection code retry");
     } catch (error) {
         throw fixtureError || error;
     } finally {

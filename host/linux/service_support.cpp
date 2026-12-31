@@ -49,8 +49,6 @@ constexpr char connection_code_name[] = "connection-code.conf";
 constexpr char migrated_code_path[] = "/var/lib/p2premote/connection-code.conf";
 constexpr char cloud_config_name[] = "cloud-host.conf";
 constexpr char machine_config_name[] = "machine-host.conf";
-constexpr std::size_t max_cloud_config_size = 4096;
-constexpr auto max_install_payload_size = max_cloud_config_size;
 
 class Fd {
 public:
@@ -239,18 +237,6 @@ std::optional<HostConnectionCode> RenewConnectionCode() {
     return next;
 }
 
-bool LoadCloudServiceConfig(std::optional<std::string>& config) {
-    const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (directory.get() < 0) return errno == ENOENT;
-    return TrustedDirectory(directory.get()) && ReadConfig(directory.get(), cloud_config_name, max_cloud_config_size, config);
-}
-
-bool LoadMachineServiceConfig(std::optional<std::string>& config) {
-    const Fd directory(open(config_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
-    if (directory.get() < 0) return errno == ENOENT;
-    return TrustedDirectory(directory.get()) && ReadConfig(directory.get(), machine_config_name, max_cloud_config_size, config);
-}
-
 namespace {
 
 int ManageChannel(const char* name, std::size_t limit, bool enable,
@@ -314,9 +300,6 @@ struct CombinedNotifyState {
     std::string lan_state = "off";
     std::string lan_id;
     std::uint16_t lan_port = 0;
-    std::string cloud_state = "off";
-    std::string cloud_device = "-";
-    bool machine{};
     bool ready_sent = false;
 };
 
@@ -339,12 +322,11 @@ void SendCombinedNotifyLocked(const CombinedNotifyState& state, bool send_ready)
     if (fd.get() < 0) return;
     char message[256];
     const auto length = std::snprintf(message, sizeof(message),
-        "%sSTATUS=p2premote lan=%s:%u cloud=%s:%s machine=%u lan_id=%s",
+        "%sSTATUS=p2premote lan=%s:%u lan_id=%s",
         send_ready ? "READY=1\n" : "",
         state.lan_state.c_str(),
         static_cast<unsigned>(state.lan_port),
-        state.cloud_state.c_str(),
-        state.cloud_device.empty() ? "-" : state.cloud_device.c_str(), static_cast<unsigned>(state.machine), state.lan_id.c_str());
+        state.lan_id.c_str());
     if (length <= 0 || static_cast<std::size_t>(length) >= sizeof(message)) return;
     const auto address_size = offsetof(sockaddr_un, sun_path) + size + (*endpoint == '/' ? 1 : 0);
     sendto(fd.get(), message, static_cast<std::size_t>(length), MSG_NOSIGNAL,
@@ -369,15 +351,7 @@ int ManageHostService(bool enable) {
         [](std::string_view data) { HostConfig config; return ParseConfig(data, config) && !config.access_code.empty(); });
 }
 
-int ManageCloudHostService(bool enable, const std::function<bool(std::string_view)>& validate) {
-    return ManageChannel(cloud_config_name, max_cloud_config_size, enable, validate);
-}
-
-int ManageMachineHostService(bool enable, const std::function<bool(std::string_view)>& validate) {
-    return ManageChannel(machine_config_name, max_cloud_config_size, enable, validate);
-}
-
-int InstallHostServices(const std::function<bool(std::string_view)>& validate_cloud) {
+int InstallHostServices() {
     if (geteuid() != 0) {
         std::cerr << "Administrator authorization is required.\n";
         return 1;
@@ -385,7 +359,7 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
 
     std::string payload;
     constexpr std::string_view disabled_prefix = "port-forward=disabled\n";
-    if (!ReadBounded(STDIN_FILENO, payload, max_install_payload_size + disabled_prefix.size())) {
+    if (!ReadBounded(STDIN_FILENO, payload, disabled_prefix.size())) {
         std::cerr << "Invalid P2P Remote service configuration.\n";
         return 2;
     }
@@ -400,7 +374,7 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
         fchmod(config.get(), 0755)) return 1;
     const bool disable_forward = payload.starts_with(disabled_prefix);
     if (disable_forward) payload.erase(0, disabled_prefix.size());
-    if (payload.size() > max_install_payload_size || (!payload.empty() && !validate_cloud(payload))) return 2;
+    if (!payload.empty()) return 2;
 
     struct stat st{};
     if (faccessat(config.get(), changing_marker, F_OK, 0) == 0) {
@@ -413,13 +387,9 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
         std::cerr << "Uninstall the unmanaged host service before enabling reception.\n";
         return 1;
     }
-    std::optional<std::string> previous_cloud;
-    if (!ReadConfig(config.get(), cloud_config_name, max_cloud_config_size, previous_cloud)) return 1;
-
     if (!WriteFileAtomic(config.get(), config_directory, changing_marker, "1\n", 0644)) return 1;
     const bool was_forward_disabled = faccessat(config.get(), "port-forward.disabled", F_OK, 0) == 0;
     bool unit_created = false;
-    bool cloud_changed = false;
     bool service_started = false;
     const auto install = [&] {
         if (disable_forward != was_forward_disabled) {
@@ -438,10 +408,6 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
             unit_created = true;
         }
         if (!Systemctl(nullptr, "daemon-reload") || !RemoveFile(config.get(), unattended_marker)) return false;
-        if (!payload.empty()) {
-            if (!WriteConfig(config.get(), cloud_config_name, payload)) return false;
-            cloud_changed = true;
-        }
         if (!Systemctl(service_name, "enable") || !Systemctl(service_name, "restart")) return false;
         service_started = true;
         return WriteFileAtomic(config.get(), config_directory, enabled_marker, "1\n", 0644) &&
@@ -455,10 +421,6 @@ int InstallHostServices(const std::function<bool(std::string_view)>& validate_cl
             std::cerr << "Could not stop the host service during rollback. Retry uninstall.\n";
             return 1;
         }
-    }
-    if (cloud_changed) {
-        restored = previous_cloud ? WriteConfig(config.get(), cloud_config_name, *previous_cloud)
-                                  : RemoveFile(config.get(), cloud_config_name);
     }
     if (disable_forward != was_forward_disabled) {
         const bool ok = was_forward_disabled
@@ -794,17 +756,6 @@ void NotifyHostState(std::string_view state, std::uint16_t port, bool ready) noe
     std::lock_guard<std::mutex> guard(store.mutex);
     store.lan_state.assign(state);
     store.lan_port = port;
-    const bool emit_ready = ready && !store.ready_sent;
-    if (emit_ready) store.ready_sent = true;
-    if (store.ready_sent) SendCombinedNotifyLocked(store, emit_ready);
-}
-
-void NotifyCloudState(std::string_view state, std::string_view device, bool ready, bool machine) noexcept {
-    auto& store = NotifyStore();
-    std::lock_guard<std::mutex> guard(store.mutex);
-    store.cloud_state.assign(state);
-    store.cloud_device.assign(device.empty() ? std::string_view("-") : device);
-    store.machine = machine;
     const bool emit_ready = ready && !store.ready_sent;
     if (emit_ready) store.ready_sent = true;
     if (store.ready_sent) SendCombinedNotifyLocked(store, emit_ready);

@@ -143,8 +143,6 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     QJsonObject obj;
     switch (update) {
     case HostConfigUpdate::lan: obj.insert(QStringLiteral("update"), QStringLiteral("lan")); break;
-    case HostConfigUpdate::cloud: obj.insert(QStringLiteral("update"), QStringLiteral("cloud")); break;
-    case HostConfigUpdate::machine: obj.insert(QStringLiteral("update"), QStringLiteral("machine")); break;
     case HostConfigUpdate::connection_code: obj.insert(QStringLiteral("update"), QStringLiteral("connection_code")); break;
     case HostConfigUpdate::monitor: obj.insert(QStringLiteral("update"), QStringLiteral("monitor")); break;
     case HostConfigUpdate::install:
@@ -154,24 +152,9 @@ static bool installHostService(const HostServiceConfig& config, HostConfigUpdate
     case HostConfigUpdate::upgrade:
         return false;
     }
-    if (!config.server.isEmpty() && !config.user.isEmpty() && !config.password.empty()
-            && !config.installation_id.isEmpty() && !config.device_id.isEmpty()) {
-        obj.insert(QStringLiteral("server"), config.server);
-        obj.insert(QStringLiteral("user"), config.user);
-        obj.insert(QStringLiteral("password"), QString::fromStdWString(config.password));
-        obj.insert(QStringLiteral("installation_id"), config.installation_id);
-        obj.insert(QStringLiteral("device_id"), config.device_id);
-        obj.insert(QStringLiteral("relay_only"), config.relay_only);
-    }
     if (!config.connection_code.isEmpty()) {
         obj.insert(QStringLiteral("connection_code"), config.connection_code);
         obj.insert(QStringLiteral("connection_code_expires_at"), config.connection_code_expires_at);
-    }
-    if (!config.machine_server.isEmpty()) {
-        obj.insert(QStringLiteral("machine_server"), config.machine_server);
-        obj.insert(QStringLiteral("machine_code"), config.machine_code);
-        obj.insert(QStringLiteral("machine_code_expires_at"), config.machine_code_expires_at);
-        obj.insert(QStringLiteral("machine_relay_only"), config.machine_relay_only);
     }
     obj.insert(QStringLiteral("lan_enabled"), config.lan_enabled);
     if (!config.lan_access_code.isEmpty()) obj.insert(QStringLiteral("lan_access_code"), config.lan_access_code);
@@ -211,15 +194,11 @@ bool HostServiceAdapter::configureSync(HostConfigUpdate update, bool enabled, co
     switch (update) {
     case HostConfigUpdate::install:
         return enabled ? installHostService(config, update, error) : uninstallHostService(error);
-    case HostConfigUpdate::cloud:
-        return enabled ? installHostService(config, update, error)
-                       : runElevatedAndWait(serviceExePath(), L"--disable-cloud", error);
     case HostConfigUpdate::port_forward:
         return runElevatedAndWait(serviceExePath(), enabled ? L"--enable-port-forward" : L"--disable-port-forward", error);
     case HostConfigUpdate::upgrade:
         return runElevatedAndWait(serviceExePath(), L"--upgrade", error);
     case HostConfigUpdate::lan:
-    case HostConfigUpdate::machine:
     case HostConfigUpdate::connection_code:
     case HostConfigUpdate::monitor:
         return installHostService(config, update, error);

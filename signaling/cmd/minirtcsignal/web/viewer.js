@@ -6,11 +6,6 @@ const desktopAudio = document.querySelector("#desktop-audio");
 const soundCard = document.querySelector("#sound-card");
 const desktopSound = document.querySelector("#desktop-sound");
 const soundStatus = document.querySelector("#sound-status");
-const relayFrame = document.querySelector("#relay-frame");
-const relayCard = document.querySelector("#relay-card");
-const relayBadge = document.querySelector("#relay-badge");
-const relayStart = document.querySelector("#relay-start");
-const relayStatus = document.querySelector("#relay-status");
 const desktopStage = document.querySelector("#desktop-stage");
 const form = document.querySelector("#connect");
 const codeField = document.querySelector("#code");
@@ -45,16 +40,15 @@ const networkMetrics = document.querySelector("#network-metrics");
 const showConnectionInfo = document.querySelector("#show-connection-info");
 const status = document.querySelector("#status");
 const lanFileControls = document.querySelector("#lan-file-controls");
-const accountHosted = document.querySelector('meta[name="p2premote-account"]')?.content === "1";
 const viewerRevision = document.currentScript?.dataset.revision ?? "";
-const serviceHosted = accountHosted || typeof lanAccessProof === "function";
+const serviceHosted = typeof lanAccessProof === "function";
 const connectionApproval = document.querySelector('meta[name="p2premote-lan-approval"]')?.content === "trust";
 if (connectionApproval) {
     codeField.required = false;
     codeField.hidden = true;
     for (const label of codeField.labels) label.hidden = true;
     start.textContent = "连接或接管";
-} else if (serviceHosted && !accountHosted) {
+} else if (serviceHosted) {
     codeField.minLength = 6;
     codeField.maxLength = 64;
 }
@@ -101,16 +95,8 @@ let codeRetry;
 
 function signal(session, type, fields = {}) {
     if (session.socket.readyState !== WebSocket.OPEN) return;
-    if (accountHosted && type === "disconnect_peer") {
-        session.socket.send(JSON.stringify({type: "stop"}));
-        return;
-    }
-    if (session.relayID) {
-        sendRelaySignal(session, session.relayID, type, fields);
-        return;
-    }
     const frame = {type, user_id: viewer, remote_user_id: host, transmission_id: host, ...fields};
-    session.socket.send(JSON.stringify(accountHosted ? {type: "minirtc", payload: JSON.stringify(frame)} : frame));
+    session.socket.send(JSON.stringify(frame));
 }
 
 function sendInput(kind, value = 0, x = 0, y = 0) {
@@ -135,7 +121,7 @@ function resetDesktopInput() {
     sendInput(input.reset);
 }
 
-function stop(session, reason, retryingCode = false) {
+function stop(session, reason) {
     if (!session || active !== session) return;
     resetDesktopInput();
     session.fileClipboard?.close();
@@ -146,11 +132,6 @@ function stop(session, reason, retryingCode = false) {
     session.code = "";
     session.save = undefined;
     active = undefined;
-    clearTimeout(session.relay?.timeout);
-    cancelRelayFrameRequest(session.relay);
-    session.relay?.peer?.close();
-    clearRelayFrame();
-    relayCard.hidden = relayStatus.hidden = true;
     clearTimeout(session.timeout);
     clearTimeout(session.mediaPending?.timer);
     clearInterval(session.heartbeat);
@@ -179,12 +160,11 @@ function stop(session, reason, retryingCode = false) {
     form.hidden = false;
     if (start) start.disabled = false;
     status.textContent = reason;
-    if (accountHosted && !retryingCode) window.dispatchEvent(new Event("web-device-ended"));
 }
 
 function promptForConnectionCode(session, reason) {
-    codeRetry = {device: session.device, save: session.save ?? session.saveOnCodeRetry};
-    stop(session, reason, true);
+    codeRetry = true;
+    stop(session, reason);
     retryCodeDialog.querySelector("#retry-code-reason").textContent = reason;
     retryCodeError.hidden = true;
     retryCodeDialog.showModal();
@@ -194,7 +174,6 @@ function dismissCodeRetry() {
     codeRetry = undefined;
     newCodeField.value = "";
     retryCodeDialog.close();
-    if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
 }
 
 const maxLanFile = 32 * 1024 * 1024;
@@ -573,108 +552,6 @@ function receiveControl(session, buffer) {
     receiveMediaSettings(session, buffer);
 }
 
-function sendRelayMessage(session, type, payload = "") {
-    if (active === session && session.socket.readyState === WebSocket.OPEN) {
-        session.socket.send(JSON.stringify({type, payload}));
-    }
-}
-
-function sendRelaySignal(session, id, type, fields) {
-    const payload = JSON.stringify({type, ...fields});
-    sendRelayMessage(session, "relay_signal", id + "\n" + payload);
-}
-
-function renderRelayStatus(session, message) {
-    const show = Boolean(session?.canRelay && session.mediaStarted);
-    relayCard.hidden = !show;
-    if (!show) {
-        relayStatus.hidden = true;
-        return;
-    }
-    if (session.relay) {
-        relayStart.disabled = true;
-        relayStart.dataset.state = "busy";
-        relayStart.textContent = "正在切换…";
-        relayBadge.dataset.state = "switching";
-        relayBadge.textContent = session.relay.mode === "relay" ? "切换中转" : "切回直连";
-    } else if (session.usingRelay) {
-        relayStart.disabled = false;
-        relayStart.dataset.state = "active";
-        relayStart.textContent = "停止中转";
-        relayBadge.dataset.state = "relay";
-        relayBadge.textContent = "中转中";
-    } else {
-        relayStart.disabled = false;
-        relayStart.dataset.state = "idle";
-        relayStart.textContent = "启动中转";
-        relayBadge.dataset.state = "direct";
-        relayBadge.textContent = "直连";
-    }
-    relayStatus.hidden = !message;
-    if (message !== undefined) relayStatus.textContent = message;
-}
-
-function clearRelayFrame() {
-    relayFrame.hidden = true;
-    relayFrame.width = relayFrame.height = 0;
-}
-
-function cancelRelayFrameRequest(relay) {
-    const request = relay?.display?.frameRequest;
-    if (request !== undefined) desktop.cancelVideoFrameCallback(request);
-}
-
-function abortRelay(session, tellHost, reason, stage) {
-    const relay = session.relay;
-    if (!relay) return;
-    session.relay = undefined;
-    if (tellHost && relay.id) sendRelayMessage(session, "relay_cancel", stage ? relay.id + "\n" + stage : relay.id);
-    clearTimeout(relay.timeout);
-    cancelRelayFrameRequest(relay);
-    relay.peer?.close();
-    if (relay.previousPathLost) {
-        stop(session, relay.previousPathLost);
-        return;
-    }
-    const fallback = relay.mode === "direct"
-        ? "直连建立失败，继续使用 TURN 中转。"
-        : "中转建立失败，继续使用当前连接。";
-    if (relay.display) {
-        const previous = relay.display.previous;
-        desktop.srcObject = previous;
-        clearRelayFrame();
-        desktop.play().catch(() => {
-            if (active !== session || session.relay || desktop.srcObject !== previous) return;
-            desktop.controls = true;
-            setQualityPanelOpen(true);
-            renderRelayStatus(session, "旧链路仍在连接。请点画面上的播放按钮继续。");
-        });
-    }
-    renderRelayStatus(session, reason ?? fallback);
-}
-
-function primaryPathLost(session, reason) {
-    // After the commit request, the host can close the old peer before its
-    // acknowledgement crosses the signaling connection.
-    if (session.relay?.committing) {
-        session.relay.previousPathLost = reason;
-    } else {
-        stop(session, reason);
-    }
-}
-
-function candidatePathKind(stats) {
-    const reports = [...stats.values()];
-    const video = reports.find(report => report.type === "inbound-rtp" && report.kind === "video");
-    const transport = stats.get(video?.transportId) ?? reports.find(report => report.selectedCandidatePairId);
-    const pair = stats.get(transport?.selectedCandidatePairId);
-    const local = stats.get(pair?.localCandidateId)?.candidateType;
-    const remote = stats.get(pair?.remoteCandidateId)?.candidateType;
-    if (local === "relay" || remote === "relay") return "relay";
-    if (local && remote) return "direct";
-    return "";
-}
-
 function syncDesktopAudio(session) {
     const track = session.audioTrack;
     soundCard.hidden = !session.mediaStarted || session.viewOnly || !track || track.readyState === "ended";
@@ -713,145 +590,6 @@ desktopSound.addEventListener("change", () => {
     syncDesktopAudio(active);
 });
 
-function previewRelayVideo(session, relay) {
-    relayFrame.width = desktop.videoWidth;
-    relayFrame.height = desktop.videoHeight;
-    if (desktop.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && relayFrame.width && relayFrame.height) {
-        relayFrame.getContext("2d")?.drawImage(desktop, 0, 0);
-        relayFrame.hidden = false;
-    }
-
-    const display = relay.display = {previous: desktop.srcObject};
-    desktop.srcObject = new MediaStream([relay.videoTrack]);
-    display.frameRequest = desktop.requestVideoFrameCallback?.(() => {
-        display.frameRequest = undefined;
-        display.presented = true;
-    });
-    desktop.play().catch(() => {
-        if (active === session && session.relay === relay && !relay.committing) {
-            abortRelay(session, true, undefined, "video-playback");
-        }
-    });
-}
-
-async function maybeCommitRelay(session) {
-    const relay = session.relay;
-    if (!relay || relay.committing || !relay.videoTrack || relay.control?.readyState !== "open") return;
-
-    const stats = await relay.peer.getStats();
-    if (active !== session || session.relay !== relay ||
-        relay.videoTrack.readyState !== "live" || relay.control.readyState !== "open") return;
-    const video = [...stats.values()].find(report => report.type === "inbound-rtp" && report.kind === "video");
-    if (candidatePathKind(stats) !== relay.mode) return;
-    if (!((video?.framesReceived ?? video?.packetsReceived) > 0)) {
-        relay.waitReason = video?.packetsReceived > 0 ? "video-incomplete-frame" : "video-no-packets";
-        return;
-    }
-    if (!relay.display) {
-        previewRelayVideo(session, relay);
-        return;
-    }
-    const ready = desktop.requestVideoFrameCallback ? relay.display.presented
-        : desktop.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
-    if (!ready) {
-        relay.waitReason = video.framesDecoded === 0 ? "video-await-decode" : "video-await-display";
-        return;
-    }
-
-    relay.committing = true;
-    renderRelayStatus(session, relay.mode === "relay" ? "中转链路已就绪，正在切换…" : "直连链路已就绪，正在切换…");
-    clearTimeout(relay.timeout);
-    relay.timeout = setTimeout(() => { if (session.relay === relay) abortRelay(session, false); }, 6000);
-    resetDesktopInput();
-    sendRelayMessage(session, "relay_commit", relay.id);
-}
-
-function prepareRelay(session, id, payload, mode) {
-    const relay = session.relay;
-    if (!relay || relay.id || relay.mode !== mode || !/^[A-Za-z0-9_-]{22}$/.test(id)) return;
-    relay.id = id;
-    try {
-        relay.peer = new RTCPeerConnection({
-            iceServers: JSON.parse(payload),
-            iceTransportPolicy: mode === "relay" ? "relay" : "all",
-        });
-        relay.remoteCandidates = [];
-        relay.peer.onicecandidate = ({candidate}) => {
-            if (candidate?.candidate && active === session && (session.relay === relay || session.relayID === id)) {
-                sendRelaySignal(session, id, "new_candidate_mid", {
-                    candidate: candidate.candidate, mid: candidate.sdpMid, ufrag: candidate.usernameFragment,
-                });
-            }
-        };
-        relay.peer.onconnectionstatechange = () => {
-            if (active !== session || relay.peer.connectionState !== "failed") return;
-            if (session.relay === relay) abortRelay(session, true, undefined, "ice-failed");
-            else if (session.peer === relay.peer) {
-                primaryPathLost(session, session.usingRelay ? "中转连接已断开。" : "WebRTC 连接已断开。");
-            }
-        };
-        relay.peer.ontrack = ({track}) => {
-            if (track.kind === "video" && session.relay === relay) relay.videoTrack = track;
-            if (track.kind === "audio" && active === session) {
-                if (session.relay === relay) relay.audioTrack = track;
-                else if (session.peer === relay.peer) {
-                    session.audioTrack = track;
-                    syncDesktopAudio(session);
-                }
-            }
-        };
-        relay.peer.ondatachannel = ({channel}) => {
-            if (session.relay === relay) {
-                if (channel.label === "plugin") relay.plugin = channel;
-                if (channel.label === "ping-pong" && !relay.control) {
-                    relay.control = channel;
-                    channel.binaryType = "arraybuffer";
-                    channel.addEventListener("close", () => {
-                        if (session.relay === relay) abortRelay(session, true, undefined, "control-closed");
-                    });
-                }
-            } else if (session.peer === relay.peer && channel.label === "plugin") {
-                bindClipboard(session, channel);
-            }
-        };
-        sendRelaySignal(session, id, "join_transmission");
-    } catch {
-        abortRelay(session, true, undefined, "prepare");
-    }
-}
-
-function applyRelay(session, id) {
-    const relay = session.relay;
-    if (!relay || relay.id !== id || !relay.committing) return;
-    const oldPeer = session.peer;
-    const switchedToRelay = relay.mode === "relay";
-    clearTimeout(relay.timeout);
-    session.relay = undefined;
-    session.relayID = id;
-    session.peer = relay.peer;
-    session.control = relay.control;
-    resetDesktopInput();
-    session.remoteCandidates = relay.remoteCandidates;
-    session.usingRelay = switchedToRelay;
-    session.statsSample = undefined;
-    clearTimeout(session.mediaPending?.timer);
-    session.mediaPending = undefined;
-    session.fileClipboard?.close();
-    session.fileClipboard = undefined;
-    session.clipboard?.close();
-    session.clipboard = undefined;
-    if (relay.plugin) bindClipboard(session, relay.plugin);
-    bindControl(session, relay.control, relay.peer);
-    session.audioTrack = relay.audioTrack;
-    syncDesktopAudio(session);
-    sendMediaCapabilities(session);
-    sendInput(input.cursorReady);
-
-    clearRelayFrame();
-    oldPeer.close();
-    renderRelayStatus(session, switchedToRelay ? "已切换至 TURN 中转。" : "已停止中转，切换为直连。");
-}
-
 function startDesktop(session) {
     if (active !== session || !desktopStage.hidden || session?.control?.readyState !== "open" || !desktop.videoWidth) return;
     clearTimeout(session.timeout);
@@ -875,16 +613,8 @@ function startDesktop(session) {
         qualityStatus.textContent = "仅观看";
     }
     sessionTools.hidden = false;
-    renderRelayStatus(session);
     status.textContent = "";
     if (serviceHosted) sendInput(input.cursorReady);
-    if (accountHosted) {
-        if (session.save) window.dispatchEvent(new CustomEvent("web-device-saved", { detail: {
-            number: session.device, code: session.code, ...session.save,
-        }}));
-        session.code = "";
-        session.save = undefined;
-    }
 }
 
 function reportDelta(current, previous, field) {
@@ -929,7 +659,7 @@ function updateConnectionInfo(session, stats) {
         pathLabel = "中转";
     } else if (localType && remoteType) {
         pathState = "direct";
-        pathLabel = accountHosted ? "P2P 直连" : "局域网";
+        pathLabel = "局域网 / Tailscale";
     }
 
     const previous = session.statsSample;
@@ -974,15 +704,6 @@ async function refreshStats(session) {
             if (!session.statsSample || performance.now() - session.statsSample.now >= 950) {
                 updateConnectionInfo(session, stats);
             }
-            if (session.relay) {
-                await maybeCommitRelay(session);
-            } else if (session.canRelay) {
-                const pathKind = candidatePathKind(stats);
-                if (pathKind && (pathKind === "relay") !== Boolean(session.usingRelay)) {
-                    session.usingRelay = pathKind === "relay";
-                    renderRelayStatus(session, session.usingRelay ? "当前已使用 TURN 中转。" : "");
-                }
-            }
         }
     } catch {
         // Statistics can be temporarily unavailable during ICE path changes.
@@ -1019,67 +740,6 @@ async function receiveRtcSignal(transport, message, answer, onStep) {
 async function receiveSignal(session, message) {
     if (active !== session) return;
     switch (message.type) {
-    case "relay_available":
-        if (accountHosted && session.accepted && !session.viewOnly) {
-            session.canRelay = true;
-            renderRelayStatus(session);
-        }
-        break;
-    case "relay_prepare":
-    case "relay_direct_prepare": {
-        const split = message.payload.indexOf("\n");
-        if (split > 0) {
-            prepareRelay(session, message.payload.slice(0, split), message.payload.slice(split + 1),
-                message.type === "relay_prepare" ? "relay" : "direct");
-        }
-        break;
-    }
-    case "relay_signal": {
-        const split = message.payload.indexOf("\n");
-        if (split < 0) break;
-        const id = message.payload.slice(0, split);
-        const pending = session.relay?.id === id ? session.relay : undefined;
-        const target = pending ?? (session.relayID === id ? session : undefined);
-        if (!target) break;
-        let stage = "signal-decode";
-        try {
-            await receiveRtcSignal(target, JSON.parse(message.payload.slice(split + 1)),
-                sdp => sendRelaySignal(session, id, "answer", {sdp}), step => { stage = step; });
-        } catch (error) {
-            if (!pending) throw error;
-            if (session.relay === pending) abortRelay(session, true, undefined, stage);
-        }
-        break;
-    }
-    case "relay_failed":
-        if (session.relay && (!message.payload || session.relay.id === message.payload)) abortRelay(session, false);
-        break;
-    case "relay_commit":
-        applyRelay(session, message.payload);
-        break;
-    case "machine_challenge": {
-        if (!accountHosted || session.proofSent || !/^[A-Za-z0-9_-]{43}$/.test(message.payload)) {
-            throw new Error("无效的公网认证挑战。");
-        }
-        const encoder = new TextEncoder();
-        const key = await crypto.subtle.importKey("raw", encoder.encode(session.code), {name: "HMAC", hash: "SHA-256"}, false, ["sign"]);
-        const data = encoder.encode(`p2premote:machine-access:v1\n${session.device}\n${message.payload}`);
-        const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
-        if (active !== session) return;
-        const proof = btoa(String.fromCharCode(...mac)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-        session.proofSent = true;
-        session.socket.send(JSON.stringify({type: "machine_proof", payload: `${message.payload}\n${proof}`}));
-        break;
-    }
-    case "machine_ice":
-        if (!accountHosted || !session.proofSent || session.authorizedIce) throw new Error("无效的公网中继配置。");
-        session.peer.setConfiguration({iceServers: JSON.parse(message.payload)});
-        session.authorizedIce = true;
-        break;
-    case "minirtc":
-        if (!accountHosted || !session.accepted) throw new Error("媒体会话尚未授权。");
-        if (!session.relayID) await receiveSignal(session, JSON.parse(message.payload));
-        break;
     case "challenge": {
         if (connectionApproval || !serviceHosted || !session.code || message.version !== 1) throw new Error("无效的局域网认证挑战。");
         const proof = lanAccessProof(session.code, message.nonce, message.code_takeover === true);
@@ -1096,10 +756,6 @@ async function receiveSignal(session, message) {
         session.browserProofSent = true;
         break;
     case "waiting":
-        if (accountHosted && session.authorizedIce) {
-            status.textContent = "已通过设备授权，正在建立连接…";
-            break;
-        }
         if (!connectionApproval || session.waitingForApproval || !/^\d{6}$/.test(message.payload)) {
             throw new Error("无效的局域网配对回复。");
         }
@@ -1111,16 +767,15 @@ async function receiveSignal(session, message) {
         session.timeout = setTimeout(() => stop(session, "等待被控端确认超时。"), 35000);
         break;
     case "accepted":
-        if (!(accountHosted ? session.authorizedIce && !session.accepted
-            : connectionApproval ? session.waitingForApproval || session.browserProofSent
+        if (!(connectionApproval ? session.waitingForApproval || session.browserProofSent
             : session.hostProof && message.hmac === session.hostProof) ||
-            !(message.payload === "control" || (accountHosted && message.payload === "view"))) {
+            message.payload !== "control") {
             throw new Error("无法确认被控端授权。");
         }
         session.waitingForApproval = false;
         session.accepted = true;
         session.viewOnly = message.payload === "view";
-        if (lanFileControls && !accountHosted && !session.viewOnly && location.protocol === "https:" &&
+        if (lanFileControls && !session.viewOnly && location.protocol === "https:" &&
             typeof message.file_token === "string" && /^[a-f0-9]{64}$/.test(message.file_token)) {
             session.fileToken = message.file_token;
             lanFileControls.hidden = false;
@@ -1128,15 +783,13 @@ async function receiveSignal(session, message) {
         session.hostProof = "";
         status.textContent = "正在连接被控端…";
         clearTimeout(session.timeout);
-        session.timeout = setTimeout(() => stop(session, accountHosted ? "公网媒体连接超时。" : "连接超时，请确认两台机器在同一局域网。"), 25000);
+        session.timeout = setTimeout(() => stop(session, "连接超时，请检查局域网或 Tailscale 连接。"), 25000);
         signal(session, "join_transmission");
         break;
     case "error":
-        if (!session.accepted && (accountHosted
-            ? !session.authorizedIce && message.payload === "机器号或验证码不正确，或设备暂不可连接"
-            : serviceHosted && !connectionApproval &&
-                ["被控码错误", "连接验证码错误", "连接码错误", "本机连接码已过期"].includes(message.payload))) {
-            const reason = !accountHosted && message.payload === "被控码错误" ? "连接码不正确。" : message.payload;
+        if (!session.accepted && serviceHosted && !connectionApproval &&
+                ["被控码错误", "连接验证码错误", "连接码错误", "本机连接码已过期"].includes(message.payload)) {
+            const reason = message.payload === "被控码错误" ? "连接码不正确。" : message.payload;
             promptForConnectionCode(session, reason);
             break;
         }
@@ -1192,10 +845,10 @@ function bindControl(session, channel, peer) {
         if (!session.viewOnly) sendMediaCapabilities(session);
         startDesktop(session);
     };
-    channel.onclose = () => { if (current()) primaryPathLost(session, "键鼠通道已关闭。"); };
+    channel.onclose = () => { if (current()) stop(session, "键鼠通道已关闭。"); };
 }
 
-async function connectDesktop({ device, code, save, saveOnCodeRetry }) {
+async function connectDesktop({ code }) {
     if (active || codeRetry || start?.disabled) return;
     if (start) start.disabled = true;
     status.textContent = "正在验证连接…";
@@ -1204,23 +857,20 @@ async function connectDesktop({ device, code, save, saveOnCodeRetry }) {
     try {
         peer = new RTCPeerConnection({ iceServers: [] });
         socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") +
-            location.host + (accountHosted ? "/signal/web" : "/signal"));
+            location.host + "/signal");
     } catch {
         peer?.close();
         if (start) start.disabled = false;
         status.textContent = "浏览器无法建立远控连接。";
-        if (accountHosted) window.dispatchEvent(new Event("web-device-ended"));
         return;
     }
-    const session = { peer, socket, device, code, save, saveOnCodeRetry, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
+    const session = { peer, socket, code, browserIdentity, remoteCandidates: [], sequence: 0, mediaSequence: 0 };
     active = session;
     delete qualityStatus.dataset.tone;
     qualityStatus.textContent = "探测画质能力…";
     if (codeField) codeField.value = "";
-    session.timeout = setTimeout(() => stop(session, accountHosted ? "公网连接超时。" : "连接超时，请确认两台机器在同一局域网。"), 25000);
-    if (accountHosted) {
-        socket.onopen = () => socket.send(JSON.stringify({type: "join_machine_browser", payload: device}));
-    } else if (connectionApproval) {
+    session.timeout = setTimeout(() => stop(session, "连接超时，请检查局域网或 Tailscale 连接。"), 25000);
+    if (connectionApproval) {
         socket.onopen = () => signal(session, "request_control",
             browserIdentity ? { browser_key: browserIdentity.publicKey } : {});
     } else if (!serviceHosted) {
@@ -1241,9 +891,8 @@ async function connectDesktop({ device, code, save, saveOnCodeRetry }) {
         });
     };
     peer.onconnectionstatechange = () => {
-        // A public offer can receive relay candidates after the initial ICE check.
-        if (session.peer === peer && peer.connectionState === "failed" && (!accountHosted || session.mediaStarted)) {
-            primaryPathLost(session, "WebRTC 连接失败。");
+        if (session.peer === peer && peer.connectionState === "failed" && (!session.mediaStarted)) {
+            stop(session, "WebRTC 连接失败。");
         }
     };
     peer.ondatachannel = ({ channel }) => {
@@ -1273,18 +922,17 @@ async function connectDesktop({ device, code, save, saveOnCodeRetry }) {
 retryCodeDialog.addEventListener("submit", event => {
     event.preventDefault();
     if (!codeRetry) return;
-    const code = accountHosted ? newCodeField.value : newCodeField.value.trim();
-    if (!(accountHosted ? /^[!-~]{8,64}$/ : /^[!-~]{6,64}$/).test(code)) {
-        retryCodeError.textContent = accountHosted ? "请输入 8 至 64 位连接码。" : "请输入 6 至 64 位连接码。";
+    const code = newCodeField.value.trim();
+    if (!(/^[!-~]{6,64}$/).test(code)) {
+        retryCodeError.textContent = "请输入 6 至 64 位连接码。";
         retryCodeError.hidden = false;
         newCodeField.focus();
         return;
     }
-    const retry = codeRetry;
     codeRetry = undefined;
     newCodeField.value = "";
     retryCodeDialog.close();
-    connectDesktop({...retry, code});
+    connectDesktop({code});
 });
 newCodeField.addEventListener("input", () => { retryCodeError.hidden = true; });
 retryCodeDialog.addEventListener("cancel", event => {
@@ -1293,9 +941,7 @@ retryCodeDialog.addEventListener("cancel", event => {
 });
 document.querySelector("#cancel-retry-code").addEventListener("click", dismissCodeRetry);
 
-if (accountHosted) {
-    window.addEventListener("web-device-connect", event => connectDesktop(event.detail));
-} else {
+{
     form.addEventListener("submit", event => {
         event.preventDefault();
         const code = codeField.value.trim();
@@ -1310,7 +956,6 @@ if (accountHosted) {
 desktop.addEventListener("playing", () => {
     if (desktop.controls) {
         desktop.controls = false;
-        if (active?.mediaStarted) renderRelayStatus(active);
     }
     startDesktop(active);
 });
@@ -1337,23 +982,6 @@ sessionTools.addEventListener("keydown", event => {
         event.preventDefault();
         closeQualityPanel();
     }
-});
-relayStart.addEventListener("click", () => {
-    const session = active;
-    if (!session?.canRelay || !session.mediaStarted || session.relay) return;
-    const mode = session.usingRelay ? "direct" : "relay";
-    const timeoutMs = mode === "relay" ? 18_000 : 12_000;
-    session.relay = {
-        mode,
-        committing: false,
-        timeout: setTimeout(() => {
-            if (active === session) abortRelay(session, true, undefined, session.relay?.waitReason ?? "timeout");
-        }, timeoutMs),
-    };
-    renderRelayStatus(session, mode === "relay"
-        ? "正在建立中转，当前连接继续使用…"
-        : "正在切回直连，当前中转保持运行…");
-    sendRelayMessage(session, mode === "relay" ? "relay_start" : "relay_stop", viewerRevision);
 });
 qualityMode.addEventListener("click", event => {
     const button = event.target.closest(".preset-btn");

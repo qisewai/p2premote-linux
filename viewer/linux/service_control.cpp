@@ -91,37 +91,20 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
     info.hardware_encoding = marker && hardware_encoding.isFile() && !hardware_encoding.isSymLink() &&
         hardware_encoding.ownerId() == 0 && !(hardware_encoding.permissions() & (QFile::WriteGroup | QFile::WriteOther));
     info.enabled = unit->enabled;
-    info.cloud_installed = unit->installed;
     info.running = active;
 
     QString lan_state;
-    QString cloud_state;
     const auto fields = unit->status.split(u' ');
-    const bool machine = fields.contains(QStringLiteral("machine=1"));
-    if (fields.size() >= 3 && fields[0] == QStringLiteral("p2premote") &&
-        fields[1].startsWith(QStringLiteral("lan=")) && fields[2].startsWith(QStringLiteral("cloud="))) {
+    if (fields.size() >= 2 && fields[0] == QStringLiteral("p2premote") && fields[1].startsWith(QStringLiteral("lan="))) {
         const auto lan_parts = fields[1].mid(4).split(u':');
         if (lan_parts.size() == 2) {
             lan_state = lan_parts[0];
             const auto port = lan_parts[1].toUInt();
             if (port >= 1 && port <= 65535) info.lan_port = static_cast<std::uint16_t>(port);
         }
-        const auto cloud_value = fields[2].mid(6);
-        const auto sep = cloud_value.indexOf(u':');
-        if (sep >= 0) {
-            cloud_state = cloud_value.left(sep);
-            const auto device = cloud_value.mid(sep + 1);
-            if (device != QStringLiteral("-")) {
-                if (machine) info.machine_number = device;
-                else info.device_id = device;
-            }
-        }
     }
 
     info.lan_enabled = active && !lan_state.isEmpty() && lan_state != QStringLiteral("off");
-    const bool remote_enabled = active && !cloud_state.isEmpty() && cloud_state != QStringLiteral("off");
-    info.machine_enabled = machine && remote_enabled;
-    info.cloud_enabled = !machine && remote_enabled;
 
     if (unit->state == QStringLiteral("activating")) {
         info.lan_status = QStringLiteral("被控服务正在启动");
@@ -149,37 +132,7 @@ std::optional<HostServiceInfo> HostServiceAdapter::query() {
         if (info.lan_status.isEmpty()) info.lan_status = QStringLiteral("同网段设备可以发现并连接本机");
     }
 
-    if (remote_enabled) {
-        if (cloud_state == QStringLiteral("waiting")) {
-            info.status = machine ? QStringLiteral("已上线，等待机器号连接") : QStringLiteral("已上线，等待同账号设备连接");
-            info.state = P2P_WAITING;
-            info.cloud_online = true;
-        } else if (cloud_state == QStringLiteral("viewing")) {
-            info.status = QStringLiteral("同账号设备正在查看本机画面");
-            info.state = P2P_STREAMING;
-            info.cloud_online = true;
-        } else if (cloud_state == QStringLiteral("streaming")) {
-            info.status = QStringLiteral("同账号设备正在远程控制本机");
-            info.state = P2P_STREAMING;
-            info.desktop_control = info.cloud_online = true;
-        } else if (const auto desktop_status = describeDesktopStatus(cloud_state); !desktop_status.isEmpty()) {
-            info.status = desktop_status;
-            info.state = P2P_NEGOTIATING;
-            info.cloud_online = true;
-        } else if (cloud_state == QStringLiteral("negotiating")) {
-            info.status = QStringLiteral("正在建立云端远程会话");
-            info.state = P2P_NEGOTIATING;
-            info.cloud_online = true;
-        } else if (cloud_state == QStringLiteral("removed")) {
-            info.status = QStringLiteral("设备已从账号移除，请重新添加本机");
-        } else if (cloud_state == QStringLiteral("credentials")) {
-            info.status = QStringLiteral("后台登录失效，请关闭并重新启用云端接收");
-        } else if (cloud_state == QStringLiteral("standby")) {
-            info.status = QStringLiteral("已休眠，等待前台软件启动");
-        } else {
-            info.status = QStringLiteral("正在连接云端服务器…");
-        }
-    } else if (unit->state == QStringLiteral("failed")) {
+    if (unit->state == QStringLiteral("failed")) {
         info.status = QStringLiteral("被控服务启动失败");
     }
     return info;
@@ -245,13 +198,6 @@ void manageService(QObject* owner, const QString& command, const QByteArray& pay
 
 namespace {
 
-QByteArray cloudCredentials(const HostServiceConfig& config) {
-    const QJsonObject data{{"server", config.server}, {"user", config.user},
-        {"password", QString::fromStdWString(config.password)}, {"installationId", config.installation_id},
-        {"deviceId", config.device_id}, {"relayOnly", config.relay_only}};
-    return QJsonDocument(data).toJson(QJsonDocument::Compact);
-}
-
 } // namespace
 
 void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool enabled,
@@ -261,10 +207,6 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
     switch (update) {
     case HostConfigUpdate::install:
         command = enabled ? QStringLiteral("--install-host-service") : QStringLiteral("--uninstall-host-service");
-        if (enabled && !config.server.isEmpty() && !config.user.isEmpty() && !config.password.empty() &&
-            !config.installation_id.isEmpty() && !config.device_id.isEmpty()) {
-            payload = cloudCredentials(config);
-        }
         if (enabled && !AppSettings::portForwardEnabled()) payload.prepend("port-forward=disabled\n");
         break;
     case HostConfigUpdate::port_forward:
@@ -280,21 +222,9 @@ void HostServiceAdapter::configure(QObject* owner, HostConfigUpdate update, bool
                 QByteArray::number(config.connection_code_expires_at) + '\n';
         }
         break;
-    case HostConfigUpdate::cloud:
-        command = enabled ? QStringLiteral("--enable-cloud-service") : QStringLiteral("--disable-cloud-service");
-        if (enabled) payload = cloudCredentials(config);
-        break;
     case HostConfigUpdate::connection_code:
         command = QStringLiteral("--set-connection-code");
         payload = config.connection_code.toUtf8() + '\n' + QByteArray::number(config.connection_code_expires_at) + '\n';
-        break;
-    case HostConfigUpdate::machine:
-        command = enabled ? QStringLiteral("--enable-machine-service") : QStringLiteral("--disable-machine-service");
-        if (enabled) {
-            payload = QJsonDocument(QJsonObject{{"server", config.machine_server},
-                {"accessCode", config.connection_code}, {"codeExpiresAt", config.connection_code_expires_at},
-                {"relayOnly", config.machine_relay_only}}).toJson(QJsonDocument::Compact);
-        }
         break;
     case HostConfigUpdate::monitor:
     case HostConfigUpdate::upgrade:

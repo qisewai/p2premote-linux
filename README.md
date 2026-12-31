@@ -1,43 +1,21 @@
 # P2P Remote
 
-当前实现覆盖[设计文档](windows-remote-desktop-design.md)中的实验 A，并提供实验 B 的 WebRTC 依赖验证和单机双进程串流。`core` 负责采集、渲染、WebRTC 会话和统计，`host` 和 `viewer` 提供 Win32 操作界面。
+P2P Remote 通过局域网或 Tailscale 访问被控设备，无需 P2P Remote 账号。设备发现、连接码验证和远程控制均由两端直接完成。跨网络使用时，请先将两端加入可互访的 Tailscale 网络。
 
-## 一体化客户端与公网信令服务
+| 入口 | 地址 |
+| --- | --- |
+| Windows / Linux 客户端 | 被控端局域网或 Tailscale IPv4，默认端口 27887 |
+| 网页主控 | 被控端 HTTPS 地址，默认端口 27890 |
 
-`p2premote_qt.exe` 可以作为主控和被控端。客户端默认服务地址为 `https://111.170.34.243:8443`，也可填写自己的服务地址。原生和网页主控登录账号后，都可以用机器号和连接码跨网连接，并在「我的设备」保存常用设备。
-
-武汉入口使用应用内配置的服务器公钥校验 HTTPS 和 WSS。续签时沿用服务端公钥和签发 CA，更换公钥或 CA 时需要重新构建并更新客户端。
-
-Windows 客户端开启「允许远程控制本机」后，应用运行期间也可在锁屏界面接收和控制。退出或强制结束客户端会断开入站会话，被控服务进入休眠。关闭被控总开关会卸载服务。移动或更新客户端后，若「本机」提示「更新被控服务」，点击更新可保留现有通道和凭据。
-
-### 公网机器号连接
-
-1. 在 Windows 或 Linux 被控端的「本机」开启「允许远程控制本机」，打开「公网接收设置」，填写服务地址并开启接收。被控服务使用设备密钥取得九位机器号。
-2. 局域网和公网共用「本机连接码」。临时连接码有效期为 24 小时，到期后被控服务自动生成新码并在「本机」显示。也可以选择固定连接码。已建立的远控会话可继续使用。
-3. 主控在原生客户端登录同一信令服务的账号，或在浏览器打开该服务的 HTTPS 根地址并登录。填写被控端的机器号和连接码即可连接。
-4. 勾选「连接成功后保存到我的设备」，下次在「我的设备」选择该设备即可连接。被控端更新连接码后，用新码连接并重新保存。
-
-新版 Windows 被控服务和信令服务器支持同时接入一名主控和最多三名观看者。已有控制会话时，后续通过账号和连接码验证的公网网页或原生客户端会自动进入「仅观看」。观看者只能接收画面，可以随时单独断开。控制会话结束时，本轮观看也随之结束。
-
-在公网控制会话中，网页和新版 Windows 客户端都可从「控制中心 → 画质」启动或停止 TURN 中转。新通道显示画面并准备好键鼠后才替换原通道。切换失败时继续使用原通道。原生切换需要两端和信令服务支持。
-
-网页和 Qt 客户端手动设置视频码率上限，默认 14 Mbps。可选择原画 30 Mbps、超清 14 Mbps、高清 8 Mbps 或自定义 2–30 Mbps。旧版自动档升级后使用 14 Mbps。
-
-连接码由被控端核验。信令服务转发本次连接的挑战和证明，并在验码成功后发放 TURN 凭据。保存或关闭公网接收配置会更新本机被控服务，当前入站会话会断开。
-
-「我的设备」由客户端用登录密码派生密钥后自动解锁。同一账号可在原生客户端和浏览器间同步机器号、备注和连接码。设备列表使用 AES-256-GCM 加密，服务器保存密文和版本号。已有旧地址簿的用户可在原生客户端选择「导入旧地址簿」，输入原地址簿密码后迁移记录。武汉入口的私有 CA 随原生客户端分发，浏览器需要信任对应 CA 才能打开公网入口。
-
-登录会话从签发或上次续期起有效 24 小时。客户端在线时自动续期，服务端对每个会话最多每 30 分钟写入一次新期限。信令服务将令牌摘要和会话信息保存在现有数据库中，重启后恢复仍有效的会话。首次从仅在内存中保存会话的旧版升级时，需要重新登录一次。信令重启仍可能中断正在进行的远控连接。
-
-Windows 和 Linux 勾选「记住密码并自动登录」后，会在登录失效时使用系统凭据存储重新登录。遇到临时网络或服务故障会退避重试，密码错误时停止。主动退出会暂停自动登录。网页在同一标签页使用安全 Cookie 和标签页内的设备列表解锁密钥恢复登录，断网后会重试。网页不保存账号密码，会话到期或标签页丢失解锁密钥时需要重新输入密码。
+客户端安装包从 [GitHub Releases](https://github.com/qisewai/p2premote-linux/releases/latest) 下载。旧版公网机器号、账号通讯录和公网网页入口已停用。已有直连收藏和本机连接码继续使用。
 
 ### 局域网设备
 
-在被控端的「本机」页开启远程控制，服务会在本地持久保存设备 ID。公网接收在线时，局域网显示和搜索使用同一个公网机器号。公网离线时，切回由设备 ID 派生的九位局域网号，重连后自动恢复统一。主控可以在「局域网直连」选择设备、搜索号码或输入地址，使用「本机连接码」连接。两端均可离线使用，原生端口默认为 27887。
+在被控端的「本机」页开启远程控制，服务在本地持久保存设备 ID，并据此生成九位局域网号。主控端打开「局域网 / Tailscale 直连」，选择同网段设备、搜索号码或手动输入地址，使用被控端显示的连接码连接。
 
-两端已接入 Tailscale 且允许相互访问时，在「局域网直连」手动输入被控端的 Tailscale IPv4 地址，例如 `100.64.0.1:27887`。Windows 被控端识别 Tailscale Tunnel 并检查对端路由，Linux 被控端识别默认的 `tailscale0` 点对点网卡。Tailscale 不转发局域网发现广播，连接仍需通过被控端验证。
+两端已接入 Tailscale 且允许相互访问时，在「局域网 / Tailscale 直连」手动输入被控端的 Tailscale IPv4 地址，例如 `100.64.0.1:27887`。Windows 被控端识别 Tailscale Tunnel 并检查对端路由，Linux 被控端识别默认的 `tailscale0` 点对点网卡。Tailscale 不转发局域网发现广播，连接仍需通过被控端验证。
 
-勾选「连接成功后收藏设备」，即可在左侧「局域网收藏」再次连接、编辑备注与连接码或删除。记住连接码时，凭据保存在本机系统凭据库。重新发现同一设备时按当前地址连接，跨网段时可用上次成功的地址。升级时优先沿用已有的有效格式局域网码，原来单独保存的公网码可能需要更新。
+勾选「连接成功后收藏设备」，即可在左侧「直连收藏」再次连接、编辑备注与连接码或删除。记住连接码时，凭据保存在本机系统凭据库。重新发现同一设备时按当前地址连接，跨网段时可用上次成功的地址。
 
 手动发起连接时，通过验码的主控可以接管当前会话，原主控会收到断开提示。自动重连只可恢复空闲会话。
 
@@ -52,7 +30,7 @@ Serve 只向 tailnet 提供服务，转发到本机回环地址上的 HTTPS 监�
 
 在网页输入同一个本机连接码即可连接或接管。网页和原生主控共用一个入站会话名额，画面和键鼠通过加密的 WebRTC 传输。
 
-网页远控连接成功后会尝试播放被控端的系统声音。浏览器要求手动播放时，打开「控制中心 → 被控端声音」即可收听，也可用同一开关静音。公网会话切换直连或 TURN 中转时会保留声音开关的状态。仅观看会话继续只接收画面。
+网页远控连接成功后会尝试播放被控端的系统声音。浏览器要求手动播放时，打开「控制中心 → 被控端声音」即可收听，也可用同一开关静音。
 
 ### 局域网网页文件传输（Windows）
 
@@ -74,7 +52,7 @@ Serve 只向 tailnet 提供服务，转发到本机回环地址上的 HTTPS 监�
 
 设备详情提供「文件传输」和「端口转发」快捷入口。文件传输在打开时连接设备。端口转发可以先配置监听地址和目标地址，点击「启动转发」后才连接。两种工具等待连接时都会显示动画和当前阶段。工具窗口和远控标签页共用设备连接，可以按任意顺序打开。关闭远控标签页后，已打开的工具和正在监听的端口转发规则可以继续使用；最后一个窗口关闭且转发规则清空后，客户端释放连接。当前独立打开工具仍使用现有远控协议，可能产生音视频流量。
 
-两端支持时，原生客户端的「文件传输」在局域网直连中通过加密 TCP 收发文件。公网连接和未协商到此功能的对端沿用 MiniRTC 数据通道。文件传输仍可在窗口中浏览原有目录，传输协议由会话自动选择。
+两端支持时，原生客户端的「文件传输」在局域网直连中通过加密 TCP 收发文件。未协商到此功能的对端沿用 MiniRTC 数据通道。文件传输仍可在窗口中浏览原有目录，传输协议由会话自动选择。
 
 两端安装内置 `clipboard-sync` 插件后，已授权的远控会话支持双向复制粘贴文本。连接时会先同步主控端现有的文本，随后同步两端新复制的文本，每条最多 60 KiB。可将程序旁 `plugins/clipboard-sync/plugin.json` 的 `enabled` 改为 `false`，下次连接时关闭同步。插件接口见 [Lua 插件设计](lua-plugin-design.md)。
 
@@ -91,48 +69,8 @@ Qt 主控的「输入」菜单提供快捷键、文本模板和键盘状态同�
 
 选择 720p 时，MiniRTC 主控端对收到的画面做轻量亮度边缘增强，让放大的文字更易辨认。源桌面缩小时损失的细节取决于原始字号和画面尺寸。
 
-公网会话和 TURN 中继都支持本地光标。用新版客户端连接并接管键鼠后，主控端本地绘制光标位置，被控端同步光标形状。窗口底部显示当前的光标模式。
 
 Viewer 的「连接状态」浮层默认位于画面右下角，显示会话时长、连接类型、呈现帧率、分辨率、上下行带宽、RTT、视频丢包率和帧等待。MiniRTC 的「原包丢包」约每秒结算一次，给序号缺口至少 100 ms 等待乱序原包。重传和纠错另有恢复统计。没有可结算的原包时显示「—」。Win32 工具栏的「浮层」复选框可切换显示。
-
-断开后可导出 CSV，查看 ICE 统计中双方的公网映射候选、UDP 直连探测请求和回应的采样峰值。CSV 不包含候选地址。
-
-排查公网直连时，两台电脑都用诊断包里的 `Start-ICE-Diagnostics.cmd` 启动客户端，再连接一次并保持约 20 秒。脚本会在程序旁创建 `ice-logs`。每次建连最多记录首分钟的 ICE 候选地址、端口、路径选择和逐对探测收发计数。主控端日志为 `viewer-ice-*.log`，被控端为 `host-ice-*.log`。请私下分享日志中的网络地址。从源码构建时，可将 `tools/Start-ICE-Diagnostics.cmd` 复制到 `p2premote_qt.exe` 旁使用，也可运行 `p2premote_qt.exe --ice-trace "日志目录"`。
-
-日志中的 `event=ice_connection`、`event=peer_connection` 和 `event=selected_pair` 记录 ICE 状态、整体连接状态和选路变化的时间。两端可用 `p2premote_qt.exe --stun stun:103.236.93.69:23969 --stun-only --ice-trace ice-logs` 对照仅直连模式。该模式用于诊断，连接失败时会直接显示错误。日常启动会保留服务配置的 TURN 兜底。
-
-两端都用 `p2premote_qt.exe --relay-only` 启动并连线，可强制通过信令服务提供的 TURN 中继。
-
-账号、设备和公网机器号保存在服务端的数据库文件中。服务使用 HTTPS/WSS。WebRTC 按 ICE 候选建立连接，可直连时优先直连，也可通过同一服务的 TURN 转发加密视频与键鼠数据。Viewer 面板显示「直连」或「TURN 中继」。
-
-### 部署 Go 服务
-
-Linux x64 服务器使用打包的 `p2premote-service-linux-amd64`。从源码构建可运行 `go -C signaling build -o /tmp/p2premote-service .`。下面以 HTTPS 8443 端口为例，将证书和域名换成自己的，`PUBLIC_IPV4` 填服务器对外可达的 IPv4 地址。
-
-```sh
-chmod +x ./p2premote-service-linux-amd64
-PUBLIC_IPV4='203.0.113.10'
-./p2premote-service-linux-amd64 \
-  -bind 0.0.0.0 -port 8443 -managed-db ./accounts.db \
-  -tls-cert /path/to/fullchain.pem -tls-key /path/to/privkey.pem \
-  -turn-ip "$PUBLIC_IPV4" -turn-port 3478 -relay-min 40000 -relay-max 40199
-```
-
-服务器需要开放 TCP 8443、TCP/UDP 3478 和 UDP 40000–40199。云服务器在使用公网 IPv4 映射时，这些端口都要能到达服务进程。Windows 客户端的服务地址填写证书对应的域名，如 `https://remote.example.com:8443`。数据库 `accounts.db` 应保存在持久磁盘上。
-
-NAT 可以为 HTTPS 分配不同的公网 TCP 端口，客户端服务地址填写公网端口。STUN/TURN 的内网监听端口与公网端口不同时，例如公网 `43032` 转发到内网 `40001`，使用 `-turn-port 40001 -turn-public-port 43032`，TCP 和 UDP 使用相同的映射。中继端口零散或需要改写时，使用 `-relay-port-map 59590:40002,57728:40003` 逐个配置公网到内网的 UDP 映射。该参数替代 `-relay-min` 和 `-relay-max`。从每个中继端口主动发出的 UDP 数据包也需要以对应的公网端口为源端口。
-
-使用 Nginx 提供标准 HTTPS 443 时，可给同一个 Go 服务增加 `-proxy-socket /run/p2premote-web/nginx.sock -proxy-gid <Nginx 的组 ID>`。让 Nginx 通过该 Unix socket 转发网页、`/api/v2` 以及 `/signal/machine`、`/signal/web` 的 WebSocket，保留原始 Host，并将 `X-P2PRemote-Client-IP` 覆盖为 Nginx 看到的客户端地址。客户端填写 `https://remote.example.com`。限制 socket 目录和组权限，并为 STUN/TURN 保留各自的监听端口。
-
-### 本机运行
-
-在 Windows 解压目录中运行以下命令，然后启动同目录的 `p2premote_qt.exe`，服务地址填写 `http://127.0.0.1:8788`。
-
-```powershell
-.\p2premote_signaling.exe -bind 127.0.0.1 -port 8788 -managed-db .\accounts.db -turn-ip 127.0.0.1
-```
-
-本机模式的信令只监听回环地址。需要测试旧账号连接时加上 `-legacy-local-accounts`。Windows WebRTC 使用网卡地址发起 TURN 连接。单机测试中继时，将 `-turn-bind` 和 `-turn-ip` 都设为本机同一个局域网 IPv4，转发目标仍限于该地址。跨机器测试使用 HTTPS 部署方式。
 
 ## 构建与运行
 
@@ -305,49 +243,6 @@ ctest --test-dir out/build/windows-x64-qt -R '^idle_scroll_test$' -V
 
 持续滚动的回归测试可运行 `out\build\windows-x64-qt\idle_scroll_test.exe --continuous`。它以 1080p、60 fps 和 8 Mbps 视频预算在本机传输滚动的文字与图像，预热后记录 8 秒。输出中的 `max_submit_gap_ms` 是发送端最长提交间隔，`max_update_gap_ms` 是主控端取得的相邻解码画面之间的最长间隔。该测试要求至少取得 440 帧且最长更新间隔小于 100 ms，同时比对两端的 RTP 码率统计。若发送机自身未能按时提交，会单独报告计时无效。
 
-## 公网连接测试
-
-在被控机启动仅监听回环地址的认证信令，再通过 HTTPS 隧道把 `/signal` 提供给两端。公网客户端使用相同的 `wss://域名/signal` 地址和各自的角色密钥。Host 仍需确认每次控制请求。
-
-服务器的密钥文件包含 `hostToken` 和 `viewerToken`，分别填写独立随机生成的 32 字节 Base64URL 值，无需填充。运行 `p2premote_signaling.exe -bind 127.0.0.1 -port 18890 -internet-keys signaling-keys.json`，让隧道指向 `http://127.0.0.1:18890`。临时测试可以使用 Cloudflare Quick Tunnel 或 localhost.run，临时域名以启动时输出为准。[Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) · [localhost.run HTTP Tunnels](https://localhost.run/docs/http-tunnels)
-
-两端分别准备自己的客户端配置。例如 Host 文件可以这样写：
-
-```json
-{
-  "signalUrl": "wss://your-tunnel.example/signal",
-  "accessToken": "<hostToken>",
-  "iceTransportPolicy": "all",
-  "iceServers": [
-    { "urls": ["stun:stun.cloudflare.com:3478"] },
-    {
-      "urls": ["turn:your-turn.example:3478?transport=udp"],
-      "username": "<TURN username>",
-      "credential": "<TURN credential>"
-    }
-  ]
-}
-```
-
-用实际地址与凭据替换示例。Viewer 的 `accessToken` 使用 `viewerToken`。准备好文件后，在被控机运行 `p2premote_host.exe --share --internet host.json`，在主控机运行 `p2premote_viewer.exe --internet viewer.json`。
-
-公网信令仅交换连接信息。WebRTC 使用 STUN 尝试通过 NAT 直连，在配置了可用 TURN 时可以回退到中继。只打算测试 STUN 时可删除示例中的 TURN 项。配置有效的 TURN 后，可把两端的策略改为 `relay`，强制中继以对比体验。通过状态栏和 CSV 的 `ice_path`、`ice_rtt_ms` 检查实际传输路线和往返时间。客户端文件中的访问密钥和 TURN 凭据只发给对应角色。[WebRTC TURN](https://webrtc.org/getting-started/turn-server)
-
-### 公网点对点模式
-
-两端保留各自的 `signalUrl` 和 `accessToken`，将 `iceTransportPolicy` 设为 `"all"`，`iceServers` 只配置 STUN。例如：
-
-```json
-{
-  "iceTransportPolicy": "all",
-  "iceServers": [
-    { "urls": ["stun:stun.cloudflare.com:3478"] }
-  ]
-}
-```
-
-两端通过 ICE 检查能互通的地址。画面和键鼠使用选中的点对点通道，连接失败时界面会报超时。要实测 NAT 打洞，把 Viewer 切到另一个网络再发起连接，例如手机热点。状态栏的「NAT 直连」表示选中了包含 NAT 候选的直连路径。「主机候选直连」在同一局域网测试时通常表示走的是局域网。[ICE 连接检查](https://www.rfc-editor.org/rfc/rfc8445.html) · [Cloudflare STUN 服务](https://developers.cloudflare.com/realtime/turn/)
-
 ### 独立 UDP 打洞测试
 
 `p2premote_nat_probe.exe` 可以在两台 Windows 电脑上单独运行。它默认用同一个 IPv4 UDP 套接字访问西安 STUN `103.236.93.69:23969` 和原节点 `179.253.242.112:3478`，列出各节点看到的公网映射，再用同一个套接字进行双向直连探测。测试只依赖 STUN 和两台电脑之间的 UDP。
@@ -407,29 +302,9 @@ out\minirtc-probe\p2premote_minirtc_probe.exe host wss://127.0.0.1:47000/signal 
 
 浏览器测试版优先使用 DXGI 以被控屏原始尺寸采集，并复用 Windows H.264 编码器选择和软件回退。DXGI 桌面静止时按画质菜单所选帧率的一半提交最近一帧。在顶部「控制中心」可切换码率上限和 30／60 帧，菜单以被控端确认的设置为准。默认码率上限为 14 Mbps。浏览器测试版协商 H.264 SDR 4:2:0，真彩和 HDR 显示为不可用。
 
-### 账号模式使用 MiniRTC
-
-使用 x64 Visual Studio 开发终端构建库和正式客户端。将完整安装目录复制到两台电脑，并保持相对路径。
-
-```powershell
-powershell -ExecutionPolicy Bypass -File third_party/minirtc/Build-Windows.ps1 -OutputDirectory out/minirtc -DependenciesDirectory out/minirtc-deps
-cmake --preset windows-x64-qt -DP2PREMOTE_MINIRTC_DIR=out/minirtc
-cmake --build --preset windows-x64-qt-release
-```
-
-公网信令使用当前 `signaling` 源码构建，沿用现有数据库、HTTPS 和 TURN 配置。升级服务后，两端客户端都需要更新，再用机器号和连接码建立公网会话。两端使用 MiniRTC 尝试直连和 TURN 中继。可用 `-stun-urls stun:103.236.93.69:23969` 指定西安 STUN。
-
-从设备列表发起连接后，状态区显示 `H264 (MiniRTC)` 和实际选中的路径。诊断模式 `--ice-trace <目录>` 会把 MiniRTC 的候选对和握手记录写到该目录的 `minirtc.log`。
-
-MiniRTC 主控端直接上传解码后的 NV12 两个平面，由 D3D11 执行 BT.709 转色。使用该路径时状态区显示「GPU 转换」。显卡无法初始化 NV12 纹理或着色器时，客户端使用原有的 CPU 转色路径。
-
-用 `p2premote_qt.exe --latency-trace <目录>` 启动两端，正常断开后会写出延迟 CSV。按输入序号对齐移动、左键和滚轮事件。被控端按帧号记录采集及提交，主控端按本机帧标识对齐 `minirtc_frame_assembled`、`minirtc_decoder_complete`、`minirtc_frame_queued` 与 `frame_present_begin`、`frame_present_submitted`。这些时间戳适合计算各自主机内的耗时。跨机输入时间需对齐时钟，端到端回显也可用变色测试图在主控端计时。
-
-`minirtc_send_queue_interval` 统计该报告周期内成功发送的普通视频 RTP 包。`id` 为样本数，`aux` 为累计队列等待微秒数，`flags` 为第 95 百分位的毫秒分桶。最高桶包含 100 ms 及以上。`frame_present_called` 和 `frame_present_submitted` 分别记录 DXGI `Present` 调用前和返回时的时间，与面板实际显示分开测量。
-
 ### Qt 6 客户端
 
-Qt Widgets 客户端使用 `p2premote_core.dll` 的 [C ABI](core/include/p2premote/core_api.h) 访问账号、会话、D3D11 视频和 Lua 插件。两者在 Windows x64 上分别使用动态与静态 MSVC 运行库。Qt 界面通过 Windows 等待句柄驱动采集和呈现。
+Qt Widgets 客户端使用 `p2premote_core.dll` 的 [C ABI](core/include/p2premote/core_api.h) 访问会话、D3D11 视频和 Lua 插件。两者在 Windows x64 上分别使用动态与静态 MSVC 运行库。Qt 界面通过 Windows 等待句柄驱动采集和呈现。
 
 在 x64 Visual Studio 开发终端中设置 `VCPKG_ROOT`，指向已完成 `bootstrap-vcpkg.bat` 的 vcpkg 仓库。用 `& "$env:VCPKG_ROOT/vcpkg.exe" install openssl:x64-windows-static --classic` 安装 OpenSSL。也可通过 `OPENSSL_ROOT_DIR` 指定已安装的 OpenSSL 3 静态库。以下预设通过 vcpkg 的 `qt-ui` 特性安装 Qt 6，再构建和安装 Qt 客户端。当前验证使用 Qt 6.11.3 和 vcpkg 提交 `277978ad2eddc3b05ecf288dcd33071968cd2f79`。
 
@@ -457,9 +332,8 @@ cmake --build --preset windows-x64-qt-release --parallel
 ctest --preset windows-x64-qt-release
 ```
 
-在安装目录运行 `p2premote_qt.exe`。选择「记住密码并自动登录」后，成功登录的凭据按服务地址写入 Windows 凭据管理器。下次启动时，客户端用上次成功登录的服务地址和已保存的凭据自动登录。主动「退出账号」会暂停自动登录，重新手动登录并保存凭据后恢复。主窗口关闭可收起到系统托盘，托盘菜单可停止接收或退出程序。远控时 F11 切换全屏，鼠标移到窗口顶边可打开工具栏。鼠标移入远程画面即可接管键鼠。移出画面或按 F12 释放，移出后重新进入或点击画面可再次接管。
 
-启用系统服务时，安装程序会把被控端组件和加密的账号配置部署到 `Program Files\P2PRemoteHost`。旧版系统服务需要先卸载，再从新版客户端启用并重新绑定。后台服务在已授权会话连接时按需启动控制台用户的插件代理。文件传输在锁屏时继续，文本剪贴板、文件剪贴板和键盘状态同步暂停到解锁，注销会中止用户态插件操作。原生 TCP 端口转发在已授权控制的后台服务和普通接收会话中均可用，主控端可指定监听 IP 和端口，并将连接转发至被控端可访问的目标 IP 和 TCP 端口。两端支持 IPv4 和 IPv6。监听端口填 0 时自动分配，监听地址填 `0.0.0.0` 或 `::` 时覆盖相应地址族的所有接口。
+启用系统服务时，安装程序会把被控端组件和加密的本机配置部署到 `Program Files\P2PRemoteHost`。后台服务在已授权会话连接时按需启动控制台用户的插件代理。文件传输在锁屏时继续，文本剪贴板、文件剪贴板和键盘状态同步暂停到解锁，注销会中止用户态插件操作。原生 TCP 端口转发在已授权控制的后台服务和普通接收会话中均可用，主控端可指定监听 IP 和端口，并将连接转发至被控端可访问的目标 IP 和 TCP 端口。两端支持 IPv4 和 IPv6。监听端口填 0 时自动分配，监听地址填 `0.0.0.0` 或 `::` 时覆盖相应地址族的所有接口。
 
 远控画面获得键鼠焦点时，主控端暂时使用直接键盘输入。按 F12、切换标签页或离开画面会恢复原输入法。
 
@@ -485,11 +359,11 @@ Windows 构建从同一批程序、运行库和插件生成 EXE 安装包及便�
 
 ### Linux 客户端
 
-Linux x86-64 主控端与 Windows 共享 Qt 主窗口、设置、会话标签和控制中心。可在「局域网直连」中选择发现的被控端，或输入地址和端口，按上述设备信任流程连接。登录账号后可在「我的设备」中连接在线设备。鼠标移入远程画面即可接管键鼠，F11 切换全屏，F12 释放键鼠。支持播放远端声音和从当前会话发送麦克风声音。
+Linux x86-64 与 Windows 共用直连界面。鼠标移入远程画面即可接管键鼠，F11 切换全屏，F12 释放键鼠。
 
-两端使用相同的 Lua 脚本和插件协议。Linux 支持文本剪贴板、文件剪贴板、文件传输窗口、原生 TCP 端口转发、快捷宏、键盘锁定状态、手动码率、连接状态和会话秒表。账号和局域网凭据使用桌面的 Secret Service 密钥环，已保存的账号可在客户端启动时自动登录。
+两端使用相同的 Lua 脚本和插件协议。Linux 支持文本剪贴板、文件剪贴板、文件传输窗口、原生 TCP 端口转发、快捷宏、键盘锁定状态、手动码率、连接状态和会话秒表。直连凭据使用桌面的 Secret Service 密钥环。
 
-Linux 系统被控服务在 Xorg 和 Wayland DRM/KMS 下均支持局域网及云端文件传输、双向文本和文件剪贴板、键盘状态同步与端口转发。桌面辅助进程以当前登录用户身份为每条已授权会话运行独立插件。Wayland 由桌面合成器通过 XWayland 提供剪贴板访问。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏时文件传输继续，剪贴板和键盘状态同步暂停，解锁后恢复。注销或切换用户会关闭原用户的插件并中止正在进行的文件传输。
+Linux 系统被控服务在 Xorg 和 Wayland DRM/KMS 下均支持局域网及 Tailscale文件传输、双向文本和文件剪贴板、键盘状态同步与端口转发。桌面辅助进程以当前登录用户身份为每条已授权会话运行独立插件。Wayland 由桌面合成器通过 XWayland 提供剪贴板访问。安装新版后，重新打开 Linux 客户端或重新登录桌面即可启动辅助进程。锁屏时文件传输继续，剪贴板和键盘状态同步暂停，解锁后恢复。注销或切换用户会关闭原用户的插件并中止正在进行的文件传输。
 
 Linux 文件管理器和 Windows 资源管理器可以双向复制粘贴文件或文件夹。两侧均通过虚拟文件在粘贴时按需读取内容：Linux 接收时通过用户态 FUSE3 挂载只读虚拟目录（需要 `/dev/fuse` 与 `fusermount3`），复制时不提前下载文件内容，也不占用本地临时目录空间。
 
@@ -505,21 +379,17 @@ KMS 已在 Intel UHD 630 和 GNOME 上验证，提供画面和键鼠。屏幕方
 
 通过命令行启动 KMS 被控时，超过 30 fps 会优先使用 H.264 硬件编码。启用硬件编码后，程序先探测可访问的 DRM render 节点上的 VA-API 编码器（Intel、AMD），再尝试 FFmpeg 提供的 NVIDIA NVENC。两者都不可用或编码失败时回退到 OpenH264。支持 NV12 转换的 KMS 图形路径直接传输 NV12，旧主控需要合成硬件光标时仍可接收画面。
 
-使用系统被控服务时，可在「本机」开启「优先使用硬件编码」。该开关默认关闭，对下一次局域网或云端被控连接生效。软硬件能力不足时会使用软件编码。
+使用系统被控服务时，可在「本机」开启「优先使用硬件编码」。该开关默认关闭，对下一次局域网或 Tailscale被控连接生效。软硬件能力不足时会使用软件编码。
 
 命令行的 `--backend=auto` 也使用上述桌面检测。普通用户启动 Wayland 前台被控时，自动选择 Portal 并按桌面权限提示进行共享。`p2premote_linux_host --backend=auto --probe` 可用于查看后端和启动条件，探测不会请求屏幕共享权限。只构建主控可设置 `-DP2PREMOTE_BUILD_LINUX_HOST=OFF`。只编译 Wayland Portal 后端可设置 `-DP2PREMOTE_LINUX_HOST_X11=OFF -DP2PREMOTE_LINUX_HOST_WAYLAND=ON -DP2PREMOTE_LINUX_HOST_KMS=OFF -DP2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=OFF`。
 
-在 Linux 客户端的「本机」选择「开启独立桌面」，启动后会显示该桌面的临时连接码。同网段设备可在「局域网直连」中发现独立桌面。独立桌面提供单屏 1920×1080 画面与键鼠。KDE Wayland 会话优先使用独立 Plasma 桌面。X11 依次检测支持内建会话管理的 Ubuntu GNOME、UKUI 和 XFCE，使用第一个可用的桌面。麒麟 V10 SP1 可使用已安装的 UKUI 会话。应用在独立桌面内打开，两个桌面可访问该用户的文件。断开主控后会话保留，关闭独立桌面或退出客户端会结束会话。
-
-登录账号后，在独立桌面卡片点击「启用云端接收」。同一账号的主控可从「我的设备」连接「计算机名 · 独立桌面」，支持公网直连和 TURN 中继。每次只接受一个主控连接。关闭云端接收或退出账号会结束云端连接，仍可用局域网地址和验证码连接正在运行的独立桌面。关闭独立桌面后，已绑定的设备显示为离线。可在「我的设备」移除绑定，再次启用云端接收时可重新绑定。
+在 Linux 客户端的「本机」选择「开启独立桌面」，启动后会显示该桌面的临时连接码。同网段设备可在「局域网 / Tailscale 直连」中发现独立桌面。独立桌面提供单屏 1920×1080 画面与键鼠。KDE Wayland 会话优先使用独立 Plasma 桌面。X11 依次检测支持内建会话管理的 Ubuntu GNOME、UKUI 和 XFCE，使用第一个可用的桌面。麒麟 V10 SP1 可使用已安装的 UKUI 会话。应用在独立桌面内打开，两个桌面可访问该用户的文件。断开主控后会话保留，关闭独立桌面或退出客户端会结束会话。
 
 也可以使用普通用户运行 `p2premote_linux_host --backend=x11-virtual --port 27889 --code <连接验证码>`。可用 `--virtual-desktop=ubuntu`、`--virtual-desktop=ukui` 或 `--virtual-desktop=xfce` 明确选择桌面。独立桌面需要 Xvfb、`dbus-run-session`、XTEST 库和相应的 X11 桌面会话。以 Ubuntu 为例，XTEST 的运行和构建依赖分别为 `libxcb-xtest0` 和 `libxcb-xtest0-dev`。可用 `--backend=x11-virtual --probe` 检查运行条件。
 
 KDE 独立桌面运行单独的 KWin Wayland 合成器，使用独立的 D-Bus、PipeWire 和键鼠连接。本机显示器继续使用原来的会话，锁屏后仍可连接已经开启的独立桌面。运行需要 Plasma 6 的 `kwin_wayland` 和 `plasmashell`、D-Bus、PipeWire、WirePlumber 0.5 或更新版本。系统提供 `kwin_wayland_wrapper` 和 Xwayland 时，独立会话也可以运行 X11 应用。可用 `--backend=wayland-virtual --probe` 检查启动依赖，或使用 `--backend=virtual --virtual-desktop=plasma` 显式选择 Plasma。编译需要 Wayland 客户端开发库、`wayland-scanner`、libei 和 PipeWire 开发库，可用 `-DP2PREMOTE_LINUX_HOST_VIRTUAL_WAYLAND=ON` 要求编入该后端。
 
 接管 KDE 独立桌面时，支持本地光标的主控直接绘制鼠标位置，被控端同步光标形状和热点。仅查看和视频光标模式在视频里保留远端光标。
-
-Qt 客户端使用 [核心 C ABI](core/include/p2premote/core_api.h) 的 UTF-8 登录、设备列表、设备标识、移除设备和会话接口，以及类型化渲染目标和通用事件轮询。Windows 的原生高频呈现仍由事件通知驱动。客户端、服务和核心库须使用相同的 ABI 版本。
 
 构建需要 GCC、CMake、Ninja、Xmake、Qt 6.8 或更新版本（Widgets、Network、WebSockets）、OpenSSL、libyuv、Lua 5.4、libsecret、PulseAudio 和 FUSE3（`fuse3`）的开发包。MiniRTC 还需要归档解压工具、Meson 1.4 或更新版本、Autotools 和 NASM。
 
@@ -543,23 +413,9 @@ MiniRTC 默认安装到 `~/.local/share/p2premote/minirtc`。自定义路径时�
 
 退出或强制结束客户端会断开远程会话，服务进入休眠。关闭窗口到托盘会保留客户端进程，退出可使用托盘菜单里的「退出程序」。关闭「允许远程控制本机」会停止并移除被控服务。
 
-使用云端被控时，登录账号并点击「添加到云端」。总开关已打开时，添加操作会同时申请启用云端接收。已经绑定的设备可点击「启用云端接收」重试授权。退出账号前会停止本机的云端接收。可通过 `journalctl -u p2premote-host.service` 查看局域网服务日志。
-
-云端服务使用绑定到本机设备的登录会话。用于开机登录的配置保存在 root 专用的 `/etc/p2premote/cloud-host.conf`，关闭云端接收时移除。运行状态和错误可通过 `journalctl -u p2premote-host.service` 查看。
-
-局域网和云端被控都支持转发系统声音。主控端在会话顶部的「声音设置」中勾选「远端扬声器声音」即可收听。被控端采集当前已解锁用户的默认音频输出，支持 PulseAudio 和 PipeWire 的 PulseAudio 兼容服务。登录界面和没有可用音频输出的桌面可继续进行画面与键鼠控制。
+局域网和 Tailscale 被控都支持转发系统声音。主控端在会话顶部的「声音设置」中勾选「远端扬声器声音」即可收听。被控端采集当前已解锁用户的默认音频输出，支持 PulseAudio 和 PipeWire 的 PulseAudio 兼容服务。登录界面和没有可用音频输出的桌面可继续进行画面与键鼠控制。
 
 只需要主控端时使用原有的 `linux-x64-viewer` 预设。WSL 2 的 NAT 网络可能收不到局域网广播，可以手动填写被控端地址，或用 `ip -4 route show default` 查询本机 Windows 网关地址。
-
-### 在公网主控页提供客户端下载
-
-管理员可在信令服务器上运行以下脚本，把指定正式版的 Windows 和 Linux x64 安装包同步到本机。脚本使用 Bash、curl、flock 和 sha256sum，校验两个安装包后才切换版本。
-
-```bash
-bash tools/p2prelease/Sync-ClientDownloads.sh 0.11.1 /opt/p2premote-signaling/downloads
-```
-
-为信令服务设置环境变量 `P2PREMOTE_DOWNLOAD_DIR=/opt/p2premote-signaling/downloads`，让服务账号只读访问该目录并重启服务。登录公网网页后，「我的设备」下方会显示「下载客户端」。`/downloads/windows` 和 `/downloads/linux` 仅接受有效的网页登录会话，支持断点续传。退出登录或会话过期后，重新下载或续传需要再次登录。未配置目录或文件不齐时隐藏入口。以后发版时用新版本号再次运行脚本即可，无需重启服务。
 
 ### Linux 安装包（`.tar.gz` 与 `install.sh`）
 

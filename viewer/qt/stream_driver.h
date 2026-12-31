@@ -16,9 +16,6 @@
 struct LaunchOptions {
     std::wstring ice_trace;
     std::wstring latency_trace;
-    std::string stun;
-    bool stun_only{};
-    bool relay_only{};
 };
 
 class QMessageBox;
@@ -31,22 +28,12 @@ struct LanConnectOptions {
     QString expected_id{};
 };
 
-struct MachineConnectOptions {
-    QString server;
-    QString number;
-    QString code;
-};
-
 class StreamDriver final : public QObject {
     Q_OBJECT
 
 public:
-    StreamDriver(p2p_account* account, bool host, const QString& device, const p2p_render_target_v2& target,
-        const LaunchOptions& options, QObject* parent, bool diagnostics = false);
     StreamDriver(const LanConnectOptions& lan, const p2p_render_target_v2& target,
         const LaunchOptions& options, QWidget* pairing_surface, QObject* parent);
-    StreamDriver(p2p_account* account, const MachineConnectOptions& machine, const p2p_render_target_v2& target,
-        const LaunchOptions& options, QObject* parent);
     ~StreamDriver() override;
 
     p2p_stream* handle() const { return stream_.get(); }

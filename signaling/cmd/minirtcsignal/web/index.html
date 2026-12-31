@@ -10,7 +10,6 @@
 <body>
     <main id="workspace">
         <div id="desktop-stage" tabindex="0" aria-label="被控桌面" hidden>
-            <canvas id="relay-frame" aria-hidden="true" hidden></canvas>
             <video id="desktop" autoplay playsinline muted></video>
             <textarea id="paste-target" tabindex="-1" aria-label="接收粘贴内容" autocomplete="off"
                       autocapitalize="off" spellcheck="false" inputmode="none" hidden></textarea>
@@ -142,20 +141,6 @@
                         </div>
                     </div>
                 </fieldset>
-                <div id="relay-card" class="panel-card relay-card" hidden>
-                    <div class="relay-row">
-                        <div class="relay-meta">
-                            <svg class="card-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <circle cx="8" cy="8" r="5.5"/>
-                                <path d="M2.7 8h10.6M8 2.5a8 8 0 0 1 0 11M8 2.5a8 8 0 0 0 0 11"/>
-                            </svg>
-                            <span class="card-title">TURN 中转</span>
-                            <span id="relay-badge" class="relay-badge" data-state="direct">直连</span>
-                        </div>
-                        <button id="relay-start" class="relay-action" type="button" data-state="idle">启动中转</button>
-                    </div>
-                    <p id="relay-status" class="panel-note" role="status" hidden></p>
-                </div>
                 <div id="sound-card" class="panel-card toggle-card" hidden>
                     <label class="connection-info-option" for="desktop-sound">
                         <span class="toggle-meta">

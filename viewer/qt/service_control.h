@@ -46,26 +46,16 @@ struct HostServiceInfo {
 };
 
 struct HostServiceConfig {
-    QString server;
-    QString user;
-    std::wstring password;
-    QString installation_id;
-    QString device_id;
-    bool relay_only{};
     bool lan_enabled{};
     QString lan_access_code;
     std::uint16_t lan_port{P2P_LAN_DEFAULT_PORT};
     int monitor_index{};
-    QString machine_server;
-    QString machine_code;
-    qint64 machine_code_expires_at{};
     QString connection_code;
     qint64 connection_code_expires_at{};
-    bool machine_relay_only{};
 };
 
 enum class HostConfigUpdate {
-    install, lan, cloud, machine, connection_code, monitor, upgrade, port_forward,
+    install, lan, connection_code, monitor, upgrade, port_forward,
 #if defined(Q_OS_LINUX)
     hardware_encoding,
 #endif

@@ -30,17 +30,6 @@ void runWhile(QTimer& timer, bool running) {
 
 } // namespace
 
-StreamDriver::StreamDriver(p2p_account* account, bool host, const QString& device, const p2p_render_target_v2& target,
-    const LaunchOptions& options, QObject* parent, bool diagnostics) : QObject(parent) {
-    const auto ice_trace = QString::fromStdWString(options.ice_trace).toUtf8();
-    const auto latency_trace = QString::fromStdWString(options.latency_trace).toUtf8();
-    const auto remote = device.toUtf8();
-    const p2p_connection_options_v2 settings{ice_trace.constData(), latency_trace.constData(), options.stun.c_str(),
-        options.stun_only, host, diagnostics};
-    stream_.reset(p2p_stream_create_v2(account, host, remote.constData(), &target, &settings));
-    initTimersAndWaits();
-}
-
 StreamDriver::StreamDriver(const LanConnectOptions& lan, const p2p_render_target_v2& target,
     const LaunchOptions& options, QWidget* pairing_surface, QObject* parent)
     : QObject(parent), pairing_surface_(pairing_surface) {
@@ -92,21 +81,6 @@ void StreamDriver::initTimersAndWaits() {
     });
 #endif
     tick_.start();
-}
-
-StreamDriver::StreamDriver(p2p_account* account, const MachineConnectOptions& machine, const p2p_render_target_v2& target,
-    const LaunchOptions& options, QObject* parent) : QObject(parent) {
-    const auto ice_trace = QString::fromStdWString(options.ice_trace).toUtf8();
-    const auto latency_trace = QString::fromStdWString(options.latency_trace).toUtf8();
-    const auto server = machine.server.toUtf8();
-    const auto number = machine.number.toUtf8();
-    auto code = machine.code.toUtf8();
-    const p2p_machine_options_v1 access{server.constData(), number.constData(), code.constData(), options.relay_only, 0};
-    const p2p_connection_options_v2 settings{ice_trace.constData(), latency_trace.constData(), options.stun.c_str(),
-        options.stun_only, 0, 0};
-    stream_.reset(p2p_stream_create_machine_viewer(account, &target, &access, &settings));
-    SecretStore::eraseTemporary(code);
-    initTimersAndWaits();
 }
 
 StreamDriver::~StreamDriver() {

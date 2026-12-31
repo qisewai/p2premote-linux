@@ -11,6 +11,12 @@
 #include <QTimer>
 
 #include <functional>
+// Read-only identities supplied by the standalone broker test harness.
+struct p2p_account;
+struct p2p_device_v2 { const char *id, *name, *platform, *state; };
+int32_t p2p_account_signed_in(const p2p_account*);
+size_t p2p_account_device_count(const p2p_account*);
+int32_t p2p_account_device_v2(const p2p_account*, size_t, p2p_device_v2*);
 
 class QJsonObject;
 class QLocalSocket;

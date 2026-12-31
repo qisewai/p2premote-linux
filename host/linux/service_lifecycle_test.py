@@ -83,19 +83,24 @@ def exercise(host, gui):
 
     # A failing second step must restore a clean installation.
     Path("/run/fail-start").touch()
-    run("--install-host-service", "port-forward=disabled\n" + cloud, success=False)
+    run("--install-host-service", "port-forward=disabled\n", success=False)
     assert not list(units.iterdir()) and not list(config.iterdir())
     assert not list(Path("/run").glob("*.enabled"))
     Path("/run/fail-start").unlink()
 
-    run("--install-host-service", "port-forward=disabled\n" + cloud)
+    run("--install-host-service", "port-forward=disabled\n")
     assert (config / "port-forward.disabled").exists()
     run("--enable-port-forward")
     assert not (config / "port-forward.disabled").exists()
     run("--disable-port-forward")
     assert (config / "port-forward.disabled").exists()
     assert (config / "host.enabled").exists() and not (config / "host.unattended").exists()
-    before = (config / "cloud-host.conf").read_bytes()
+    legacy = config / "cloud-host.conf"
+    legacy.write_text(cloud)
+    legacy.chmod(0o600)
+    before = legacy.read_bytes()
+    run("--enable-cloud-service", cloud, success=False)
+    run("--enable-machine-service", cloud, success=False)
     run("--enable-service", "43888\nfixture-code\n")
     lan = (config / "host.conf").read_bytes()
     # An old unattended preference must not start a listener.
@@ -141,42 +146,25 @@ def exercise(host, gui):
         raise AssertionError(message)
 
     try:
-        wait_for_state(b"cloud=standby:")
+        wait_for_state(b"lan=standby:")
         assert code_file.read_text() == initial_code
         assert_no_login("legacy unattended marker started a network connection")
         client = start_client(gui)
-        with server.accept()[0] as login:
-            assert b"POST /api/v2/login" in login.recv(4096)
-            wait_for_state(b"cloud=login:")
-            client.stdin.close()
-            assert client.wait(timeout=3) == 0
-            wait_for_state(b"cloud=standby:")
-            result = json.dumps(dict(accessToken="A"*43, currentDeviceId=device, iceServers=[])).encode()
-            try:
-                login.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
-                              + str(len(result)).encode() + b"\r\n\r\n" + result)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-        assert_no_login("standby reopened a network connection")
-        client = start_client(gui)
-        with server.accept()[0] as fresh:
-            assert b"POST /api/v2/login" in fresh.recv(4096)
-            deadline = time.monotonic() + 8
-            while code_file.read_text() == initial_code and time.monotonic() < deadline:
-                time.sleep(0.05)
-            code, expiry = code_file.read_text().splitlines()
-            assert len(code) == 16 and code != "fixture-code"
-            assert int(expiry) > expires_at + 23 * 60 * 60
-            assert code_file.stat().st_mode & 0o777 == 0o600
-            expected = f"{expiry} {code}\n".encode()
-            while time.monotonic() < deadline:
-                if select.select([client.stdout], [], [], 0.5)[0] and client.stdout.readline() == expected:
-                    break
-            else:
-                raise AssertionError("running client did not receive the renewed code")
-            # Renewing the code leaves the in-progress cloud login connected.
-            if select.select([fresh], [], [], 0.2)[0]:
-                assert fresh.recv(1, socket.MSG_PEEK), "renewal closed the cloud connection"
+        assert_no_login("legacy credentials triggered a login")
+        deadline = time.monotonic() + 8
+        while code_file.read_text() == initial_code and time.monotonic() < deadline:
+            time.sleep(0.05)
+        code, expiry = code_file.read_text().splitlines()
+        assert len(code) == 16 and code != "fixture-code"
+        assert int(expiry) > expires_at + 23 * 60 * 60
+        assert code_file.stat().st_mode & 0o777 == 0o600
+        expected = f"{expiry} {code}\n".encode()
+        while time.monotonic() < deadline:
+            if select.select([client.stdout], [], [], 0.5)[0] and client.stdout.readline() == expected:
+                break
+        else:
+            raise AssertionError("running client did not receive the renewed code")
+        assert_no_login("renewal triggered a login")
     finally:
         if client is not None and client.poll() is None:
             client.terminate()

@@ -7,7 +7,6 @@
 #include <optional>
 #include <string>
 
-struct p2p_account;
 
 struct CloudConnection {
     QUrl signal_url;
@@ -19,7 +18,6 @@ struct CloudConnection {
     bool stun_only{};
 };
 
-const CloudConnection* cloudConnection(const p2p_account* account);
 void setCoreError(const QString& message);
 QNetworkRequest cloudRequest(const QUrl& url, const QByteArray& token = {});
 bool cloudPeerMatches(const QUrl& url, const QSslCertificate& peer);

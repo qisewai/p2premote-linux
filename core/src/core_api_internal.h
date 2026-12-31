@@ -1,7 +1,7 @@
 #pragma once
 
 #include <p2premote/core_api.h>
-#include "account_api.h"
+#include <p2premote/connection_options.h>
 #include "winrt_apartment.h"
 
 #include <windows.h>
@@ -31,8 +31,6 @@ T& Required(T* value) {
     return *value;
 }
 
-p2premote::ConnectionOptions GetConnection(const p2p_account* account);
-std::wstring GetMachineAccessToken(const p2p_account* account, std::wstring_view machine_signal_url);
 std::wstring FromUtf8(const char* text);
 
 } // namespace p2premote::abi

@@ -239,25 +239,15 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
     const QString general = QStringLiteral("常规");
     const QString appearance = QStringLiteral("外观");
     const QString media = QStringLiteral("远控与媒体");
-    const QString security = QStringLiteral("本机与安全");
-    for (const auto& group : {general, appearance, media, security, extensionsGroup}) ensureNavItem({group});
+    for (const auto& group : {general, appearance, media, extensionsGroup}) ensureNavItem({group});
     extensions_ = ensureNavItem({extensionsGroup});
 
     addPage({general, QStringLiteral("使用与窗口")}, buildWindowPage());
-    addPage({general, QStringLiteral("账号服务")}, buildAccountPage());
     addPage({general, QStringLiteral("软件更新")}, buildUpdatePage());
     addPage({appearance, QStringLiteral("主题与配色")}, buildAppearancePage(false));
     addPage({appearance, QStringLiteral("界面字号")}, buildAppearancePage(true));
     addPage({media, QStringLiteral("画面与画质")}, buildPicturePage());
     addPage({media, QStringLiteral("音频")}, buildAudioPage());
-#if defined(Q_OS_WIN)
-    auto* host_page = makePage(QStringLiteral("被控策略"), pages_);
-    QVBoxLayout* host_layout{};
-    auto* host_card = addPageCard(host_page, &host_layout);
-    auto_receive_ = new QCheckBox(QStringLiteral("登录后自动开启远程接收（本机已添加时）"), host_card);
-    host_layout->addWidget(auto_receive_);
-    addPage({security, QStringLiteral("被控策略")}, host_page);
-#endif
     const auto plugins = AppSettings::discoverPlugins();
     auto* plugin_list = makePage(extensionsGroup, pages_);
     auto* plugin_list_layout = static_cast<QVBoxLayout*>(plugin_list->widget()->layout());
@@ -333,7 +323,6 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
 
     auto& settings = AppSettings::instance();
     settings.reload();
-    initial_server_ = settings.data().default_server;
     loadAppControls(settings.data());
     filterNavigation({});
 }
@@ -487,20 +476,6 @@ QScrollArea* SettingsDialog::buildWindowPage() {
     auto* card = addPageCard(page, &card_layout);
     close_to_tray_ = new QCheckBox(QStringLiteral("关闭主窗口时最小化到系统托盘"), card);
     card_layout->addWidget(close_to_tray_);
-    return page;
-}
-
-QScrollArea* SettingsDialog::buildAccountPage() {
-    auto* page = makePage(QStringLiteral("账号服务"), pages_);
-    QVBoxLayout* card_layout{};
-    auto* card = addPageCard(page, &card_layout);
-    auto* form = new QFormLayout;
-    form->setHorizontalSpacing(18);
-    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
-    default_server_ = new QLineEdit(card);
-    default_server_->setPlaceholderText(QStringLiteral("https://"));
-    form->addRow(QStringLiteral("默认服务地址"), default_server_);
-    card_layout->addLayout(form);
     return page;
 }
 
@@ -968,8 +943,6 @@ void SettingsDialog::loadAppControls(const AppSettingsData& d) {
     setComboData(font_combo_, d.font_size);
 
     close_to_tray_->setChecked(d.close_to_tray);
-    if (auto_receive_) auto_receive_->setChecked(d.auto_receive_on_login);
-    default_server_->setText(d.default_server);
     if (auto_check_updates_) auto_check_updates_->setChecked(d.auto_check_updates);
     if (auto_download_updates_) auto_download_updates_->setChecked(d.auto_download_updates);
     if (update_mirror_url_) update_mirror_url_->setText(d.update_mirror_url);
@@ -991,8 +964,6 @@ AppSettingsData SettingsDialog::collectAppSettings() const {
     d.accent = accent_combo_->currentData().toString();
     d.font_size = font_combo_->currentData().toInt();
     d.close_to_tray = close_to_tray_->isChecked();
-    if (auto_receive_) d.auto_receive_on_login = auto_receive_->isChecked();
-    d.default_server = default_server_->text().trimmed();
     if (auto_check_updates_) d.auto_check_updates = auto_check_updates_->isChecked();
     if (auto_download_updates_) d.auto_download_updates = auto_download_updates_->isChecked();
     if (update_mirror_url_) d.update_mirror_url = update_mirror_url_->text().trimmed();
@@ -1074,14 +1045,13 @@ bool SettingsDialog::saveAll() {
         }
     }
     const auto next = collectAppSettings();
-    AppSettings::instance().save(next, next.default_server != initial_server_);
+    AppSettings::instance().save(next);
     AppTheme::apply(next);
     return true;
 }
 
 void SettingsDialog::resetAll() {
     AppSettingsData defaults;
-    defaults.default_server = initial_server_;
     loadAppControls(defaults);
     previewAppearance();
     save_hint_->setText(QStringLiteral("已恢复默认值，保存后生效。"));
