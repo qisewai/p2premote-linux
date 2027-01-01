@@ -2,11 +2,12 @@
 
 All notable changes to P2P Remote are documented in this file.
 
-## 0.12.0
+## 0.12.1
 
 - P2P Remote now connects directly over LAN or Tailscale. Hosted accounts, public machine-number connections and public signaling have been removed. For access across networks, join both devices to Tailscale and allow them to reach each other.
 - Find Tailscale and LAN devices in the Windows and Linux sidebar. Double-click a device to connect, then save its connection code for future sessions. The client distinguishes online Tailscale nodes from responding hosts and prefers LAN when both routes are available.
 - Clipboard sync, file sharing and transfers, keyboard sync, shortcuts, overlays and port forwarding are built in. Manage them in Settings. The Windows and Linux clients no longer load Lua plugins.
+- Folder copies now list subdirectories first and files in name order, regardless of the order returned by the filesystem.
 
 ## 0.11.1
 

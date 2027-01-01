@@ -134,13 +134,18 @@ void checkWebUrlFallback(QClipboard& clipboard) {
 
 void checkOutgoing(PluginHost& host, Peer& peer, const QTemporaryDir& temp, QClipboard& clipboard) {
     const auto folder = temp.filePath(QStringLiteral("Folder with spaces"));
-    check(QDir().mkpath(folder + QStringLiteral("/Empty")), "Could not create fixture directory");
+    check(QDir().mkpath(folder), "Could not create fixture directory");
     const auto name = QStringLiteral("样本.txt");
     const auto path = QDir(folder).filePath(name);
     const QByteArray content(65000, 'a');
     QFile file(path);
     check(file.open(QIODevice::WriteOnly) && file.write(content) == content.size(), "Could not write fixture file");
     file.close();
+    // Create entries out of order and use a directory name that sorts after the ASCII file.
+    QFile other(QDir(folder).filePath(QStringLiteral("a.txt")));
+    check(other.open(QIODevice::WriteOnly), "Could not create sibling file");
+    other.close();
+    check(QDir().mkpath(folder + QStringLiteral("/zEmpty")), "Could not create fixture directory");
 
     // GTK-only file copy format with CRLF line endings, plus an additional top-level file.
     auto* mime = new QMimeData;
@@ -149,11 +154,15 @@ void checkOutgoing(PluginHost& host, Peer& peer, const QTemporaryDir& temp, QCli
     clipboard.setMimeData(mime);
     const auto offer = QJsonDocument::fromJson(QByteArray::fromStdString(peer.take("offer"))).object();
     const auto entries = offer.value("files").toArray();
-    check(entries.size() == 4 && entries.at(0).toArray().at(2).toBool(), "Incorrect multi-file offer");
-    check(entries.at(2).toArray().at(0).toString() == QStringLiteral("Folder with spaces\\样本.txt"),
+    check(entries.size() == 5 && entries.at(0).toArray().at(2).toBool(), "Incorrect multi-file offer");
+    check(entries.at(1).toArray().at(0).toString() == QStringLiteral("Folder with spaces\\zEmpty") &&
+        entries.at(1).toArray().at(2).toBool() &&
+        entries.at(2).toArray().at(0).toString() == QStringLiteral("Folder with spaces\\a.txt") &&
+        entries.at(3).toArray().at(0).toString() == QStringLiteral("Folder with spaces\\样本.txt") &&
+        entries.at(4).toArray().at(0).toString() == name,
         "Incorrect Windows manifest path for a Linux directory");
     const auto offer_id = static_cast<quint32>(offer.value("id").toInt());
-    const auto request = encode(quint32{1}, offer_id, quint32{3}, qint64{0}, static_cast<quint32>(content.size()));
+    const auto request = encode(quint32{1}, offer_id, quint32{4}, qint64{0}, static_cast<quint32>(content.size()));
     Peer::receive(host, "read", request.toStdString());
     const auto first = peer.take("data");
     const auto second = peer.take("data");

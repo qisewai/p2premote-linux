@@ -103,12 +103,36 @@ private:
         }
         entries.push_back(Json::array({name, item.size, dir}));
         sources_.push_back(item);
-        if (dir)
-            for (auto& child : std::filesystem::directory_iterator(path)) {
-                if (!Active())
-                    throw std::runtime_error("stopped");
-                Collect(name + "\\" + PathText(child.path().filename()), child.path(), entries, depth + 1);
-            }
+        if (!dir)
+            return;
+
+        // The receiver requests bytes by manifest index. Assign indices in the same
+        // directories-first order on every filesystem, keeping the user's root order.
+        struct Child {
+            std::filesystem::path path;
+            bool directory;
+        };
+        std::vector<Child> children;
+        for (const auto& child : std::filesystem::directory_iterator(path)) {
+            if (!Active())
+                throw std::runtime_error("stopped");
+            const auto type = child.symlink_status().type();
+            if (type != std::filesystem::file_type::regular && type != std::filesystem::file_type::directory)
+                continue;
+            if (children.size() >= max_clipboard_files - sources_.size())
+                throw std::runtime_error("limit");
+            children.push_back({child.path(), type == std::filesystem::file_type::directory});
+        }
+        std::ranges::sort(children, [](const Child& a, const Child& b) {
+            if (a.directory != b.directory)
+                return a.directory;
+            return a.path.native() < b.path.native();
+        });
+        for (const auto& child : children) {
+            if (!Active())
+                throw std::runtime_error("stopped");
+            Collect(name + "\\" + PathText(child.path.filename()), child.path, entries, depth + 1);
+        }
     }
     void Advertise() {
         if (!ready_)
