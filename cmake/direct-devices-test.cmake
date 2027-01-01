@@ -1,0 +1,13 @@
+add_executable(direct_devices_test viewer/qt/direct_devices_test.cpp
+    viewer/qt/direct_devices.cpp viewer/qt/direct_devices.h)
+set_target_properties(direct_devices_test PROPERTIES AUTOMOC ON)
+target_compile_features(direct_devices_test PRIVATE cxx_std_20)
+target_include_directories(direct_devices_test PRIVATE core/include proto/include)
+target_link_libraries(direct_devices_test PRIVATE Qt6::Network)
+if(WIN32)
+    set_target_properties(direct_devices_test PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    target_compile_definitions(direct_devices_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_compile_options(direct_devices_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
+    target_link_libraries(direct_devices_test PRIVATE shell32 ole32)
+endif()
+add_test(NAME direct_devices_test COMMAND direct_devices_test)

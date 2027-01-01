@@ -22,10 +22,8 @@ struct p2p_lan_scanner {
     };
 
     p2p_lan_scanner() {
-        if (!socket.bind(QHostAddress::AnyIPv4, P2P_LAN_DISCOVERY_PORT,
-                QUdpSocket::ShareAddress | QUdpSocket::ReuseAddressHint)) {
-            socket.bind(QHostAddress::AnyIPv4, quint16(0));
-        }
+        // Reserve the well-known port for the host's unicast discovery requests.
+        socket.bind(QHostAddress::AnyIPv4, quint16(0));
         elapsed.start();
         QObject::connect(&socket, &QUdpSocket::readyRead, &timer, [this] { read(); });
         QObject::connect(&timer, &QTimer::timeout, &timer, [this] { probe(); });

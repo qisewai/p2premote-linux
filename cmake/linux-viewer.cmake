@@ -1,4 +1,5 @@
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network WebSockets OpenGLWidgets)
+include(cmake/direct-devices-test.cmake)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LINUX_SECRET REQUIRED IMPORTED_TARGET libsecret-1)
@@ -48,6 +49,8 @@ target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6
 qt6_add_executable(p2premote_linux_viewer
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
+    viewer/qt/direct_devices.cpp
+    viewer/qt/direct_devices.h
     viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp

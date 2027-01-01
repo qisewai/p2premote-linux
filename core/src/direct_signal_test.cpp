@@ -342,6 +342,7 @@ int main() {
     {
         LanDiscoveryScanner scanner(udp_port);
         const auto wait_for_number = [&](std::string_view number) {
+            scanner.Probe();
             for (int i = 0; i < 60; ++i) {
                 Sleep(50);
                 for (const auto& peer : scanner.Snapshot()) {

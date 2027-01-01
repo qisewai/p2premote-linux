@@ -1396,11 +1396,10 @@ void LanDiscoveryScanner::Run(std::stop_token stop, std::uint16_t discovery_port
     sockaddr_in bind_addr{};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    bind_addr.sin_port = htons(discovery_port);
-    if (bind(sock.Get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
-        bind_addr.sin_port = 0;
-        if (bind(sock.Get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) return;
-    }
+    // A shared listener can steal unicast discovery requests from the local host.
+    // Probe from an ephemeral port so that replies always return to this scanner.
+    bind_addr.sin_port = 0;
+    if (bind(sock.Get(), reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) return;
 
     constexpr std::string_view probe_msg = "{\"p2p_lan_discover\":1}";
     ULONGLONG next_auto_probe = 0;

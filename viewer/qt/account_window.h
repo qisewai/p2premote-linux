@@ -1,6 +1,7 @@
 #pragma once
 
 #include "credentials.h"
+#include "direct_devices.h"
 #include "remote_window.h"
 #include "service_control.h"
 #if defined(Q_OS_WIN)
@@ -53,18 +54,6 @@ protected:
 
 private:
 
-    struct SelectedDevice {
-        enum class Kind { none, lan_favorite };
-        Kind kind{Kind::none};
-        QString id;
-        QString name;
-        QString state;    // "online" | "busy" | "offline" | ""
-        QString platform;
-        bool is_self{};
-        bool valid() const { return kind != Kind::none && !id.isEmpty(); }
-        bool isLan() const { return kind == Kind::lan_favorite; }
-    };
-
     QWidget* makeSidebar(QWidget* parent);
     QWidget* makeLocalPage(QWidget* parent);
     QWidget* makeDetailPage(QWidget* parent);
@@ -91,13 +80,13 @@ private:
     qint64 localCodeExpiry() const;
     void readLanFavorites();
     void writeLanFavorites();
-    void refreshLanFavorites();
-    void renderLanFavorites(bool force = false);
+    void refreshLanDevices();
+    void renderDevices(bool force = false);
     void showLocalPage();
-    void selectLanFavorite(const QString& id);
-    void connectLanFavorite(const QString& id, DeviceAction action);
+    void selectDevice(const QString& id);
+    void connectDevice(const QString& id, DeviceAction action);
     void startLanConnection(const LanConnectOptions& target, const QString& name, DeviceAction action,
-        bool save, bool remember_code, bool existing_favorite);
+        bool save, bool remember_code, bool existing_favorite, QString node = {});
     void editSelectedDevice();
     void editLanFavorite();
     void openLanConnectDialog();
@@ -148,29 +137,20 @@ private:
     QString loaded_server_;
     bool quitting_{};
     bool viewing_local_{true};
-    SelectedDevice selected_;
+    DirectDevice selected_;
 
     // Left sidebar
     QPushButton* local_nav_btn_{};
-    QListWidget* lan_favorites_list_{};
-    struct LanFavorite {
-        QString name, address;
-        std::uint16_t port{};
-        qint64 last_connected{};
-    };
-    struct LanDiscovery {
-        QString address, number;
-        std::uint16_t port{};
-        bool busy{};
-        bool operator==(const LanDiscovery&) const = default;
-    };
-    QMap<QString, LanFavorite> lan_favorites_;
-    QMap<QString, LanDiscovery> lan_locations_;
-    std::shared_ptr<p2p_lan_scanner> lan_favorite_scanner_;
-    QTimer lan_favorites_refresh_;
+    QListWidget* devices_list_{};
+    QMap<QString, DirectFavorite> lan_favorites_;
+    DirectDevices lan_locations_, devices_;
+    TailnetDiscovery tailnet_;
+    bool tailnet_visible_{};
+    QFrame* remove_device_sep_{};
+    std::shared_ptr<p2p_lan_scanner> lan_scanner_;
+    QTimer lan_discovery_timer_;
     QPushButton* lan_add_btn_{};
     QPushButton* lan_refresh_btn_{};
-    QStringList last_lan_fav_sig_;
     int book_refresh_ticks_{};
 
     // Right stage

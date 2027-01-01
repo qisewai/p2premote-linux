@@ -1,8 +1,11 @@
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network)
+include(cmake/direct-devices-test.cmake)
 
 add_executable(p2premote_qt WIN32
     viewer/qt/main.cpp
     viewer/qt/account_window.cpp
+    viewer/qt/direct_devices.cpp
+    viewer/qt/direct_devices.h
     viewer/qt/lan_trust_ui.cpp
     viewer/qt/device_session.cpp
     viewer/qt/event_log.cpp

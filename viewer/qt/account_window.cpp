@@ -39,6 +39,9 @@
 #include <QRegularExpression>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
+#include <QNetworkInterface>
+#include <QSet>
 #include <QSettings>
 #include <QShowEvent>
 #include <QSignalBlocker>
@@ -181,6 +184,8 @@ QIcon makeSidebarDeviceIcon(const QString& state, bool lan_badge = false) {
         monitor_fg = QColor(Qt::white);
     }
 
+    if (state == QStringLiteral("unconfirmed")) dot_color = QColor(0xe7, 0xa0, 0x30);
+
     // Status dot
     p.setPen(Qt::NoPen);
     p.setBrush(dot_color);
@@ -242,6 +247,7 @@ public:
         layout->addSpacing(58); // room for painted center icon
 
         subtitle_ = new QLabel(this);
+        subtitle_->setTextFormat(Qt::PlainText);
         subtitle_->setAlignment(Qt::AlignCenter);
         subtitle_->setWordWrap(true);
         subtitle_->setStyleSheet(QStringLiteral("color: rgba(255,255,255,0.86); font-size: 13px; background: transparent;"));
@@ -259,6 +265,8 @@ public:
     QPushButton* actionButton() const noexcept { return action_; }
 
     void setContent(const QString& subtitle, const QString& button_text, bool button_enabled, bool online_style) {
+        if (subtitle_->text() == subtitle && action_->text() == button_text &&
+            action_->isEnabled() == button_enabled && online_style_ == online_style) return;
         subtitle_->setText(subtitle);
         action_->setText(button_text);
         action_->setEnabled(button_enabled);
@@ -393,7 +401,7 @@ AccountWindow::AccountWindow(LaunchOptions options)
         if (updater_) {
             updater_->applySettings(next.auto_check_updates, next.auto_download_updates, next.update_mirror_url);
         }
-        renderLanFavorites(true);
+        renderDevices(true);
         if (local_nav_btn_ && local_status_pill_) {
             local_nav_btn_->setIcon(makeSidebarDeviceIcon(local_status_pill_->property("state").toString()));
         }
@@ -465,11 +473,11 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     nav->addWidget(nav_div);
     nav->addSpacing(2);
 
-    // Offline LAN favorites: 直连收藏 (flat list, works completely offline)
+    // Favorites and discovered devices share one scrollable sidebar.
     auto* lan_hdr = new QHBoxLayout;
     lan_hdr->setContentsMargins(0, 0, 0, 0);
     lan_hdr->setSpacing(2);
-    auto* direct_lbl = new QLabel(QStringLiteral("直连收藏"), nav_body);
+    auto* direct_lbl = new QLabel(QStringLiteral("设备"), nav_body);
     direct_lbl->setObjectName(QStringLiteral("sidebarSection"));
     lan_hdr->addWidget(direct_lbl, 1);
     lan_add_btn_ = new QPushButton(QStringLiteral("＋"), nav_body);
@@ -480,30 +488,34 @@ QWidget* AccountWindow::makeSidebar(QWidget* parent) {
     lan_hdr->addWidget(lan_add_btn_);
     lan_refresh_btn_ = new QPushButton(QStringLiteral("↻"), nav_body);
     lan_refresh_btn_->setObjectName(QStringLiteral("sidebarIconBtn"));
-    lan_refresh_btn_->setToolTip(QStringLiteral("重新扫描同网段收藏设备"));
+    lan_refresh_btn_->setToolTip(QStringLiteral("刷新局域网和 Tailscale 设备"));
     lan_refresh_btn_->setFocusPolicy(Qt::NoFocus);
     connect(lan_refresh_btn_, &QPushButton::clicked, this, [this] {
-        if (lan_favorite_scanner_) p2p_lan_scanner_probe(lan_favorite_scanner_.get());
-        refreshLanFavorites();
+        if (lan_scanner_) p2p_lan_scanner_probe(lan_scanner_.get());
+        tailnet_.refresh();
+        refreshLanDevices();
     });
     lan_hdr->addWidget(lan_refresh_btn_);
     nav->addLayout(lan_hdr);
 
-    lan_favorites_list_ = new QListWidget(nav_body);
-    lan_favorites_list_->setObjectName(QStringLiteral("sidebarList"));
-    lan_favorites_list_->setIconSize(QSize(28, 18));
-    lan_favorites_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    nav->addWidget(lan_favorites_list_, 1);
-    connect(lan_favorites_list_, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+    devices_list_ = new QListWidget(nav_body);
+    devices_list_->setObjectName(QStringLiteral("sidebarList"));
+    devices_list_->setIconSize(QSize(28, 18));
+    devices_list_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    devices_list_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    nav->addWidget(devices_list_, 1);
+    connect(devices_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
         if (!item || !(item->flags() & Qt::ItemIsSelectable)) return;
-        selectLanFavorite(item->data(Qt::UserRole).toString());
+        selectDevice(item->data(Qt::UserRole).toString());
     });
-    connect(lan_favorites_list_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem* item) {
+    connect(devices_list_, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
         if (!item || !(item->flags() & Qt::ItemIsSelectable)) return;
-        connectLanFavorite(item->data(Qt::UserRole).toString(), DeviceAction::desktop);
+        connectDevice(item->data(Qt::UserRole).toString(), DeviceAction::desktop);
     });
-    connect(&lan_favorites_refresh_, &QTimer::timeout, this, &AccountWindow::refreshLanFavorites);
+    connect(&lan_discovery_timer_, &QTimer::timeout, this, &AccountWindow::refreshLanDevices);
+    connect(&tailnet_, &TailnetDiscovery::changed, this, [this] { renderDevices(); });
     readLanFavorites();
+    QTimer::singleShot(0, &tailnet_, &TailnetDiscovery::refresh);
 
     root->addWidget(nav_body, 1);
 
@@ -803,7 +815,7 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
     file_transfer_btn_ = makeStripBtn(QStringLiteral("文件传输"));
     port_forward_btn_ = makeStripBtn(QStringLiteral("端口转发"));
     edit_device_btn_ = makeStripBtn(QStringLiteral("编辑"));
-    remove_device_btn_ = makeStripBtn(QStringLiteral("移除设备"));
+    remove_device_btn_ = makeStripBtn(QStringLiteral("删除收藏"));
 
     auto makeSep = [&] {
         auto* s = new QFrame(strip);
@@ -816,7 +828,8 @@ QWidget* AccountWindow::makeDetailPage(QWidget* parent) {
     edit_device_sep_ = makeSep();
     strip_row->addWidget(edit_device_sep_);
     strip_row->addWidget(edit_device_btn_, 1);
-    strip_row->addWidget(makeSep());
+    remove_device_sep_ = makeSep();
+    strip_row->addWidget(remove_device_sep_);
     strip_row->addWidget(remove_device_btn_, 1);
     connect(edit_device_btn_, &QPushButton::clicked, this, &AccountWindow::editSelectedDevice);
     hero_vbox->addWidget(strip);
@@ -1295,57 +1308,47 @@ void AccountWindow::updateLocalPage() {
 }
 
 void AccountWindow::updateDetailView() {
-    if (viewing_local_ || !selected_.valid()) {
-        if (right_stack_ && right_stack_->currentWidget() != local_page_) {
-            right_stack_->setCurrentWidget(local_page_);
-        }
+    if (viewing_local_) {
+        if (right_stack_ && right_stack_->currentWidget() != local_page_) right_stack_->setCurrentWidget(local_page_);
         return;
     }
-
-    if (detail_name_->text() != selected_.name) detail_name_->setText(selected_.name);
-    if (detail_kind_tag_) {
-        const QString kind_label = QStringLiteral("直连收藏");
-        if (detail_kind_tag_->text() != kind_label) detail_kind_tag_->setText(kind_label);
-    }
-
-    remove_device_btn_->setText(QStringLiteral("删除收藏"));
-
-    const bool online = selected_.state == QStringLiteral("online");
-    const bool busy = selected_.state == QStringLiteral("busy");
-    QString pill_text;
-    QString pill_state;
-    if (online) {
-        pill_text = QStringLiteral("● 在线");
-        pill_state = QStringLiteral("online");
-    } else if (busy) {
-        pill_text = QStringLiteral("● 控制中");
-        pill_state = QStringLiteral("busy");
-    } else {
-        pill_text = selected_.isLan() ? QStringLiteral("● 未发现") : QStringLiteral("● 离线");
-        pill_state = QStringLiteral("offline");
-    }
-    if (detail_status_pill_->text() != pill_text) detail_status_pill_->setText(pill_text);
-    setStyledProperty(detail_status_pill_, "state", pill_state);
-
+    using State = DirectDevice::State;
+    const bool online = selected_.state == State::available;
+    const bool busy = selected_.state == State::busy;
+    const bool confirmed = online || busy;
+    const bool fallback = selected_.state == State::lastKnown;
+    const bool unconfirmed = selected_.state == State::unconfirmed;
     const bool can_connect = canConnectSelectedDevice();
-    QString subtitle = selected_.platform;
-    if (selected_.isLan()) {
-        if (online) subtitle += QStringLiteral(" · 同网段在线");
-        else if (busy) subtitle += QStringLiteral(" · 正在被控制");
-        else subtitle += QStringLiteral(" · 未自动发现（仍可尝试直连上次地址）");
-    }
-    hero_widget_->setContent(subtitle,
-        selected_.is_self ? QStringLiteral("当前为本机") : QStringLiteral("连接设备"),
-        can_connect, online || busy);
+    const auto kind = selected_.node.isEmpty() ? QStringLiteral("局域网") : QStringLiteral("Tailscale");
+    if (detail_name_->text() != selected_.name) detail_name_->setText(selected_.name);
+    const auto tag = fallback ? QStringLiteral("直连收藏") : kind;
+    if (detail_kind_tag_->text() != tag) detail_kind_tag_->setText(tag);
+    const QString status = online ? "● 可连接" : busy ? "● 控制中" : unconfirmed ? "● 节点在线"
+                                                        : fallback ? "● 未发现" : "● 离线";
+    if (detail_status_pill_->text() != status) detail_status_pill_->setText(status);
+    setStyledProperty(detail_status_pill_, "state", online ? QStringLiteral("online")
+        : busy ? QStringLiteral("busy") : QStringLiteral("offline"));
+
+    QStringList info;
+    if (!selected_.os.isEmpty()) info.append(selected_.os);
+    if (!selected_.number.isEmpty()) info.append("局域网号 " + formatNineDigits(selected_.number));
+    if (!selected_.address.isEmpty()) info.append(selected_.address + ":" + QString::number(selected_.port));
+    QString subtitle = info.join(" · ");
+    if (fallback) subtitle += "\n未发现设备，仍可尝试上次连接的地址";
+    else if (!can_connect && unconfirmed) subtitle += "\n此节点没有可用的 Tailscale IPv4 地址";
+    else if (unconfirmed) subtitle += "\n未收到远控服务的回复，请确认对方已开启 P2P Remote";
+    else if (busy) subtitle += "\n正在被控制";
+    hero_widget_->setContent(subtitle, !can_connect ? "暂不可连接" : confirmed ? "连接设备" : "尝试直连",
+                             can_connect, confirmed);
     file_transfer_btn_->setEnabled(can_connect && file_transfer_enabled_);
-    port_forward_btn_->setEnabled(!selected_.is_self && port_forward_enabled_);
-    remove_device_btn_->setEnabled(can_connect);
+    port_forward_btn_->setEnabled(can_connect && port_forward_enabled_);
+    edit_device_btn_->setVisible(selected_.favorite);
+    edit_device_sep_->setVisible(selected_.favorite);
+    remove_device_btn_->setVisible(selected_.favorite);
+    remove_device_sep_->setVisible(selected_.favorite);
 }
 
 void AccountWindow::updateControls() {
-    if (lan_refresh_btn_) {
-        lan_refresh_btn_->setEnabled(!lan_favorites_.isEmpty());
-    }
     updateLocalPage();
     updateDetailView();
 }
@@ -1807,145 +1810,153 @@ void AccountWindow::readLanFavorites() {
         const auto address = record.value("address").toString().left(128);
         if (!p2premote::ValidLanHostId(id.toStdString()) || address.isEmpty() || port <= 0 || port > 65535) continue;
         lan_favorites_.insert(id, {record.value("name").toString().left(128), address,
-            static_cast<std::uint16_t>(port), record.value("lastConnected").toInteger()});
+            static_cast<std::uint16_t>(port), record.value("lastConnected").toInteger(), record.value("node").toString()});
     }
-    refreshLanFavorites();
-    renderLanFavorites();
+    refreshLanDevices();
+    renderDevices();
 }
 
 void AccountWindow::writeLanFavorites() {
     QJsonArray rows;
     for (auto it = lan_favorites_.cbegin(); it != lan_favorites_.cend(); ++it) {
         rows.append(QJsonObject{{"id", it.key()}, {"name", it->name}, {"address", it->address},
-            {"port", static_cast<int>(it->port)}, {"lastConnected", it->last_connected}});
+            {"port", static_cast<int>(it->port)}, {"lastConnected", it->last_connected}, {"node", it->node}});
     }
     QSettings().setValue(lan_favorites_key, QJsonDocument(rows).toJson(QJsonDocument::Compact));
-    refreshLanFavorites();
-    renderLanFavorites();
+    refreshLanDevices();
+    renderDevices();
 }
 
-void AccountWindow::refreshLanFavorites() {
-    if (lan_favorites_.isEmpty()) {
-        lan_favorites_refresh_.stop();
-        lan_favorite_scanner_.reset();
-        lan_locations_.clear();
-        return;
+void AccountWindow::refreshLanDevices() {
+    if (!lan_scanner_) {
+        lan_scanner_.reset(p2p_lan_scanner_create(), p2p_lan_scanner_destroy);
+        if (!lan_scanner_) return;
+        lan_discovery_timer_.start(1200);
+        p2p_lan_scanner_probe(lan_scanner_.get());
     }
-    if (!lan_favorite_scanner_) {
-        lan_favorite_scanner_.reset(p2p_lan_scanner_create(), p2p_lan_scanner_destroy);
-        if (!lan_favorite_scanner_) return;
-        lan_favorites_refresh_.start(1200);
+    DirectDevices available;
+    const auto count = p2p_lan_scanner_read(lan_scanner_.get());
+    QSet<QString> local;
+    if (count) {
+        for (const auto& address : QNetworkInterface::allAddresses()) local.insert(address.toString());
     }
-    QMap<QString, LanDiscovery> available;
-    const auto count = p2p_lan_scanner_read(lan_favorite_scanner_.get());
     for (size_t index = 0; index < count; ++index) {
         p2p_lan_peer_v1 peer{};
-        if (p2p_lan_scanner_peer(lan_favorite_scanner_.get(), index, &peer) != P2P_OK) continue;
-        const auto id = winText(peer.id);
-        if (!lan_favorites_.contains(id)) continue;
-        const auto number = QString::fromLatin1(p2p_lan_scanner_peer_number(lan_favorite_scanner_.get(), index));
-        available.insert(id, {winText(peer.address), number, peer.port, peer.busy != 0});
+        if (p2p_lan_scanner_peer(lan_scanner_.get(), index, &peer) != P2P_OK) continue;
+        DirectDevice device;
+        device.id = winText(peer.id);
+        device.address = winText(peer.address);
+        const QHostAddress address(device.address);
+        if (!p2premote::ValidLanHostId(device.id.toStdString()) || address.isNull() || address.isLoopback() ||
+            local.contains(device.address) || !peer.port) continue;
+        device.name = winText(peer.name).simplified().left(128);
+        if (device.name.isEmpty()) device.name = device.address;
+        device.number = QString::fromLatin1(p2p_lan_scanner_peer_number(lan_scanner_.get(), index));
+        device.port = peer.port;
+        device.state = peer.busy ? DirectDevice::State::busy : DirectDevice::State::available;
+        available.insert(device.id, device);
     }
     if (lan_locations_ == available) return;
     lan_locations_ = std::move(available);
-    renderLanFavorites();
+    renderDevices();
 }
 
 void AccountWindow::showLocalPage() {
     viewing_local_ = true;
     selected_ = {};
     if (local_nav_btn_) local_nav_btn_->setChecked(true);
-    if (lan_favorites_list_) {
-        const QSignalBlocker block(lan_favorites_list_);
-        lan_favorites_list_->clearSelection();
-        lan_favorites_list_->setCurrentRow(-1);
+    if (devices_list_) {
+        const QSignalBlocker block(devices_list_);
+        devices_list_->clearSelection();
+        devices_list_->setCurrentRow(-1);
     }
     if (right_stack_ && local_page_) right_stack_->setCurrentWidget(local_page_);
     updateLocalPage();
 }
 
-void AccountWindow::renderLanFavorites(bool force) {
-    if (!lan_favorites_list_) return;
-    QStringList sig;
-    if (lan_favorites_.isEmpty()) {
-        sig.push_back(QStringLiteral("__empty__"));
-    } else {
-        sig.reserve(lan_favorites_.size());
-        for (auto it = lan_favorites_.cbegin(); it != lan_favorites_.cend(); ++it) {
-            const auto location = lan_locations_.constFind(it.key());
-            const auto state = location == lan_locations_.cend() ? QStringLiteral("offline")
-                : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
-            const auto address = location == lan_locations_.cend() ? it->address : location->address;
-            const auto port = location == lan_locations_.cend() ? it->port : location->port;
-            const auto number = location == lan_locations_.cend() ? QString{} : location->number;
-            sig.push_back(QStringLiteral("%1|%2|%3|%4|%5|%6").arg(it.key(), it->name, state, address, number).arg(port));
+void AccountWindow::renderDevices(bool force) {
+    auto next = mergeDirectDevices(lan_favorites_, lan_locations_, tailnet_.peers());
+    if (!force && next == devices_ && tailnet_visible_ == tailnet_.running() && devices_list_->count()) return;
+    devices_ = std::move(next);
+    tailnet_visible_ = tailnet_.running();
+    using State = DirectDevice::State;
+    QList<DirectDevice> favorites, lan, tailnet;
+    for (const auto& device : std::as_const(devices_)) {
+        if (device.favorite) favorites.append(device);
+        else if (device.node.isEmpty()) lan.append(device);
+        else tailnet.append(device);
+    }
+    QString key = selected_.key();
+    if (!viewing_local_ && !devices_.contains(key) && !selected_.node.isEmpty()) {
+        for (const auto& device : std::as_const(devices_)) {
+            if (device.node == selected_.node) key = device.key();
         }
     }
-    if (!force && sig == last_lan_fav_sig_) {
-        if (selected_.isLan()) selectLanFavorite(selected_.id);
-        return;
-    }
-    last_lan_fav_sig_ = sig;
 
-    const QSignalBlocker block(lan_favorites_list_);
-    lan_favorites_list_->clear();
-    if (lan_favorites_.isEmpty()) {
-        auto* item = new QListWidgetItem(QStringLiteral("暂无直连收藏"), lan_favorites_list_);
-        item->setFlags(Qt::NoItemFlags);
-        if (lan_refresh_btn_) lan_refresh_btn_->setEnabled(false);
-        if (selected_.isLan()) showLocalPage();
-        return;
-    }
-    if (lan_refresh_btn_) lan_refresh_btn_->setEnabled(true);
-    for (auto it = lan_favorites_.cbegin(); it != lan_favorites_.cend(); ++it) {
-        const auto location = lan_locations_.constFind(it.key());
-        const auto state = location == lan_locations_.cend() ? QStringLiteral("offline")
-            : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
-        const auto address = location == lan_locations_.cend() ? it->address : location->address;
-        const auto number = location == lan_locations_.cend() ? lanNumber(it.key()) : location->number;
-        auto* item = new QListWidgetItem(makeSidebarDeviceIcon(state, true), it->name, lan_favorites_list_);
-        item->setData(Qt::UserRole, it.key());
-        item->setToolTip(QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(number), address));
-        if (selected_.isLan() && selected_.id == it.key()) lan_favorites_list_->setCurrentItem(item);
-    }
-    if (selected_.isLan()) {
-        if (lan_favorites_.contains(selected_.id)) selectLanFavorite(selected_.id);
+    auto* list = devices_list_;
+    const int scroll = list->verticalScrollBar()->value();
+    const QSignalBlocker block(list);
+    list->clear();
+    const auto group = [&](const QString& title, QList<DirectDevice>& rows, const QString& empty) {
+        auto* header = new QListWidgetItem(title + "  ·  " + QString::number(rows.size()), list);
+        header->setFlags(Qt::NoItemFlags);
+        auto font = list->font();
+        font.setBold(true);
+        header->setFont(font);
+        if (rows.isEmpty()) {
+            auto* hint = new QListWidgetItem(empty, list);
+            hint->setFlags(Qt::NoItemFlags);
+            return;
+        }
+        std::sort(rows.begin(), rows.end(), [](const DirectDevice& a, const DirectDevice& b) {
+            if (a.state != b.state) return a.state < b.state;
+            return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+        });
+        for (const auto& device : std::as_const(rows)) {
+            const bool ready = device.state == State::available;
+            const bool busy = device.state == State::busy;
+            const bool pending = device.state == State::unconfirmed;
+            const auto state = ready ? "online" : busy ? "busy" : pending ? "unconfirmed" : "offline";
+            const QString status = ready ? "可连接" : busy ? "控制中" : pending ? "节点在线"
+                : device.state == State::offline ? "离线" : "未发现";
+            QString text = device.name;
+            if (!device.node.isEmpty()) {
+                text += "\n" + (device.os.isEmpty() ? QStringLiteral("Tailscale") : device.os) + " · " + status;
+            }
+            auto* item = new QListWidgetItem(makeSidebarDeviceIcon(state, true), text, list);
+            item->setData(Qt::UserRole, device.key());
+            item->setToolTip((device.name + " · " + device.address + " · " + status).toHtmlEscaped());
+            if (!viewing_local_ && key == device.key()) list->setCurrentItem(item);
+        }
+    };
+    group("直连收藏", favorites, "连接后可收藏设备");
+    if (tailnet_visible_) group("Tailscale 设备", tailnet, "暂无其他节点");
+    group("局域网设备", lan, "未发现其他设备");
+    list->verticalScrollBar()->setValue(scroll);
+    if (!viewing_local_) {
+        if (devices_.contains(key)) selectDevice(key);
         else showLocalPage();
     }
 }
 
-void AccountWindow::selectLanFavorite(const QString& id) {
-    const auto record = lan_favorites_.constFind(id);
-    if (record == lan_favorites_.cend()) return;
-    const auto location = lan_locations_.constFind(id);
-    const bool found = location != lan_locations_.cend();
-    const auto address = found ? location->address : record->address;
-    const auto port = found ? location->port : record->port;
-    const auto number = found ? location->number : lanNumber(id);
-    const auto state = !found ? QStringLiteral("offline") : location->busy ? QStringLiteral("busy") : QStringLiteral("online");
-    const auto endpoint = port == P2P_LAN_DEFAULT_PORT
-        ? address : QStringLiteral("%1:%2").arg(address).arg(port);
-    selected_ = {
-        SelectedDevice::Kind::lan_favorite,
-        id,
-        record->name,
-        state,
-        QStringLiteral("局域网号 %1 · %2").arg(formatNineDigits(number), endpoint),
-        false
-    };
+void AccountWindow::selectDevice(const QString& key) {
+    const auto it = devices_.constFind(key);
+    if (it == devices_.cend()) return;
+    selected_ = *it;
+    if (selected_.number.isEmpty() && !selected_.id.isEmpty()) selected_.number = lanNumber(selected_.id);
     viewing_local_ = false;
-    if (local_nav_btn_) local_nav_btn_->setChecked(false);
+    local_nav_btn_->setChecked(false);
     right_stack_->setCurrentWidget(detail_page_);
     updateDetailView();
 }
 
 void AccountWindow::editSelectedDevice() {
-    if (selected_.isLan()) editLanFavorite();
+    if (selected_.favorite) editLanFavorite();
 }
 
 void AccountWindow::editLanFavorite() {
     auto record = lan_favorites_.find(selected_.id);
-    if (!selected_.isLan() || record == lan_favorites_.end()) return;
+    if (!selected_.favorite || record == lan_favorites_.end()) return;
     const auto key = lanFavoriteSecret(selected_.id);
     const auto existing_code = SecretStore::readLan(key);
 
@@ -2005,25 +2016,23 @@ void AccountWindow::editLanFavorite() {
     writeLanFavorites();
 }
 
-void AccountWindow::connectLanFavorite(const QString& id, DeviceAction action) {
-    const auto record = lan_favorites_.constFind(id);
-    if (record == lan_favorites_.cend()) return;
-    const auto location = lan_locations_.constFind(id);
-    const bool found = location != lan_locations_.cend();
-    const auto name = record->name;
-    const auto host = found ? location->address : record->address;
-    const auto port = found ? location->port : record->port;
-    auto code = SecretStore::readLan(lanFavoriteSecret(id));
+void AccountWindow::connectDevice(const QString& key, DeviceAction action) {
+    const auto device = devices_.value(key);
+    if (!device.canConnect()) return;
+    auto code = device.favorite ? SecretStore::readLan(lanFavoriteSecret(device.id)) : QString{};
     bool remember = !code.isEmpty();
     if (code.isEmpty()) {
-        FramelessDialog dialog(QStringLiteral("局域网连接码"), false, this);
+        FramelessDialog dialog(QStringLiteral("设备连接码"), false, this);
         auto* form = new QFormLayout;
         auto* input = new QLineEdit(&dialog);
         input->setMaxLength(64);
         input->setEchoMode(QLineEdit::Password);
-        auto* remember_box = new QCheckBox(QStringLiteral("记住连接码"), &dialog);
+        auto* remember_box = new QCheckBox(device.favorite ? "记住连接码" : "连接成功后收藏并记住连接码", &dialog);
         remember_box->setChecked(true);
-        form->addRow(name, input);
+        auto* label = new QLabel(device.name, &dialog);
+        label->setTextFormat(Qt::PlainText);
+        form->addRow(label, input);
+        input->setPlaceholderText("输入被控端的连接码");
         form->addRow(remember_box);
         dialog.contentLayout()->addLayout(form);
         auto* connect_btn = new QPushButton(QStringLiteral("连接"), &dialog);
@@ -2037,19 +2046,25 @@ void AccountWindow::connectLanFavorite(const QString& id, DeviceAction action) {
         code = input->text();
         remember = remember_box->isChecked();
     }
-    if (lan_favorites_.contains(id)) {
-        startLanConnection({host.toStdWString(), port, code.toStdWString(), id}, name, action, true, remember, true);
+    // A nested code dialog may have allowed a refresh. Never retarget an entered code.
+    const auto current = devices_.value(key);
+    if (!current.canConnect() || current.id != device.id || current.address != device.address ||
+        current.port != device.port || current.node != device.node) {
+        setStatus("设备地址或状态已改变，请重新选择设备。", true);
+        return;
     }
+    startLanConnection({device.address.toStdWString(), device.port, code.toStdWString(), device.id},
+                       device.name, action, device.favorite || remember, remember, device.favorite, device.node);
 }
 
 void AccountWindow::startLanConnection(const LanConnectOptions& target, const QString& name, DeviceAction action,
-    bool save, bool remember_code, bool existing_favorite) {
+    bool save, bool remember_code, bool existing_favorite, QString node) {
     auto* session = device_sessions_.local(target, name, options_);
     auto* driver = session->driver();
     if (save && driver->handle()) {
         const bool already_connected = p2p_stream_state(driver->handle()) == P2P_STREAMING;
         session->saveOnConnection([this, driver, host = QString::fromStdWString(target.host), port = target.port,
-            name, remember_code, existing_favorite, already_connected](const QString& code) {
+            name, remember_code, existing_favorite, already_connected, node](const QString& code) {
             const auto id = QString::fromLatin1(p2p_stream_lan_device_id(driver->handle()));
             if (!p2premote::ValidLanHostId(id.toStdString())) {
                 setStatus(QStringLiteral("被控端升级后即可收藏此设备。"), true);
@@ -2061,6 +2076,7 @@ void AccountWindow::startLanConnection(const LanConnectOptions& target, const QS
                 entry.name = QString::fromUtf8(p2p_stream_lan_device_name(driver->handle())).left(128);
                 if (entry.name.isEmpty()) entry.name = name;
             }
+            if (!node.isEmpty()) entry.node = node;
             entry.address = host;
             entry.port = port;
             entry.last_connected = QDateTime::currentSecsSinceEpoch();
@@ -2080,7 +2096,7 @@ void AccountWindow::openLanConnectDialog() {
     FramelessDialog dialog(QStringLiteral("局域网 / Tailscale 直连"), false, this);
     dialog.resize(450, 420);
 
-    auto scanner = lan_favorite_scanner_;
+    auto scanner = lan_scanner_;
     if (!scanner) scanner.reset(p2p_lan_scanner_create(), p2p_lan_scanner_destroy);
     if (scanner) p2p_lan_scanner_probe(scanner.get());
 
@@ -2239,7 +2255,7 @@ void AccountWindow::openLanConnectDialog() {
     connect(peer_list, &QListWidget::itemClicked, &dialog, [&](QListWidgetItem* item) {
         if (select(item)) code_edit->setFocus();
     });
-    connect(peer_list, &QListWidget::itemDoubleClicked, &dialog, [&](QListWidgetItem* item) {
+    connect(peer_list, &QListWidget::itemActivated, &dialog, [&](QListWidgetItem* item) {
         if (select(item)) go->click();
     });
 
@@ -2319,12 +2335,11 @@ void AccountWindow::openLanConnectDialog() {
 }
 
 bool AccountWindow::canConnectSelectedDevice() const {
-    if (selected_.isLan()) return lan_favorites_.contains(selected_.id);
-    return false;
+    return !viewing_local_ && selected_.canConnect();
 }
 
 void AccountWindow::connectSelectedDevice(DeviceAction action) {
-    if (selected_.isLan()) { connectLanFavorite(selected_.id, action); return; }
+    if (canConnectSelectedDevice()) connectDevice(selected_.key(), action);
 }
 
 void AccountWindow::showDesktop(DeviceSession* session) {
@@ -2337,7 +2352,7 @@ void AccountWindow::showDesktop(DeviceSession* session) {
 }
 
 void AccountWindow::removeSelectedDevice() {
-    if (selected_.isLan()) {
+    if (selected_.favorite) {
         const auto id = selected_.id;
         const auto name = selected_.name;
         QMessageBox confirm(QMessageBox::Question, QStringLiteral("删除直连收藏"),
