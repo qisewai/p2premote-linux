@@ -256,7 +256,7 @@ MiniRtcCall::MiniRtcCall(bool host, std::shared_ptr<StreamEvents> events, const 
                 return api_->send_reliable(peer_, frame.data(), frame.size(), label) == 0;
             };
             plugins_ = std::make_unique<PluginHost>(host_, send_plugin,
-                std::filesystem::path{}, [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
+                [events = events_] { events->Notify(); }, std::filesystem::path{}, false,
                 std::move(overlays), diagnostics_, browser_);
             if (host_ && allow_input_ && !diagnostics_ && RestrictedHostAccount()) {
                 user_plugin_bridge_ = std::make_unique<WinUserPluginBridge>(send_plugin);

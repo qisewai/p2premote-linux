@@ -110,7 +110,7 @@ def make_payload(stage: Path, version: str, install_sh_src: Path, pubkey_b64: st
     (runtime / "lib").mkdir(parents=True, exist_ok=True)
     (runtime / "units").mkdir(parents=True, exist_ok=True)
     (stage / "usr/local/bin").mkdir(parents=True, exist_ok=True)
-    (stage / "usr/local/share/p2premote/plugins").mkdir(parents=True, exist_ok=True)
+    (stage / "usr/local/share/p2premote/assets").mkdir(parents=True, exist_ok=True)
     (stage / "usr/local/share/applications").mkdir(parents=True, exist_ok=True)
     (stage / "etc/xdg/autostart").mkdir(parents=True, exist_ok=True)
 
@@ -150,7 +150,7 @@ echo "{version}"
         encoding="utf-8", newline="\n",
     )
     (stage / "usr/local/bin/p2premote").chmod(0o755)
-    (stage / "usr/local/share/p2premote/plugins/main.lua").write_text(f"-- {version}\n", encoding="utf-8", newline="\n")
+    (stage / "usr/local/share/p2premote/assets/version.txt").write_text(f"-- {version}\n", encoding="utf-8", newline="\n")
     (stage / "usr/local/share/applications/p2premote.desktop").write_text(
         f"[Desktop Entry]\nName=P2P Remote {version}\nExec=/usr/local/bin/p2premote\n",
         encoding="utf-8", newline="\n",
@@ -180,7 +180,7 @@ def assert_installed_version(expected_version: str) -> None:
     assert (runtime / "lib/libdummy.so.1").is_symlink()
     assert os.readlink(runtime / "lib/libdummy.so.1") == "libdummy.so"
     assert (runtime / "lib/libdummy.so").read_text().strip() == f"lib-{expected_version}"
-    assert Path("/usr/local/share/p2premote/plugins/main.lua").read_text().strip() == f"-- {expected_version}"
+    assert Path("/usr/local/share/p2premote/assets/version.txt").read_text().strip() == f"-- {expected_version}"
     for path in (
         runtime,
         runtime / "p2premote_linux_host",

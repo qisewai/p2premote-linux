@@ -727,7 +727,7 @@ int32_t p2p_plugin_update_config(const char* plugin_id, int32_t role, const char
         if (!plugin_id || !IsPluginIdentifier(plugin_id) ||
             (role != P2P_PLUGIN_CONFIG_VIEWER && role != P2P_PLUGIN_CONFIG_HOST) || !updates_json ||
             strnlen_s(updates_json, 16 * 1024 + 1) > 16 * 1024) {
-            throw std::invalid_argument("无效的插件配置");
+            throw std::invalid_argument("无效的功能配置");
         }
         std::optional<WinrtApartment> apartment;
         APTTYPE type{};
@@ -738,19 +738,19 @@ int32_t p2p_plugin_update_config(const char* plugin_id, int32_t role, const char
         using namespace winrt::Windows::Data::Json;
         JsonObject updates{nullptr};
         if (!JsonObject::TryParse(winrt::to_hstring(updates_json), updates)) {
-            throw std::invalid_argument("无效的插件配置 JSON");
+            throw std::invalid_argument("无效的功能配置 JSON");
         }
         for (const auto& update : updates) {
             const auto value = update.Value().ValueType();
             if (!IsPluginIdentifier(winrt::to_string(update.Key())) ||
                 (value != JsonValueType::String && value != JsonValueType::Number && value != JsonValueType::Boolean)) {
-                throw std::invalid_argument("无效的插件配置项");
+                throw std::invalid_argument("无效的功能配置项");
             }
         }
         const auto directory = DefaultPluginSettingsDirectory();
         const auto extension = role == P2P_PLUGIN_CONFIG_HOST ? ".host.json" : ".viewer.json";
         if (directory.empty() || !PluginSettings(directory / (std::string(plugin_id) + extension)).Merge(updates)) {
-            throw std::runtime_error("无法保存插件配置");
+            throw std::runtime_error("无法保存功能配置");
         }
     });
 }
@@ -858,7 +858,7 @@ int32_t p2p_stream_send_ui_event(p2p_stream* stream, uint32_t dialog_id,
     const char* control, const char* event, const char* payload_json) {
     return Guard([&] {
         auto& state = Required(stream);
-        if (!dialog_id || !event || !*event) throw std::invalid_argument("无效的插件界面事件");
+        if (!dialog_id || !event || !*event) throw std::invalid_argument("无效的功能界面事件");
         state.session.SendPluginUiEvent({dialog_id, control ? control : "", event, payload_json ? payload_json : ""});
     });
 }

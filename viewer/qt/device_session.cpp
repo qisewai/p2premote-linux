@@ -360,7 +360,7 @@ void DeviceSession::dispatchFileTransfer() {
     }
     if (file_request_->wait.hasExpired(5000)) {
         finishFileRequest();
-        emit toolError(QStringLiteral("本机文件传输插件未能打开窗口"));
+        emit toolError(QStringLiteral("本机文件传输未能打开窗口"));
     }
 }
 

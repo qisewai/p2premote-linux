@@ -74,7 +74,7 @@ int RunHostClipboardSession(QApplication& app, int fd) {
         const auto decoded = DecodePluginPacket(packet);
         if (!decoded || (!unlocked.load() && UserSessionPluginNeedsUnlock(decoded->id))) return false;
         return outgoing.Push(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, packet));
-    }, {}, {}, {}, false, {}, false, false, true, [&] {
+    }, {}, {}, false, {}, false, false, true, [&] {
         if (!outgoing.Push(EncodeUserBridgeReady(plugins.LoadedPluginIds()))) {
             QMetaObject::invokeMethod(&app, [&app] { app.exit(1); }, Qt::QueuedConnection);
         }

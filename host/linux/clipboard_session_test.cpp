@@ -98,7 +98,7 @@ int exercise(bool host, int fd, int argc, char** argv, const QString& temp) {
     PluginHost viewer(false, [fd](std::string_view packet) {
         const auto frame = EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, packet);
         return send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
-    }, {}, {}, {}, false, {}, false, true);
+    }, {}, {}, false, {}, false, true);
     QSocketNotifier readable(fd, QSocketNotifier::Read);
     QObject::connect(&readable, &QSocketNotifier::activated, [&] {
         std::array<char, user_bridge_frame_limit> buf;
@@ -243,10 +243,10 @@ int main(int argc, char** argv) {
     if (!tmp.isValid()) return 1;
     qputenv("XDG_RUNTIME_DIR", tmp.path().toUtf8());
     qputenv("XDG_DATA_HOME", tmp.path().toUtf8());
-    if (argc == 3 && std::string_view(argv[1]) == "--unavailable") {
+    if (argc == 2 && std::string_view(argv[1]) == "--unavailable") {
         try {
             QApplication app(argc, argv);
-            TestFileTransferUnavailable(argv[2], std::filesystem::path(tmp.path().toStdString()) / "config");
+            TestFileTransferUnavailable(std::filesystem::path(tmp.path().toStdString()) / "config");
             return 0;
         } catch (const std::exception& error) {
             std::cerr << error.what() << '\n';

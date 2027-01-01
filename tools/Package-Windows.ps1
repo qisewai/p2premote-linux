@@ -133,8 +133,7 @@ try {
         foreach ($file in @(
             'p2premote_qt.exe', 'p2premote_service.exe', 'p2premote_core.dll', 'p2premote_minirtc.dll', 'p2premote_mcp.exe', 'p2p-cli.exe',
             'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Widgets.dll', 'Qt6Network.dll', 'platforms\qwindows.dll',
-            'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll',
-            'lua-notice.html', 'plugins\port-forward\main.lua'
+            'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
         )) {
             if (!(Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) {
                 throw "The portable installation is missing $file."
@@ -146,7 +145,7 @@ try {
         $tempZip = Join-Path $scratch 'portable.zip'
         [IO.Compression.ZipFile]::CreateFromDirectory($stage, $tempZip, 'Optimal', $true)
         # Install into the preset's fixed app directory. Build the ZIP from the
-        # clean stage above so local settings and extra plugins stay local.
+        # clean stage above so local settings and extra files stay local.
         Invoke-CMake @('--install', $build, '--config', 'Release')
         $packageName = 'p2premote-qt-win64-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.zip'
         $package = Join-Path $output $packageName

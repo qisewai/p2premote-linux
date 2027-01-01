@@ -282,17 +282,13 @@ void checkIncomingVirtualFuse(PluginHost& host, Peer& peer, QClipboard& clipboar
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
     try {
-        check(argc == 2, "Expected the file-clipboard plugin directory");
         QTemporaryDir temp;
         check(temp.isValid(), "Could not create test directory");
-        const auto root = std::filesystem::path(temp.filePath("plugins").toStdString());
-        std::filesystem::create_directory(root);
-        std::filesystem::copy(argv[1], root / plugin_id, std::filesystem::copy_options::recursive);
         initializePluginClipboard();
         checkWebUrlFallback(*QApplication::clipboard());
 
         Peer peer;
-        PluginHost host(false, [&](auto frame) { return peer.send(frame); }, root);
+        PluginHost host(false, [&](auto frame) { return peer.send(frame); }, {});
         host.SetConnected(true);
         check(peer.take("hello") == "2", "File clipboard plugin did not load");
         Peer::receive(host, "ready", "2");

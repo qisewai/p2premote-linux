@@ -1,5 +1,7 @@
 # P2P Remote 用户态插件桥接与权限隔离落地方案
 
+> 历史设计说明。Lua 插件方案已移除，当前功能由 C++ 内置实现，本文涉及脚本、插件清单与扩展接口的内容仅供回顾。
+
 > 实现已接入 Windows 和 Linux。自动化覆盖传输中锁屏、解锁恢复、停用插件、代理断开、未完成上传清理及五种错误原因。Ubuntu 虚拟机已完成 Xorg 锁屏和独立图形登录会话注销验证，并跨机验证了 `NING-WIN` 无人值守服务的目录浏览、文件传输及剪贴板。Windows 真实锁屏、注销和无人登录场景仍待实测。
 >
 > 适用范围：核心插件宿主（`core/src/plugin_host.*`、`core/src/minirtc_call.*`）、Windows 服务（`host/service_main.cpp`）、Linux 被控端（`host/linux/`）、主控端与插件（`viewer/qt/device_session.*`、`plugins/file-transfer/main.lua`）

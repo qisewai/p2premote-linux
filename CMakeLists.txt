@@ -16,6 +16,18 @@ endif()
 if(P2PREMOTE_RELEASE_TOOLS_ONLY)
     return()
 endif()
+include(FetchContent)
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+set(JSON_BuildTests OFF CACHE INTERNAL "")
+FetchContent_Declare(nlohmann_json
+    URL https://codeload.github.com/nlohmann/json/tar.gz/refs/tags/v3.11.3
+    URL_HASH SHA256=0D8EF5AF7F9794E3263480193C491549B2BA6CC74BB018906202ADA498A79406)
+FetchContent_MakeAvailable(nlohmann_json)
+if(WIN32)
+    install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME nlohmann-json.txt)
+endif()
 
 enable_testing()
 add_executable(lan_browser_file_test core/src/lan_browser_file_test.cpp)
@@ -42,6 +54,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         include(cmake/linux-viewer.cmake)
     endif()
     if(P2PREMOTE_BUILD_LINUX_HOST OR P2PREMOTE_BUILD_LINUX_VIEWER)
+        install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION "${CMAKE_INSTALL_DATADIR}/p2premote/licenses" RENAME nlohmann-json.txt)
         install(FILES "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" DESTINATION "${P2PREMOTE_LINUX_APP_DIR}/lib")
         install(DIRECTORY "${P2PREMOTE_LINUX_MINIRTC_DIR}/licenses/" DESTINATION "${P2PREMOTE_LINUX_APP_DIR}/licenses" OPTIONAL)
         add_executable(user_bridge_protocol_test proto/user_bridge_protocol_test.cpp proto/plugin_protocol.cpp)
@@ -83,13 +96,12 @@ target_include_directories(tunnel_protocol PUBLIC proto/include)
 target_compile_features(tunnel_protocol PUBLIC cxx_std_20)
 target_compile_options(tunnel_protocol PRIVATE /W4 /permissive- /utf-8)
 
-include(cmake/lua-target.cmake)
 add_library(plugin_host STATIC core/src/plugin_host.cpp core/src/clipboard_bridge.cpp core/src/file_clipboard.cpp core/src/plugin_settings.cpp core/src/agent_audit.cpp)
 target_include_directories(plugin_host PUBLIC core/include)
 target_compile_features(plugin_host PRIVATE cxx_std_20)
 target_compile_definitions(plugin_host PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(plugin_host PRIVATE /W4 /permissive- /utf-8 /EHsc)
-target_link_libraries(plugin_host PUBLIC input_protocol PRIVATE plugin_protocol p2premote_lua advapi32 bcrypt user32 imm32 shell32 ole32 windowsapp)
+target_link_libraries(plugin_host PUBLIC input_protocol PRIVATE plugin_protocol nlohmann_json::nlohmann_json advapi32 bcrypt user32 imm32 shell32 ole32 windowsapp)
 
 include(cmake/lan-web-assets.cmake)
 add_library(core STATIC
@@ -145,22 +157,7 @@ add_custom_target(p2premote_minirtc_runtime
         "${P2PREMOTE_MINIRTC_DIR}/p2premote_minirtc.dll" "$<TARGET_FILE_DIR:p2premote_core>"
     VERBATIM)
 
-set(plugin_assets)
-set(P2PREMOTE_BUILTIN_PLUGINS clipboard-sync file-clipboard shortcut-macros keyboard-sync file-transfer port-forward connection-status)
-foreach(plugin IN LISTS P2PREMOTE_BUILTIN_PLUGINS)
-    set(plugin_dir "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${plugin}")
-    set(plugin_output "$<TARGET_FILE_DIR:p2premote_core>/plugins/${plugin}")
-    list(APPEND plugin_assets
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${plugin_output}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-            "${plugin_dir}/plugin.json" "${plugin_dir}/main.lua" "${plugin_output}")
-endforeach()
-add_custom_target(p2premote_plugins
-    ${plugin_assets}
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-        "${P2PREMOTE_LUA_NOTICE}" "$<TARGET_FILE_DIR:p2premote_core>/lua-notice.html"
-    VERBATIM)
-add_dependencies(p2premote_core p2premote_minirtc_runtime p2premote_plugins)
+add_dependencies(p2premote_core p2premote_minirtc_runtime)
 
 add_library(agent_snapshot STATIC agent/snapshot.cpp agent/live_client.cpp)
 target_compile_features(agent_snapshot PUBLIC cxx_std_20)
@@ -283,12 +280,12 @@ target_link_libraries(plugin_host_test PRIVATE plugin_host plugin_protocol user3
 target_compile_definitions(plugin_host_test PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(plugin_host_test PRIVATE /W4 /permissive- /utf-8 /EHsc)
 add_test(NAME plugin_host_test COMMAND plugin_host_test)
-add_test(NAME plugin_host_user_bridge_test COMMAND plugin_host_test --user-bridge "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME clipboard_plugin_test COMMAND plugin_host_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME file_clipboard_plugin_test COMMAND plugin_host_test --file-clipboard "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME office_plugin_test COMMAND plugin_host_test --office "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME file_transfer_plugin_test COMMAND plugin_host_test --file-transfer "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
-add_test(NAME connection_status_plugin_test COMMAND plugin_host_test --connection-status "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
+add_test(NAME plugin_host_user_bridge_test COMMAND plugin_host_test --user-bridge)
+add_test(NAME clipboard_plugin_test COMMAND plugin_host_test --clipboard)
+add_test(NAME file_clipboard_plugin_test COMMAND plugin_host_test --file-clipboard)
+add_test(NAME office_plugin_test COMMAND plugin_host_test --office)
+add_test(NAME file_transfer_plugin_test COMMAND plugin_host_test --file-transfer)
+add_test(NAME connection_status_plugin_test COMMAND plugin_host_test --connection-status)
 set_tests_properties(connection_status_plugin_test PROPERTIES TIMEOUT 10)
 add_executable(connection_overlay_test viewer/connection_overlay_test.cpp viewer/connection_overlay.cpp)
 target_include_directories(connection_overlay_test PRIVATE core/include)

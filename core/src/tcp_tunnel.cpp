@@ -616,7 +616,7 @@ void TcpTunnelEndpoint::Run() {
     auto handle_command = [&](PendingCommand& cmd) {
         if (cmd.kind == PendingCommand::Kind::add_rule) {
             if (!Enabled()) {
-                cmd.error = "端口转发插件已停用";
+                cmd.error = "端口转发已停用";
                 return;
             }
             if (state.rules.size() >= kMaxForwardRules) {
@@ -691,7 +691,7 @@ void TcpTunnelEndpoint::Run() {
         if (frame->type == TunnelMessageType::open) {
             if (mode_ != Mode::host) return;
             if (!Enabled()) {
-                if (auto reply = EncodeTunnelOpenErr(frame->stream_id, TunnelErrorCode::forbidden, "被控端已停用端口转发插件"))
+                if (auto reply = EncodeTunnelOpenErr(frame->stream_id, TunnelErrorCode::forbidden, "被控端已停用端口转发"))
                     state.EnqueueOutbound(std::move(*reply));
                 return;
             }

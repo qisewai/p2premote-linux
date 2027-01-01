@@ -7,10 +7,9 @@
 #include <QString>
 
 #include <cstdint>
-#include <functional>
 #include <unordered_map>
 
-class FramelessDialog;
+class FileTransferDialog;
 class QWidget;
 
 class PluginDialogManager final : public QObject {
@@ -32,13 +31,6 @@ signals:
     void fileTransferUnavailable(const QString& message);
 
 private:
-    struct ManagedDialog {
-        QPointer<FramelessDialog> dialog;
-        std::function<void(const QJsonObject&)> apply_patch;
-        std::function<void()> close_programmatically;
-        bool is_file_transfer{};
-    };
-
     void applyCommand(const p2p_ui_command& command);
     void sendEvent(p2p_stream* stream, uint32_t dialog_id, const QString& control,
         const QString& event, const QByteArray& payload_json);
@@ -46,5 +38,5 @@ private:
     QWidget* parent_window_{};
     p2p_stream* current_stream_{};
     QString remote_device_name_;
-    std::unordered_map<uint32_t, ManagedDialog> dialogs_;
+    std::unordered_map<uint32_t, QPointer<FileTransferDialog>> dialogs_;
 };

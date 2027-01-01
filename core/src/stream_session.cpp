@@ -1356,7 +1356,7 @@ void StreamSession::ProcessEvents() {
                     active.renderer = std::make_unique<D3d11Preview>(active.surface, active.device);
                     try {
                         active.overlay_plugin = std::make_unique<PluginHost>(false, PluginHost::SendFrame{},
-                            std::filesystem::path{}, PluginHost::Notify{}, std::filesystem::path{}, true, active.overlays);
+                            PluginHost::Notify{}, std::filesystem::path{}, true, active.overlays);
                         active.overlay_plugin->SetConnected(true);
                     } catch (...) {
                         OutputDebugStringW(L"P2PRemote: could not start connection status plugin\n");
@@ -1699,7 +1699,7 @@ void StreamSession::ProcessPluginActions() {
         case PluginAction::Kind::input:
             action.input.sent_ms = GetTickCount64();
             if (!active.rtc->SendInputCommand(action.input)) {
-                active.plugin_notice = L"未能发送快捷输入，请确认对端支持办公插件";
+                active.plugin_notice = L"未能发送快捷输入，请确认对端支持快捷输入";
                 active.plugin_notice_until = GetTickCount64() + 4'000;
                 impl_->pending_notices.push({active.plugin_notice, "shortcut-macros", {}, NoticeLevel::error});
             }

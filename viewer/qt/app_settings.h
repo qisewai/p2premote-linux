@@ -82,12 +82,8 @@ struct PluginSettingsEntry {
 struct PluginSettingSpec {
     QString id;
     QString name;
-    QString version;
     QString description;
     bool enabled{true};
-    bool can_enable{true};
-    QStringList roles;
-    QStringList permissions;
     QVector<PluginSettingsEntry> entries;
 };
 
@@ -101,9 +97,8 @@ public:
     void reload();
     void save(const AppSettingsData& next);
 
-    static QString pluginsDirectory();
     static QString pluginConfigDirectory();
-    static QVector<PluginSettingSpec> discoverPlugins();
+    static QVector<PluginSettingSpec> builtInFeatures();
     static bool portForwardEnabled();
     static bool setPluginRegistration(const QString& plugin_id, p2premote::PluginRegistration state);
     static QJsonObject loadPluginConfig(const QString& plugin_id, bool host = false);

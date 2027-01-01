@@ -44,16 +44,15 @@ namespace {
 
 constexpr int pageIndexRole = Qt::UserRole;
 constexpr int searchTextRole = Qt::UserRole + 1;
-const auto extensionsGroup = QStringLiteral("插件与扩展");
+const auto extensionsGroup = QStringLiteral("功能开关");
 
-enum class PluginIcon { configure, remove, back };
+enum class PluginIcon { configure, back };
 
 class PluginActionButton final : public QToolButton {
 public:
     PluginActionButton(PluginIcon icon, const QString& label, QWidget* parent)
         : QToolButton(parent), icon_(icon) {
         setObjectName(QStringLiteral("pluginAction"));
-        setProperty("destructive", icon_ == PluginIcon::remove);
         setFixedSize(32, 32);
         setAutoRaise(true);
         setFocusPolicy(Qt::StrongFocus);
@@ -67,8 +66,7 @@ protected:
         QToolButton::paintEvent(event);
         const auto& theme = AppTheme::current();
         const bool hot = underMouse() || hasFocus();
-        const auto color = icon_ == PluginIcon::remove && hot ? theme.danger
-            : hot ? theme.text : theme.text_secondary;
+        const auto color = hot ? theme.text : theme.text_secondary;
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.translate(QRectF(rect()).center() - QPointF(9, 9));
@@ -83,19 +81,6 @@ protected:
             painter.drawLine(QPointF(2, 13), QPointF(10, 13));
             painter.drawLine(QPointF(14, 13), QPointF(16, 13));
             painter.drawEllipse(QPointF(12, 13), 2, 2);
-            break;
-        case PluginIcon::remove:
-            painter.drawLine(QPointF(2.5, 4.5), QPointF(15.5, 4.5));
-            lines.moveTo(6.5, 4.5);
-            lines.lineTo(7, 2.5);
-            lines.lineTo(11, 2.5);
-            lines.lineTo(11.5, 4.5);
-            lines.moveTo(4.5, 4.5);
-            lines.lineTo(5.5, 15.5);
-            lines.lineTo(12.5, 15.5);
-            lines.lineTo(13.5, 4.5);
-            painter.drawLine(QPointF(8, 8), QPointF(8, 12.5));
-            painter.drawLine(QPointF(10, 8), QPointF(10, 12.5));
             break;
         case PluginIcon::back:
             lines.moveTo(8, 4);
@@ -196,7 +181,7 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
       write_registration_(std::move(writer)) {
     if (!write_registration_) {
         write_registration_ = [](const QString& id, p2premote::PluginRegistration state, RegistrationResult done) {
-            done(AppSettings::setPluginRegistration(id, state) ? QString{} : QStringLiteral("保存插件状态失败"));
+            done(AppSettings::setPluginRegistration(id, state) ? QString{} : QStringLiteral("保存功能状态失败"));
         };
     }
     setObjectName(QStringLiteral("settingsDialog"));
@@ -248,10 +233,10 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
     addPage({appearance, QStringLiteral("界面字号")}, buildAppearancePage(true));
     addPage({media, QStringLiteral("画面与画质")}, buildPicturePage());
     addPage({media, QStringLiteral("音频")}, buildAudioPage());
-    const auto plugins = AppSettings::discoverPlugins();
+    const auto plugins = AppSettings::builtInFeatures();
     auto* plugin_list = makePage(extensionsGroup, pages_);
     auto* plugin_list_layout = static_cast<QVBoxLayout*>(plugin_list->widget()->layout());
-    plugin_list_layout->insertWidget(1, makeMuted(QStringLiteral("停用端口转发会关闭已有转发连接。其他插件变更在下次连接时生效。"),
+    plugin_list_layout->insertWidget(1, makeMuted(QStringLiteral("停用端口转发会关闭已有转发连接。其他功能变更在下次连接时生效。"),
         plugin_list->widget()));
     addPage({extensionsGroup}, plugin_list);
     ensureNavItem({media, QStringLiteral("输入与控制")});
@@ -268,7 +253,6 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
         if (!page) continue;
         for (const auto& entry : plugin.entries) contributions.append({&plugin, &entry, page});
     }
-    if (plugins.isEmpty()) plugin_list_layout->insertWidget(2, makeMuted(QStringLiteral("没有已安装的插件。"), plugin_list->widget()));
     std::stable_sort(contributions.begin(), contributions.end(), [](const Contribution& a, const Contribution& b) {
         return std::tie(a.entry->order, a.plugin->id, a.entry->section) <
             std::tie(b.entry->order, b.plugin->id, b.entry->section);
@@ -292,7 +276,7 @@ SettingsDialog::SettingsDialog(QWidget* parent, UpdateClient* updater, Registrat
     footer_layout->setContentsMargins(16, 10, 16, 10);
     footer_layout->setSpacing(10);
 
-    save_hint_ = makeMuted(QStringLiteral("外观设置会实时预览；插件设置将在下一次连接或插件重新读取配置时生效。"), footer);
+    save_hint_ = makeMuted(QStringLiteral("外观设置会实时预览，远控功能设置在下次连接时生效。"), footer);
     footer_layout->addWidget(save_hint_, 1);
 
     auto* reset_btn = new QPushButton(QStringLiteral("恢复默认"), footer);
@@ -654,10 +638,6 @@ QScrollArea* SettingsDialog::addPluginListEntry(QScrollArea* list, const PluginS
     auto* title = makeSectionTitle(plugin.name, card);
     title->setWordWrap(true);
     summary->addWidget(title);
-    auto details = QStringLiteral("%1 · v%2").arg(plugin.id, plugin.version);
-    if (!plugin.roles.isEmpty()) details += QStringLiteral(" · 角色 %1").arg(plugin.roles.join(u'/'));
-    if (!plugin.permissions.isEmpty()) details += QStringLiteral(" · 权限 %1").arg(plugin.permissions.join(QStringLiteral(", ")));
-    summary->addWidget(makeMuted(details, card));
     if (!plugin.description.isEmpty()) summary->addWidget(makeMuted(plugin.description, card));
     row->addLayout(summary, 1);
 
@@ -667,10 +647,8 @@ QScrollArea* SettingsDialog::addPluginListEntry(QScrollArea* list, const PluginS
     toggle->setFocusPolicy(Qt::StrongFocus);
     toggle->setAccessibleName(QStringLiteral("启用「%1」").arg(plugin.name));
     toggle->setChecked(plugin.enabled);
-    toggle->setEnabled(plugin.can_enable);
     const auto show_enabled = [toggle](bool enabled) {
-        toggle->setToolTip(!toggle->isEnabled() ? QStringLiteral("插件清单已停用")
-            : enabled ? QStringLiteral("停用插件") : QStringLiteral("启用插件"));
+        toggle->setToolTip(enabled ? QStringLiteral("停用功能") : QStringLiteral("启用功能"));
     };
     show_enabled(plugin.enabled);
     connect(toggle, &QAbstractButton::toggled, this, [this, card, toggle, id = plugin.id, show_enabled](bool enabled) {
@@ -689,49 +667,12 @@ QScrollArea* SettingsDialog::addPluginListEntry(QScrollArea* list, const PluginS
         });
     });
 
-    auto* remove = new PluginActionButton(PluginIcon::remove, QStringLiteral("移除"), card);
-    remove->setAccessibleName(QStringLiteral("移除「%1」").arg(plugin.name));
-    actions->addWidget(remove);
-    connect(remove, &QToolButton::clicked, this, [this, list, card, id = plugin.id, name = plugin.name] {
-        QMessageBox confirm(QMessageBox::Question, QStringLiteral("移除插件"),
-            id == QStringLiteral("port-forward") ? QStringLiteral("移除端口转发并关闭已有转发连接？")
-                : QStringLiteral("移除「%1」？下一次在本机连接时将不再加载它。已保存的配置会保留。").arg(name),
-            QMessageBox::Yes | QMessageBox::No, this);
-        confirm.setTextFormat(Qt::PlainText);
-        confirm.setDefaultButton(QMessageBox::No);
-        if (confirm.exec() != QMessageBox::Yes) return;
-        card->setEnabled(false);
-        write_registration_(id, PluginRegistration::removed, [this, guard = QPointer<QFrame>(card), list, card, id](QString error) {
-            if (!guard) return;
-            if (!error.isEmpty()) {
-                card->setEnabled(true);
-                save_hint_->setText(error);
-                return;
-            }
-            plugin_cards_.removeIf([&](const PluginCardBinding& binding) {
-                if (binding.id != id) return false;
-                delete binding.card;
-                return true;
-            });
-            card->hide();
-            card->deleteLater();
-            QTimer::singleShot(0, list, [this, list] {
-                if (list->widget()->findChildren<QFrame*>(QStringLiteral("settingsCard"), Qt::FindDirectChildrenOnly).isEmpty()) {
-                    auto* layout = static_cast<QVBoxLayout*>(list->widget()->layout());
-                    layout->insertWidget(2, makeMuted(QStringLiteral("没有已安装的插件。"), list->widget()));
-                }
-                indexNavigation();
-                filterNavigation(search_->text());
-            });
-        });
-    });
-
     const bool configurable = std::ranges::any_of(plugin.entries, [](const auto& entry) {
         return std::ranges::any_of(entry.fields, [](const auto& field) { return field.type != QStringLiteral("notice"); });
     });
     QScrollArea* page{};
     if (configurable) {
-        auto* back = new PluginActionButton(PluginIcon::back, QStringLiteral("返回插件列表"), pages_);
+        auto* back = new PluginActionButton(PluginIcon::back, QStringLiteral("返回功能列表"), pages_);
         page = makePage(plugin.name, pages_, back);
         connect(back, &QToolButton::clicked, this, [this] { showPage(extensions_); });
         pages_->addWidget(page);
@@ -996,7 +937,7 @@ void SettingsDialog::setFieldValue(const PluginFieldBinding& binding, const QJso
     const auto& fallback = binding.field.default_value;
     if (auto* check = qobject_cast<QCheckBox*>(binding.widget)) check->setChecked(value.toBool(fallback.toBool()));
     else if (auto* spin = qobject_cast<QSpinBox*>(binding.widget)) spin->setValue(value.toInt(fallback.toInt()));
-    else if (auto* spin = qobject_cast<QDoubleSpinBox*>(binding.widget)) spin->setValue(value.toDouble(fallback.toDouble()));
+    else if (auto* doubleSpin = qobject_cast<QDoubleSpinBox*>(binding.widget)) doubleSpin->setValue(value.toDouble(fallback.toDouble()));
     else if (auto* slider = qobject_cast<QSlider*>(binding.widget)) slider->setValue(value.toInt(fallback.toInt()));
     else if (auto* combo = qobject_cast<QComboBox*>(binding.widget)) {
         int index = combo->findData(value.toString(fallback.toString()));

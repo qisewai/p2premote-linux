@@ -131,7 +131,7 @@ bool IsManagedRuntime(const std::filesystem::path& directory, bool user_agent = 
             IsProtectedDirectory(root) && (IsProtectedDirectory(directory, true) || IsProtectedDirectory(directory)));
 }
 
-int RunUserPluginAgent(const std::filesystem::path& directory, const std::wstring& pipe_name) {
+int RunUserPluginAgent(const std::wstring& pipe_name) {
     if (RestrictedHostAccount() || !std::wstring_view(pipe_name).starts_with(win_bridge_pipe_prefix) ||
         pipe_name.size() != win_bridge_pipe_prefix.size() + 64 ||
         pipe_name.find_first_not_of(L"0123456789abcdef", win_bridge_pipe_prefix.size()) != std::wstring::npos) return 1;
@@ -156,7 +156,7 @@ int RunUserPluginAgent(const std::filesystem::path& directory, const std::wstrin
         const auto packet = DecodePluginPacket(frame);
         if (!packet || (!unlocked.load() && UserSessionPluginNeedsUnlock(packet->id))) return false;
         return outgoing.Push(EncodeUserBridgeFrame(UserBridgeTag::plugin_frame, frame));
-    }, directory / L"plugins", {}, {}, false, {}, false, false, true, [&] {
+    }, {}, {}, false, {}, false, false, true, [&] {
         if (!outgoing.Push(EncodeUserBridgeReady(plugins.LoadedPluginIds()))) failed = true;
     });
     bool started{};
@@ -946,15 +946,6 @@ bool DeployRuntime(const std::filesystem::path& directory, const std::string& co
     for (const auto* name : runtime_files) {
         if (!CopyPackageFile(source / name, directory / name)) return false;
     }
-    const auto plugins = directory / L"plugins";
-    if (!CreateDirectoryW(plugins.c_str(), nullptr)) return false;
-    for (const auto* id : service_plugins) {
-        const auto plugin = plugins / id;
-        if (!CreateDirectoryW(plugin.c_str(), nullptr)) return false;
-        for (const auto* name : {L"main.lua", L"plugin.json"}) {
-            if (!CopyPackageFile(source / L"plugins" / id / name, plugin / name)) return false;
-        }
-    }
     return WriteEncryptedConfig(directory / L"host.dat", config, false);
 }
 
@@ -1218,7 +1209,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             const auto directory = std::filesystem::path(ExecutablePath()).parent_path();
             if (!IsManagedRuntime(directory, true) ||
                 !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return 1;
-            return RunUserPluginAgent(directory, pipe_name);
+            return RunUserPluginAgent(pipe_name);
         } catch (...) { return 1; }
     }
     if (mode == L"--service" || mode == L"--console-client-watch" || mode == L"--desktop-worker") {

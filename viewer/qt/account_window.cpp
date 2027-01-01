@@ -405,7 +405,7 @@ AccountWindow::AccountWindow(LaunchOptions options)
         if (hero_widget_) hero_widget_->update();
     });
 
-    for (const auto& plugin : AppSettings::discoverPlugins()) {
+    for (const auto& plugin : AppSettings::builtInFeatures()) {
         if (plugin.id == QStringLiteral("file-transfer")) file_transfer_enabled_ = plugin.enabled;
         if (plugin.id == QStringLiteral("port-forward")) port_forward_enabled_ = plugin.enabled;
     }
@@ -911,7 +911,7 @@ void AccountWindow::openSettings() {
         settings_dialog_ = new SettingsDialog(this, updater_, [this](const QString& id,
             p2premote::PluginRegistration state, SettingsDialog::RegistrationResult done) {
             const auto save = [id, state] {
-                return AppSettings::setPluginRegistration(id, state) ? QString{} : QStringLiteral("保存插件状态失败。");
+                return AppSettings::setPluginRegistration(id, state) ? QString{} : QStringLiteral("保存功能状态失败。");
             };
             if (id != QStringLiteral("port-forward")) {
                 done(save());

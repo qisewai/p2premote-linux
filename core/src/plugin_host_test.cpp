@@ -44,30 +44,7 @@ public:
         std::filesystem::remove(root, ignored);
     }
 
-    void Plugin(std::string_view id, std::string_view script, std::string_view role = "viewer",
-        std::string_view entry = "main.lua", bool enabled = true, std::string_view permissions = R"("channel")") {
-        const auto directory = root / id;
-        std::filesystem::create_directory(directory);
-        paths.push_back(directory);
-        paths.push_back(directory / "main.lua");
-        std::ofstream(paths.back(), std::ios::binary) << script;
-        paths.push_back(directory / "plugin.json");
-        std::ofstream(paths.back(), std::ios::binary)
-            << "{\"id\":\"" << id << "\",\"entry\":\"" << entry << "\",\"enabled\":" << std::boolalpha << enabled
-            << ",\"roles\":[\"" << role << "\"],\"permissions\":[" << permissions << "]}";
-    }
-
     void RemoveOnExit(const std::filesystem::path& file) { paths.push_back(file); }
-
-    void CopyPlugin(const std::filesystem::path& source) {
-        const auto directory = root / source.filename();
-        Check(std::filesystem::create_directory(directory), "Could not stage plugin fixture");
-        paths.push_back(directory);
-        for (const auto* leaf : {"plugin.json", "main.lua"}) {
-            paths.push_back(directory / leaf);
-            std::filesystem::copy_file(source / leaf, paths.back());
-        }
-    }
 
     const std::filesystem::path root;
 
@@ -130,65 +107,6 @@ void Deliver(PluginHost& host, PluginPacket event) {
     const auto frame = EncodePluginPacket(event);
     Check(frame.has_value(), "Invalid test frame");
     host.Receive(*frame);
-}
-
-void TestSandbox() {
-    Fixture fixture;
-    fixture.Plugin("sandbox", R"lua(
-        assert(io == nil and os == nil and debug == nil and package == nil and coroutine == nil)
-        assert(load == nil and dofile == nil and loadfile == nil and rawset == nil and pcall == nil)
-        assert(string.dump == nil and string.match == nil and table.move == nil)
-        assert(p2p.clipboard == nil and p2p.log == nil and p2p.input == nil)
-        assert(p2p.ui == nil and p2p.config == nil and p2p.video == nil)
-        assert(p2p.session.role() == "viewer")
-        assert(p2p.crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        p2p.session.on("connected", function()
-            assert(p2p.session.connected())
-            local repeating
-            repeating = p2p.timer.every(10, function()
-                p2p.timer.cancel(repeating)
-                assert(p2p.channel.send("ready", "timer"))
-            end)
-            p2p.timer.after(15, function() assert(p2p.channel.send("ready", "once")) end)
-        end)
-        p2p.channel.on_message(function(kind, data) assert(p2p.channel.send(kind, data)) end)
-    )lua");
-    fixture.Plugin("other", R"lua(
-        p2p.channel.on_message(function(kind, data) assert(p2p.channel.send(kind, "other:" .. data)) end)
-    )lua");
-    fixture.Plugin("a-loop", "while true do end");
-    fixture.Plugin("b-memory", "local huge = string.rep('x', 4 * 1024 * 1024); p2p.channel.send('leak', '')");
-    fixture.Plugin("c-api", "p2p.channel.send = nil; p2p.channel.on_message = nil; p2p.channel.send('leak', '')");
-    fixture.Plugin("d-globals", "local send = p2p.channel.send; p2p = {}; send('leak', '')");
-    fixture.Plugin("e-path", "", "viewer", "../sandbox/main.lua");
-    fixture.Plugin("f-role", "p2p.channel.send('leak', '')", "host");
-    fixture.Plugin("g-disabled", "p2p.channel.send('leak', '')", "viewer", "main.lua", false);
-    fixture.Plugin("_workspace", "p2p.channel.send('leak', '')");
-
-    WireLog log;
-    PluginHost host(false, [&log](std::string_view frame) { return log.Send(frame); }, fixture.root);
-    Deliver(host, {"sandbox", "premature", ""});
-    host.SetConnected(true);
-    Check(log.Wait({"sandbox", "ready", "timer"}), "Sandbox or repeating timer failed");
-    Check(log.Wait({"sandbox", "ready", "once"}), "One-shot timer failed");
-
-    host.Receive("malformed");
-    Deliver(host, {"unknown", "echo", "ignored"});
-    Deliver(host, {"other", "echo", "A"});
-    Deliver(host, {"sandbox", "echo", std::string_view("A\0B", 3)});
-    Check(log.Wait({"sandbox", "echo", std::string_view("A\0B", 3)}), "Routed message lost its binary payload");
-    Check(log.Count({"other", "echo", "other:A"}) == 1 && log.Count({"sandbox", "echo", "A"}) == 0,
-        "Plugin payload crossed routing namespaces");
-    Check(log.Count({"sandbox", "premature", ""}) == 0 && log.Count({"unknown", "echo", "ignored"}) == 0,
-        "Accepted a message outside the available routes");
-    for (const auto* id : {"b-memory", "c-api", "d-globals", "f-role", "g-disabled", "_workspace"}) {
-        Check(log.Count({id, "leak", ""}) == 0, "Sandbox, role or manifest restriction failed");
-    }
-    Check(log.Count({"sandbox", "ready", "timer"}) == 1, "Cancelled timer fired again");
-    host.SetConnected(false);
-    Deliver(host, {"sandbox", "after-stop", ""});
-    host.Stop();
-    Check(log.Count({"sandbox", "after-stop", ""}) == 0, "Plugin received a message after disconnect");
 }
 
 class PrivateClipboard {
@@ -340,79 +258,11 @@ private:
     bool switched{};
 };
 
-void TestWorkspace() {
-    Fixture fixture;
-    const auto config = fixture.root / "config";
-    fixture.RemoveOnExit(config);
-    fixture.RemoveOnExit(config / "office.viewer.json");
-    fixture.Plugin("office", R"lua(
-        local api, id = p2p.ui, nil
-        local saved = p2p.config.get("enabled", false)
-        assert(not api.add_menu({label = "缺少归属", on_click = function() end}))
-        assert(not api.add_menu({menu = "tools", label = "路径过长",
-            path = {"1", "2", "3", "4"}, on_click = function() end}))
-        id = api.add_menu({menu = "office-tools", menu_title = "办公", menu_order = 20,
-            path = {"输入", "同步"}, section = "shortcuts", order = 10,
-            label = "测试开关", checked = saved, on_click = function()
-            assert(api.set_checked(id, true))
-            assert(not api.set_checked(id + 1, true))
-            assert(p2p.config.set("enabled", true))
-            assert(p2p.config.set("text", "办公 😀"))
-            assert(p2p.config.set("number", 4.5))
-            assert(p2p.config.get("text") == "办公 😀" and p2p.config.get("number") == 4.5)
-            assert(p2p.config.set("number", nil) and p2p.config.get("number", 9) == 9)
-            assert(not p2p.config.set("../wrong", true))
-            local stats = p2p.session.stats()
-            assert(stats.route == "relay" and stats.rtt_ms == 42 and stats.loss == 0.25 and stats.download_bps == 1234)
-            local keys = p2p.input.get_state()
-            assert(keys.caps_lock == true and keys.num_lock == false)
-            assert(not p2p.input.set_lock("caps_lock", false))
-            assert(not p2p.input.set_ime(false))
-            assert(p2p.input.send_keys({"Ctrl", "Shift", "Esc"}))
-            assert(p2p.input.send_text("办公 😀"))
-            assert(p2p.video.set_bitrate("economy"))
-            assert(api.notify("更新完成"))
-            assert(p2p.channel.send("done", ""))
-        end})
-        assert(id and p2p.channel.send("loaded", saved and "yes" or "no"))
-    )lua", "viewer", "main.lua", true, R"("channel", "ui", "config", "video", "input")");
-
-    WireLog log;
-    const auto send = [&log](std::string_view frame) { return log.Send(frame); };
-    PluginHost viewer(false, send, fixture.root, {}, config);
-    viewer.UpdateMetrics({IcePath::relay, 42, 0.25, 1234});
-    viewer.UpdateLockState(true, false);
-    viewer.SetConnected(true);
-    Check(log.Wait({"office", "loaded", "no"}), "Office plugin did not load");
-    const auto initial = viewer.Menu();
-    Check(initial.size() == 1 && initial[0].label == L"测试开关" && initial[0].checked == false, "Wrong menu state");
-    Check(initial[0].plugin_id == "office" && initial[0].menu == "office-tools" &&
-        initial[0].menu_title == L"办公" && initial[0].path == L"输入\x1f" L"同步" &&
-        initial[0].section == "shortcuts" && initial[0].menu_order == 20 && initial[0].order == 10 &&
-        !initial[0].toolbar_button, "Menu placement was not preserved");
-    viewer.Invoke(initial[0].id + 1);
-    viewer.Invoke(initial[0].id);
-    Check(log.Wait({"office", "done", ""}), "Menu invokes the wrong handler or a workspace API failed");
-    const auto actions = viewer.TakeActions();
-    Check(actions.size() == 4 && actions[0].input.kind == InputCommandKind::shortcut && actions[0].input.units.size() == 3 &&
-        actions[1].input.kind == InputCommandKind::text && actions[1].input.units == std::vector<std::uint16_t>{0x529e, 0x516c, 32, 0xd83d, 0xde00} &&
-        actions[2].bitrate == VideoBitratePreset::economy && actions[3].notice.text == L"更新完成", "Lua actions were not copied to the UI queue");
-    viewer.Stop();
-    Check(viewer.Menu().empty() && viewer.TakeActions().empty(), "Office UI persisted after disconnect");
-
-    PluginHost resumed(false, send, fixture.root, {}, config);
-    resumed.SetConnected(true);
-    Check(log.Wait({"office", "loaded", "yes"}), "JSON settings did not survive a fresh session");
-    Check(resumed.Menu().size() == 1 && resumed.Menu()[0].checked == true && resumed.Menu()[0].id != initial[0].id,
-        "Reloaded menu did not restore its setting or reused a stale command ID");
-}
-
-void TestOfficePolicies(const std::filesystem::path& root) {
+void TestOfficePolicies() {
     Fixture fixture;
     const auto config = fixture.root / "config";
     fixture.RemoveOnExit(config);
     fixture.RemoveOnExit(config / "keyboard-sync.viewer.json");
-    fixture.CopyPlugin(root / "keyboard-sync");
 
     std::atomic_bool keyboard_hello{}, keyboard_sent{}, keyboard_toggled{};
     PluginHost viewer(false, [&](std::string_view bytes) {
@@ -423,7 +273,7 @@ void TestOfficePolicies(const std::filesystem::path& root) {
             if (packet->type == "state" && packet->payload.size() == 3 && packet->payload.starts_with("01")) keyboard_toggled = true;
         }
         return true;
-    }, fixture.root, {}, config);
+    }, {}, config);
 
     const auto wait = [](auto timeout, const auto& predicate) {
         const auto until = std::chrono::steady_clock::now() + timeout;
@@ -437,7 +287,7 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     viewer.UpdateLockState(true, false);
     viewer.SetConnected(true);
     std::vector<PluginMenuItem> menu;
-    Check(wait(3s, [&] { menu = viewer.Menu(); return menu.size() == 1; }), "Built-in office plugins did not load");
+    Check(wait(3s, [&] { menu = viewer.Menu(); std::erase_if(menu, [](const auto& item) { return item.plugin_id != "keyboard-sync"; }); return menu.size() == 1; }), "Keyboard sync menu did not load");
     Check(menu[0].checked == false, "Keyboard sync should default to off");
     for (const auto& item : menu) viewer.Invoke(item.id);
     Check(wait(2s, [&] { return keyboard_hello.load(); }) && !keyboard_sent.load() && !viewer.CapturesLockKeys(),
@@ -453,7 +303,7 @@ void TestOfficePolicies(const std::filesystem::path& root) {
     Check(!viewer.CapturesLockKeys(), "Lock keys were still intercepted after disconnect");
 }
 
-int TestClipboard(const std::filesystem::path& root) {
+int TestClipboard() {
     PrivateClipboard clipboard;
     if (!clipboard.Available()) {
         std::cout << "Could not allocate a private Windows clipboard\n";
@@ -461,7 +311,7 @@ int TestClipboard(const std::filesystem::path& root) {
     }
     Fixture config;
     WireLog log;
-    PluginHost host(true, [&log](std::string_view frame) { return log.Send(frame); }, root, {}, config.root);
+    PluginHost host(true, [&log](std::string_view frame) { return log.Send(frame); }, {}, config.root);
     host.SetConnected(true);
     Deliver(host, {"clipboard-sync", "text", "before handshake"});
     Deliver(host, {"clipboard-sync", "hello", ""});
@@ -476,7 +326,7 @@ int TestClipboard(const std::filesystem::path& root) {
     host.Stop();
 
     WireLog viewer_log;
-    PluginHost viewer(false, [&viewer_log](std::string_view frame) { return viewer_log.Send(frame); }, root, {}, config.root);
+    PluginHost viewer(false, [&viewer_log](std::string_view frame) { return viewer_log.Send(frame); }, {}, config.root);
     viewer.SetConnected(true);
     Check(viewer_log.Wait({"clipboard-sync", "hello", ""}), "Viewer did not advertise its plugin");
     Check(viewer_log.Count({"clipboard-sync", "text", "被控 → 主控\r\nOffice"}) == 0,
@@ -486,7 +336,7 @@ int TestClipboard(const std::filesystem::path& root) {
     viewer.Stop();
 
     WireLog web_log;
-    PluginHost web_host(true, [&web_log](std::string_view frame) { return web_log.Send(frame); }, root, {}, config.root);
+    PluginHost web_host(true, [&web_log](std::string_view frame) { return web_log.Send(frame); }, {}, config.root);
     web_host.SetConnected(true);
     Deliver(web_host, {"clipboard-sync", "write_text", "1\nIgnored before negotiation"});
     Deliver(web_host, {"clipboard-sync", "manual_hello", "1"});
@@ -498,9 +348,16 @@ int TestClipboard(const std::filesystem::path& root) {
     Check(web_log.Wait({"clipboard-sync", "text_result", "2\n被控端现有文本\r\nOffice"}),
         "The requested text did not match the Win32 clipboard");
     Deliver(web_host, {"clipboard-sync", "write_text", "3\n网页粘贴\n第二行"});
-    // EmptyClipboard can notify the thread that owns the old clipboard contents.
+    // EmptyClipboard can notify the previous owner. Pump its messages without
+    // opening the clipboard ourselves until the one-shot browser write completes.
+    const PluginPacket written{"clipboard-sync", "text_written", "3\n"};
+    for (int attempt = 0; attempt < 150 && !web_log.Count(written); ++attempt) {
+        MSG message{};
+        PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+        std::this_thread::sleep_for(20ms);
+    }
+    Check(web_log.Count(written) == 1, "Browser clipboard write was not acknowledged exactly once");
     Check(clipboard.Wait(L"网页粘贴\n第二行"), "Browser clipboard did not write the requested text");
-    Check(web_log.Wait({"clipboard-sync", "text_written", "3\n"}), "Browser clipboard write was not acknowledged");
     {
         Check(OpenClipboard(nullptr), "Could not lock the private clipboard");
         struct UnlockClipboard { ~UnlockClipboard() { CloseClipboard(); } } unlock;
@@ -525,14 +382,13 @@ int TestClipboard(const std::filesystem::path& root) {
     return 0;
 }
 
-int TestFileClipboard(const std::filesystem::path& root) {
+int TestFileClipboard() {
     PrivateClipboard clipboard;
     if (!clipboard.Available()) return 77;
     Check(SUCCEEDED(OleInitialize(nullptr)), "Could not initialize the OLE test client");
     struct OleScope { ~OleScope() { OleUninitialize(); } } ole;
 
     Fixture fixture;
-    fixture.CopyPlugin(root / "file-clipboard");
     Fixture sources("-sources");
     const auto folder = sources.root / L"资料";
     const auto subfolder = folder / L"子目录";
@@ -557,7 +413,7 @@ int TestFileClipboard(const std::filesystem::path& root) {
         const std::lock_guard lock(link_mutex);
         if (link) link->Receive(frame);
         return source_log.Send(frame);
-    }, fixture.root, {}, fixture.root);
+    }, {}, fixture.root);
     source.SetConnected(true);
     Deliver(source, {plugin, "hello", "1"});
     Deliver(source, {plugin, "hello", "2"});
@@ -575,7 +431,7 @@ int TestFileClipboard(const std::filesystem::path& root) {
         if (hold_reads && packet && packet->id == plugin && packet->type == "read") SetEvent(read_pending.get());
         else source.Receive(frame);
         return receiver_log.Send(frame);
-    }, fixture.root, {}, fixture.root);
+    }, {}, fixture.root);
     struct ScopedLink {
         std::mutex& mutex;
         PluginHost*& link;
@@ -709,7 +565,7 @@ std::string JsonEscape(std::string_view text) {
     return out;
 }
 
-void TestFileTransfer(const std::filesystem::path& root) {
+void TestFileTransfer() {
     Fixture fixture;
     const auto config = fixture.root / "config";
     const auto local_dir = fixture.root / "local";
@@ -717,16 +573,6 @@ void TestFileTransfer(const std::filesystem::path& root) {
     std::filesystem::create_directory(local_dir);
     std::filesystem::create_directory(remote_dir);
     fixture.RemoveOnExit(config);
-    {
-        WireLog wire;
-        PluginHost empty_host(true, [&](std::string_view frame) { return wire.Send(frame); },
-            fixture.root, PluginHost::Notify{}, config);
-        empty_host.SetConnected(true);
-        Deliver(empty_host, {"file-transfer", "hello", "1"});
-        Check(wire.Wait({"file-transfer", "unavailable", "plugin_not_loaded"}),
-            "Host without file transfer did not answer the handshake");
-    }
-    fixture.CopyPlugin(root / "file-transfer");
 
     // Prepare multi-chunk binary files (with NUL bytes) and an empty file.
     std::string up_bytes(150 * 1024 + 37, '\0');
@@ -740,41 +586,22 @@ void TestFileTransfer(const std::filesystem::path& root) {
         std::ofstream(remote_dir / "sample_down.bin", std::ios::binary).write(down_bytes.data(), down_bytes.size());
     }
 
-    // Also validate path-traversal rejection and declarative UI round-trip via a tiny probe plugin.
-    fixture.Plugin("ui-fs-probe", R"lua(
-        assert(p2p.fs ~= nil and p2p.json ~= nil)
-        local j = p2p.json.encode({ ok = true, arr = {1, 2, "三"} })
-        local d = p2p.json.decode(j)
-        assert(d.ok == true and d.arr[3] == "三")
-        assert(p2p.fs.join("C:\\Temp", "../escape") == nil)
-        assert(p2p.fs.join("C:\\Temp", "a\\b") == nil)
-        assert(p2p.fs.join("C:\\Temp", "a/b") == nil)
-        assert(p2p.fs.join("C:\\Temp", "C:evil") == nil)
-        assert(p2p.fs.join("C:\\Temp", "..") == nil)
-        p2p.session.on("connected", function()
-            local dlg = nil
-            dlg = p2p.ui.open_dialog({ title = "probe", body = { type = "vbox", children = {} } }, function(ev)
-                if ev.control == "ping" and ev.event == "click" then
-                    assert(ev.values.note == "hello")
-                    p2p.ui.update_dialog(dlg, { status = { text = "pong" } })
-                    p2p.ui.close_dialog(dlg)
-                end
-            end)
-            assert(dlg and dlg > 0)
-        end)
-    )lua", "viewer", "main.lua", true, R"("ui", "fs")");
 
     std::unique_ptr<PluginHost> host;
     std::unique_ptr<PluginHost> viewer;
-    WireLog interrupted;
+    WireLog interrupted, invalid_name, bad_digest;
     std::atomic_bool lock_on_upload{true};
     host = std::make_unique<PluginHost>(true, [&](std::string_view frame) {
         if (const auto packet = DecodePluginPacket(frame); packet && packet->id == "file-transfer" &&
             (packet->type == "up_ok" || packet->type == "up_ack") &&
             packet->payload.find("\"id\":127") != std::string_view::npos) interrupted.Send(frame);
+        if (const auto packet = DecodePluginPacket(frame); packet && packet->type == "up_err") {
+            if (packet->payload.find(R"("id":124)") != std::string_view::npos) invalid_name.Send(frame);
+            if (packet->payload.find(R"("id":125)") != std::string_view::npos) bad_digest.Send(frame);
+        }
         if (viewer) viewer->Receive(frame);
         return true;
-    }, fixture.root, PluginHost::Notify{}, config);
+    }, PluginHost::Notify{}, config);
     viewer = std::make_unique<PluginHost>(false, [&](std::string_view frame) {
         if (host) {
             const auto packet = DecodePluginPacket(frame);
@@ -797,7 +624,7 @@ void TestFileTransfer(const std::filesystem::path& root) {
             host->Receive(frame);
         }
         return true;
-    }, fixture.root, PluginHost::Notify{}, config);
+    }, PluginHost::Notify{}, config);
 
     const auto wait = [](auto timeout, const auto& predicate) {
         const auto until = std::chrono::steady_clock::now() + timeout;
@@ -811,21 +638,12 @@ void TestFileTransfer(const std::filesystem::path& root) {
     host->SetConnected(true);
     viewer->SetConnected(true);
 
-    // 1. Verify probe dialog open -> event -> update -> close round-trip.
-    std::uint32_t probe_dlg{};
     std::uint32_t ft_dlg{};
-    bool probe_pong{}, probe_closed{};
     bool peer_ready{}, local_ready{}, remote_ready{};
     const auto drain_ui = [&] {
         for (const auto& cmd : viewer->TakeUiCommands()) {
-            if (cmd.kind == "open" && cmd.json.find("\"probe\"") != std::string::npos) {
-                probe_dlg = cmd.dialog_id;
-            } else if (cmd.kind == "open" && cmd.json.find("local_table") != std::string::npos) {
+            if (cmd.kind == "open" && cmd.json.find("file_transfer") != std::string::npos) {
                 ft_dlg = cmd.dialog_id;
-            } else if (cmd.kind == "update" && cmd.dialog_id == probe_dlg && cmd.json.find("\"pong\"") != std::string::npos) {
-                probe_pong = true;
-            } else if (cmd.kind == "close" && cmd.dialog_id == probe_dlg) {
-                probe_closed = true;
             } else if (cmd.kind == "update" && cmd.dialog_id == ft_dlg) {
                 if (cmd.json.find("remote_quick") != std::string::npos) peer_ready = true;
                 if (cmd.json.find("sample_up.bin") != std::string::npos) local_ready = true;
@@ -834,13 +652,9 @@ void TestFileTransfer(const std::filesystem::path& root) {
         }
     };
 
-    Check(wait(3s, [&] { drain_ui(); return probe_dlg != 0; }), "Probe dialog did not open");
-    viewer->SendUiEvent({probe_dlg, "ping", "click", R"({"values":{"note":"hello"}})"});
-    Check(wait(3s, [&] { drain_ui(); return probe_pong && probe_closed; }), "Declarative UI event/update/close round-trip failed");
-
     // 2. Open built-in file-transfer dialog from Viewer menu.
     std::vector<PluginMenuItem> menu;
-    Check(wait(3s, [&] { menu = viewer->Menu(); return !menu.empty(); }), "File-transfer menu did not register");
+    Check(wait(3s, [&] { menu = viewer->Menu(); std::erase_if(menu, [](const auto& item) { return item.plugin_id != "file-transfer"; }); return !menu.empty(); }), "File-transfer menu did not register");
     viewer->Invoke(menu[0].id);
     Check(wait(3s, [&] { drain_ui(); return ft_dlg != 0 && peer_ready; }), "File-transfer dialog or peer handshake failed");
 
@@ -953,6 +767,16 @@ void TestFileTransfer(const std::filesystem::path& root) {
     Check(ReadBinaryFile(local_dir / "down_folder" / "inner" / "got.bin") == folder_down_bytes,
         "Downloaded nested folder file content mismatch");
 
+    // Invalid leaves and failed checksums must never replace a destination.
+    Deliver(*host, {"file-transfer", "up_open",
+        "{\"id\":124,\"dir\":" + JsonEscape(remote_str) + R"(,"name":"../escape.bin","size":0})"});
+    Check(invalid_name.WaitForType("file-transfer", "up_err").has_value(), "Invalid filename was accepted");
+    Deliver(*host, {"file-transfer", "up_open",
+        "{\"id\":125,\"dir\":" + JsonEscape(remote_str) + R"(,"name":"sample_up.bin","size":0})"});
+    Deliver(*host, {"file-transfer", "up_end", R"({"id":125,"bytes":0,"sha256":"corrupt"})"});
+    Check(bad_digest.WaitForType("file-transfer", "up_err").has_value(), "Incorrect digest was accepted");
+    Check(ReadBinaryFile(remote_dir / "sample_up.bin") == up_bytes, "Failed upload replaced the destination");
+
     // 7. End the locked session after writing part of another upload.
     Deliver(*host, {"file-transfer", "up_open",
         "{\"id\":127,\"dir\":" + JsonEscape(remote_str) + ",\"name\":\"interrupted.bin\",\"size\":65536}"});
@@ -978,38 +802,18 @@ void TestFileTransfer(const std::filesystem::path& root) {
     std::filesystem::remove_all(remote_dir, ignored);
 }
 
-void TestConnectionStatus(const std::filesystem::path& root) {
+void TestConnectionStatus() {
     Fixture fixture;
-    fixture.CopyPlugin(root / "connection-status");
-    fixture.Plugin("overlay-test", R"lua(
-        assert(p2p.channel == nil and p2p.config ~= nil)
-        assert(p2p.overlay.set("default", {text="first"}))
-        assert(p2p.overlay.set("debug", {text="value", anchor="top-center", priority=7,
-            font_size=15, opacity=150, monospace=true, text_color="#000000"}))
-        assert(p2p.overlay.set("third", {text="third"}))
-        assert(p2p.overlay.set("fourth", {text="fourth", visible=false}))
-        assert(not p2p.overlay.set("fifth", {text="refused"}))
-        p2p.overlay.clear("third")
-        assert(p2p.overlay.set("fifth", {text="now allowed"}))
-    )lua", "viewer", "main.lua", true, R"("overlay", "config")");
-    fixture.Plugin("channel-overlay", R"lua(
-        p2p.channel.on_message(function(kind, text)
-            if kind == "status" then p2p.overlay.set("default", {text=text}) end
-        end)
-    )lua", "viewer", "main.lua", true, R"("overlay", "channel")");
     const auto store = std::make_shared<PluginOverlays>();
-    PluginHost overlay(false, {}, fixture.root, {}, fixture.root, true, store);
-    PluginHost channel(false, {}, fixture.root, {}, fixture.root, false, store);
+    PluginHost overlay(false, {}, {}, fixture.root, true, store);
     overlay.SetConnected(true);
-    channel.SetConnected(true);
-    Deliver(channel, {"channel-overlay", "status", "peer data"});
     overlay.UpdateMetrics({IcePath::host, 12.5, 0.01, 1'000'000, 250'000, 2.5, "udp", 1920, 1080, 5.0, 300});
 
     PluginOverlaySnapshot snapshot;
     const auto deadline = std::chrono::steady_clock::now() + 3s;
     do {
         store->Read(snapshot);
-        if (snapshot.items.size() == 7) {
+        if (snapshot.items.size() == 2) {
             const auto status = std::ranges::find(snapshot.items, L"connection-status:default", &PluginOverlayItem::id);
             Check(status != snapshot.items.end() && status->visible, "Connection status overlay missing");
             const auto& text = status->text;
@@ -1019,15 +823,8 @@ void TestConnectionStatus(const std::filesystem::path& root) {
                 return std::ranges::find(snapshot.items, id, &PluginOverlayItem::id);
             };
             const auto clock = find(L"connection-status:clock");
-            const auto debug = find(L"overlay-test:debug");
-            const auto remote = find(L"channel-overlay:default");
             Check(clock != snapshot.items.end() && clock->monospace && !clock->default_visible
                 && clock->anchor == OverlayAnchor::top_right, "Stopwatch defaults were lost");
-            Check(debug != snapshot.items.end() && debug->anchor == OverlayAnchor::top_center && debug->priority == 7
-                && debug->font_size == 15 && debug->opacity == 150 && debug->text_rgb == 0 && debug->monospace,
-                "Lua overlay values were lost");
-            Check(remote != snapshot.items.end() && remote->text == L"peer data", "Channel overlay was not published");
-            channel.Stop();
             overlay.Stop();
             store->Read(snapshot);
             Check(snapshot.items.empty(), "Session shutdown retained overlay slots");
@@ -1050,28 +847,39 @@ void TestConnectionStatus(const std::filesystem::path& root) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--office") {
-            TestOfficePolicies(argv[2]);
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--office") {
+            TestOfficePolicies();
             return 0;
         }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--file-transfer") {
-            TestFileTransfer(argv[2]);
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--file-transfer") {
+            TestFileTransfer();
             return 0;
         }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--user-bridge") {
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--user-bridge") {
             Fixture fixture;
-            fixture.CopyPlugin(std::filesystem::path(argv[2]) / "file-transfer");
-            TestFileTransferUnavailable(fixture.root, fixture.root / "config");
+            TestFileTransferUnavailable(fixture.root / "config");
             return 0;
         }
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--file-clipboard") return TestFileClipboard(argv[2]);
-        if (argc == 3 && std::wstring_view(argv[1]) == L"--connection-status") {
-            TestConnectionStatus(argv[2]);
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--file-clipboard") return TestFileClipboard();
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--connection-status") {
+            TestConnectionStatus();
             return 0;
         }
-        if (argc == 2) return TestClipboard(argv[1]);
-        TestSandbox();
-        TestWorkspace();
+        if (argc == 2 && std::wstring_view(argv[1]) == L"--clipboard") return TestClipboard();
+        Fixture fixture;
+        PluginHost viewer(false, {}, {}, fixture.root);
+        viewer.SetConnected(true);
+        for (int n=0;n<100 && viewer.Menu().size()<8;++n) std::this_thread::sleep_for(20ms);
+        const auto menu=viewer.Menu();
+        Check(menu.size()==8,"Native tool menu incomplete");
+        for (const auto& item:menu) if (item.plugin_id=="shortcut-macros") viewer.Invoke(item.id);
+        unsigned inputs{};
+        for (int n=0;n<100 && inputs<5;++n) {
+            std::this_thread::sleep_for(10ms);
+            for (auto& action:viewer.TakeActions()) if (action.kind==PluginAction::Kind::input) ++inputs;
+        }
+        Check(inputs==5,"Shortcut actions missing");
+        viewer.Stop();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -156,8 +156,8 @@ void TestArchiveVerifyAndSwap() {
 
     // Prepare v2 staged directory.
     WriteFile(src_v2 / "app.bin", "v2-binary-updated");
-    WriteFile(src_v2 / "plugins" / "demo" / "main.lua", "return 42");
-    CHECK(WriteFileList(src_v2, {"app.bin", "plugins"}));
+    WriteFile(src_v2 / "assets" / "demo" / "data.txt", "sample data");
+    CHECK(WriteFileList(src_v2, {"app.bin", "assets"}));
 
     Ed25519PublicKey pub{};
     Ed25519PrivateKey priv{};
@@ -167,7 +167,7 @@ void TestArchiveVerifyAndSwap() {
     std::int64_t size{};
     Sha256Digest sha{};
     std::string err;
-    CHECK(WriteTarGzArchive(src_v2, {"app.bin", "plugins", std::string(kManagedFileListName)},
+    CHECK(WriteTarGzArchive(src_v2, {"app.bin", "assets", std::string(kManagedFileListName)},
                             archive_path, &size, &sha, &err));
 
     UpdateManifest m;
@@ -203,7 +203,7 @@ void TestArchiveVerifyAndSwap() {
     CHECK(SwapDirectoryFiles(extract_dir, app_dir, "app.bin", &err));
 
     CHECK(ReadFile(app_dir / "app.bin") == "v2-binary-updated");
-    CHECK(ReadFile(app_dir / "plugins" / "demo" / "main.lua") == "return 42");
+    CHECK(ReadFile(app_dir / "assets" / "demo" / "data.txt") == "sample data");
     CHECK(!std::filesystem::exists(app_dir / "obsolete.dll"));
     CHECK(ReadFile(app_dir / "user-local.ini") == "keep-me=1");
 

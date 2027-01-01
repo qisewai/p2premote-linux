@@ -57,7 +57,6 @@ add_library(p2premote_linux_host_session STATIC
     host/linux/service_support.cpp
     proto/input_protocol.cpp)
 target_compile_definitions(p2premote_linux_host_session PRIVATE
-    P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins"
     P2PREMOTE_INSTALLED_GUI="${CMAKE_INSTALL_FULL_LIBEXECDIR}/p2premote/gui/p2premote")
 target_compile_features(p2premote_linux_host_session PUBLIC cxx_std_20)
 target_compile_options(p2premote_linux_host_session PRIVATE -Wall -Wextra -Wpedantic)
@@ -162,7 +161,6 @@ qt6_deploy_runtime_dependencies(
     install(SCRIPT "${p2premote_host_qt_deploy}")
 endif()
 
-pkg_check_modules(LINUX_LUA REQUIRED IMPORTED_TARGET lua5.4)
 pkg_check_modules(LINUX_FUSE3 REQUIRED IMPORTED_TARGET fuse3)
 add_library(linux_host_clipboard STATIC
     host/linux/clipboard_session.cpp host/linux/clipboard_endpoint.cpp host/linux/desktop_target.cpp
@@ -170,25 +168,14 @@ add_library(linux_host_clipboard STATIC
     core/src/plugin_host.cpp proto/plugin_protocol.cpp)
 target_compile_features(linux_host_clipboard PUBLIC cxx_std_20)
 target_compile_options(linux_host_clipboard PUBLIC -Wall -Wextra -Wpedantic)
-target_compile_definitions(linux_host_clipboard PUBLIC P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins")
 target_include_directories(linux_host_clipboard PUBLIC proto/include core/include core/src viewer/linux)
-target_link_libraries(linux_host_clipboard PUBLIC Qt6::Widgets OpenSSL::Crypto PkgConfig::LINUX_LUA
+target_link_libraries(linux_host_clipboard PUBLIC Qt6::Widgets OpenSSL::Crypto nlohmann_json::nlohmann_json
     PkgConfig::LINUX_FUSE3 PkgConfig::LINUX_HOST_AUDIO dl)
 qt6_add_executable(p2premote_clipboard host/linux/clipboard_agent.cpp)
 target_link_libraries(p2premote_clipboard PRIVATE linux_host_clipboard)
 set_target_properties(p2premote_clipboard PROPERTIES INSTALL_RPATH "\$ORIGIN/lib")
 add_dependencies(p2premote_linux_host p2premote_clipboard)
 install(TARGETS p2premote_clipboard RUNTIME DESTINATION "${P2PREMOTE_LINUX_APP_DIR}")
-if(NOT P2PREMOTE_BUILD_LINUX_VIEWER)
-    set(host_plugin_assets)
-    foreach(id IN ITEMS clipboard-sync file-clipboard file-transfer keyboard-sync port-forward)
-        list(APPEND host_plugin_assets COMMAND "${CMAKE_COMMAND}" -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/plugins/${id}" "$<TARGET_FILE_DIR:p2premote_linux_host>/plugins/${id}")
-        install(DIRECTORY "plugins/${id}" DESTINATION "${CMAKE_INSTALL_DATADIR}/p2premote/plugins")
-    endforeach()
-    add_custom_target(p2premote_host_plugins ${host_plugin_assets} VERBATIM)
-    add_dependencies(p2premote_linux_host p2premote_host_plugins)
-endif()
 set(P2PREMOTE_XDG_AUTOSTART_DIR "/etc/xdg/autostart" CACHE PATH "System XDG desktop autostart directory")
 configure_file(host/linux/clipboard.desktop.in p2premote-clipboard.desktop @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/p2premote-clipboard.desktop" DESTINATION "${P2PREMOTE_XDG_AUTOSTART_DIR}")
@@ -207,18 +194,11 @@ endif()
 enable_testing()
 add_executable(linux_clipboard_session_test host/linux/clipboard_session_test.cpp)
 target_link_libraries(linux_clipboard_session_test PRIVATE linux_host_clipboard)
-add_custom_command(TARGET linux_clipboard_session_test POST_BUILD
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/clipboard-sync"
-        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/clipboard-sync"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-clipboard"
-        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-clipboard"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-transfer"
-        "$<TARGET_FILE_DIR:linux_clipboard_session_test>/plugins/file-transfer" VERBATIM)
 add_test(NAME linux_clipboard_session_test COMMAND linux_clipboard_session_test)
 add_test(NAME linux_user_plugin_lock_transfer_test COMMAND linux_clipboard_session_test --lock-transfer)
 add_test(NAME linux_user_plugin_terminate_transfer_test COMMAND linux_clipboard_session_test --terminate-transfer)
 add_test(NAME linux_user_plugin_kill_transfer_test COMMAND linux_clipboard_session_test --kill-transfer)
-add_test(NAME plugin_host_user_bridge_test COMMAND linux_clipboard_session_test --unavailable "${CMAKE_CURRENT_SOURCE_DIR}/plugins")
+add_test(NAME plugin_host_user_bridge_test COMMAND linux_clipboard_session_test --unavailable)
 set_tests_properties(linux_clipboard_session_test linux_user_plugin_lock_transfer_test
     linux_user_plugin_terminate_transfer_test linux_user_plugin_kill_transfer_test plugin_host_user_bridge_test
     PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 22)

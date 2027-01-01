@@ -31,7 +31,7 @@ public:
     using SendFrame = std::function<bool(std::string_view)>;
     using Notify = std::function<void()>;
 
-    PluginHost(bool host, SendFrame send, std::filesystem::path root = {}, Notify notify = {},
+    PluginHost(bool host, SendFrame send, Notify notify = {},
         std::filesystem::path config_root = {}, bool local_overlay = false, std::shared_ptr<PluginOverlays> overlays = {},
         bool diagnostics_only = false, bool clipboard_only = false, bool user_session_only = false,
         Notify plugins_changed = {});

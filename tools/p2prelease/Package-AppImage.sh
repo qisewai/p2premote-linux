@@ -28,7 +28,6 @@ if [[ ! -x "$runtime/gui/p2premote" || ! -x "$runtime/p2premote_linux_host" ]]; 
     echo "Configure and build the complete linux-x64 preset with CMAKE_INSTALL_PREFIX=/usr/local." >&2
     exit 1
 fi
-cp -a -- "$app_dir/usr/local/share/p2premote/plugins" "$runtime/gui/plugins"
 python3 "$script_dir/Bundle-LinuxRuntime.py" "$runtime"
 (
     cd "$app_dir"

@@ -1,7 +1,6 @@
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets Network WebSockets OpenGLWidgets)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(LINUX_LUA REQUIRED IMPORTED_TARGET lua5.4)
 pkg_check_modules(LINUX_SECRET REQUIRED IMPORTED_TARGET libsecret-1)
 pkg_check_modules(LINUX_PULSE REQUIRED IMPORTED_TARGET libpulse)
 pkg_check_modules(LINUX_FUSE3 REQUIRED IMPORTED_TARGET fuse3)
@@ -38,14 +37,12 @@ add_library(p2premote_linux_core STATIC
     proto/tunnel_protocol.cpp)
 target_compile_features(p2premote_linux_core PRIVATE cxx_std_20)
 target_compile_options(p2premote_linux_core PRIVATE -Wall -Wextra -Wpedantic)
-target_compile_definitions(p2premote_linux_core PRIVATE
-    P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins")
 target_include_directories(p2premote_linux_core PUBLIC core/include
     PRIVATE proto/include core/src third_party/minirtc/include viewer/linux)
 target_include_directories(p2premote_linux_core SYSTEM PRIVATE
     "${P2PREMOTE_LINUX_MINIRTC_INCLUDE}" "${LIBYUV_INCLUDE_DIR}")
 target_link_libraries(p2premote_linux_core PRIVATE Qt6::Widgets Qt6::Network Qt6::WebSockets Qt6::OpenGLWidgets
-    p2premote_lan_trust OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_PULSE PkgConfig::LINUX_FUSE3
+    p2premote_lan_trust OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::LINUX_PULSE PkgConfig::LINUX_FUSE3
     "${P2PREMOTE_LINUX_MINIRTC_LIBRARY}" "${LIBYUV_LIBRARY}" dl)
 
 qt6_add_executable(p2premote_linux_viewer
@@ -85,7 +82,6 @@ endif()
 set(p2premote_gui_dir "${P2PREMOTE_LINUX_APP_DIR}/gui")
 set_target_properties(p2premote_linux_viewer PROPERTIES INSTALL_RPATH "\$ORIGIN/lib;\$ORIGIN/../lib")
 target_compile_definitions(p2premote_linux_viewer PRIVATE
-    P2PREMOTE_LINUX_PLUGIN_DIR="${CMAKE_INSTALL_FULL_DATADIR}/p2premote/plugins"
     P2PREMOTE_LINUX_HOST_EXECUTABLE="${CMAKE_INSTALL_FULL_LIBEXECDIR}/p2premote/p2premote_linux_host")
 target_compile_features(p2premote_linux_viewer PRIVATE cxx_std_20)
 target_compile_options(p2premote_linux_viewer PRIVATE -Wall -Wextra -Wpedantic)
@@ -102,11 +98,6 @@ if(TARGET Qt6::QWaylandIntegrationPlugin AND TARGET Qt6::QWaylandXdgShellIntegra
         Qt6::QWaylandIntegrationPlugin Qt6::QWaylandXdgShellIntegrationPlugin)
 endif()
 
-add_custom_target(p2premote_linux_plugins
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/plugins"
-        "$<TARGET_FILE_DIR:p2premote_linux_viewer>/plugins"
-    VERBATIM)
-add_dependencies(p2premote_linux_viewer p2premote_linux_plugins)
 get_target_property(P2PREMOTE_LINUX_CLIENT_NAME p2premote_linux_viewer OUTPUT_NAME)
 if(NOT P2PREMOTE_LINUX_CLIENT_NAME)
     set(P2PREMOTE_LINUX_CLIENT_NAME p2premote_linux_viewer)
@@ -121,7 +112,6 @@ if(P2PREMOTE_BUILD_LINUX_HOST)
     configure_file(viewer/linux/p2premote.desktop.in p2premote.desktop @ONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/p2premote.desktop" DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
 endif()
-install(DIRECTORY plugins/ DESTINATION "${CMAKE_INSTALL_DATADIR}/p2premote/plugins")
 if(QT6_IS_SHARED_LIBS_BUILD AND NOT CMAKE_CROSSCOMPILING)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/p2premote-qt.conf" "[Paths]\nPrefix=.\nLibraries=lib\nPlugins=qt-plugins\n")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/p2premote-qt.conf" DESTINATION "${p2premote_gui_dir}" RENAME qt.conf)
@@ -184,8 +174,8 @@ add_executable(linux_file_clipboard_test
 target_compile_features(linux_file_clipboard_test PRIVATE cxx_std_20)
 target_compile_options(linux_file_clipboard_test PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(linux_file_clipboard_test PRIVATE core/include core/src proto/include viewer/linux)
-target_link_libraries(linux_file_clipboard_test PRIVATE Qt6::Widgets OpenSSL::Crypto PkgConfig::LINUX_LUA PkgConfig::LINUX_FUSE3 dl)
-add_test(NAME linux_file_clipboard_test COMMAND linux_file_clipboard_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins/file-clipboard")
+target_link_libraries(linux_file_clipboard_test PRIVATE Qt6::Widgets OpenSSL::Crypto nlohmann_json::nlohmann_json PkgConfig::LINUX_FUSE3 dl)
+add_test(NAME linux_file_clipboard_test COMMAND linux_file_clipboard_test)
 set_tests_properties(linux_file_clipboard_test PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(update_client_test viewer/qt/update_client_test.cpp viewer/qt/update_client.cpp viewer/qt/update_client.h)
@@ -209,7 +199,7 @@ target_compile_features(settings_dialog_test PRIVATE cxx_std_20)
 target_compile_options(settings_dialog_test PRIVATE -Wall -Wextra -Wpedantic)
 target_include_directories(settings_dialog_test PRIVATE core/src proto/include)
 target_link_libraries(settings_dialog_test PRIVATE p2premote_linux_core p2premote_update_core Qt6::Widgets Qt6::Network)
-add_test(NAME settings_dialog_test COMMAND settings_dialog_test "${CMAKE_CURRENT_SOURCE_DIR}/plugins/connection-status")
+add_test(NAME settings_dialog_test COMMAND settings_dialog_test)
 set_tests_properties(settings_dialog_test PROPERTIES TIMEOUT 15 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
 add_executable(connection_stage_overlay_test

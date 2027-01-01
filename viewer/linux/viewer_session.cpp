@@ -889,7 +889,7 @@ void ViewerSession::startStreaming() {
     connected_since_.start();
     if (!diagnostics_) {
         overlay_plugins_ = std::make_unique<p2premote::PluginHost>(false, p2premote::PluginHost::SendFrame{},
-            std::filesystem::path{}, p2premote::PluginHost::Notify{}, std::filesystem::path{}, true, overlay_);
+            p2premote::PluginHost::Notify{}, std::filesystem::path{}, true, overlay_);
         overlay_plugins_->SetConnected(true);
         auto created_sound = std::make_shared<ViewerAudio>([this, generation = generation_](QByteArray pcm) {
             QMetaObject::invokeMethod(this, [this, generation, pcm = std::move(pcm)] {
@@ -908,7 +908,7 @@ void ViewerSession::startStreaming() {
         plugins_ = std::make_unique<p2premote::PluginHost>(false, [api = api_, peer = peer_, files = lan_files_](std::string_view bytes) {
             if (files && p2premote::IsFileTransferFrame(bytes)) return files->Send(bytes);
             return api->send_reliable(peer, bytes.data(), bytes.size(), plugin_stream) == 0;
-        }, std::filesystem::path{}, p2premote::PluginHost::Notify{}, std::filesystem::path{},
+        }, p2premote::PluginHost::Notify{}, std::filesystem::path{},
             false, overlay_, diagnostics_);
         plugins_->SetConnected(true);
         if (lan_files_ && !trusted_lan_) lan_file_timer_.start();
